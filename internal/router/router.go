@@ -1,0 +1,140 @@
+// Package router puts everything the gate serves on one address and port:
+//
+//	/mcp                                          MCP endpoint (agents, Entra bearer tokens)
+//	/.well-known/oauth-protected-resource[/mcp]   RFC 9728 metadata of the MCP endpoint
+//	/admin/...                                    the UI for people (Entra sign-in)
+//	/                                             302 to /admin/
+//	anything else                                 404
+//
+// Per route group it applies the source restrictions (mcp_allowed_sources to
+// the MCP endpoint and the metadata, ui_allowed_sources to /admin) and the
+// write deadline: UIWriteTimeout on the UI, OtherWriteTimeout on the rest,
+// /mcp included – the MCP handler clears it only once a request is
+// authenticated (long-lived streaming responses of signed-in agents), so no
+// answer to a client without a valid sign-in can stall without bound. The
+// server itself has no WriteTimeout (internal/listen); because a write
+// deadline set on an HTTP/1.1 connection outlives the request, every route
+// sets its own.
+//
+// The MCP side never sees a cookie: the Cookie header is removed before a
+// request reaches it, so the UI's session cookie (Path=/, required by the
+// __Host- prefix) cannot influence it. No UI route is reachable outside
+// /admin.
+package router
+
+import (
+	"net/http"
+	"net/netip"
+	"time"
+
+	"github.com/jetsoft-cz/agent-gate/internal/config"
+	"github.com/jetsoft-cz/agent-gate/internal/entra"
+	"github.com/jetsoft-cz/agent-gate/internal/ratelimit"
+)
+
+// Write deadlines per route group.
+const (
+	// UIWriteTimeout bounds a UI response from the start of the request. It
+	// must cover an activation: a Passbolt login takes up to ~30 s per call,
+	// and activations of several people queue.
+	UIWriteTimeout = 3 * time.Minute
+	// OtherWriteTimeout bounds the metadata, the root redirect, 404s and
+	// every /mcp answer until the MCP handler has authenticated the request
+	// and cleared it (longer than a token verification can take, so it
+	// never expires before that point).
+	OtherWriteTimeout = time.Minute
+)
+
+// Options configures the router.
+type Options struct {
+	// MCP serves config.MCPPath and the protected-resource metadata paths
+	// (mcpserver.Handler).
+	MCP http.Handler
+	// UI serves everything under config.UIPrefix; it receives the full path
+	// (ui.Server.Handler).
+	UI http.Handler
+	// MCPAllowedSources / UIAllowedSources: if not empty, only connections
+	// from these ranges reach the MCP side / the UI (the connection's remote
+	// address; forwarded headers are never trusted). Others get 403.
+	MCPAllowedSources []netip.Prefix
+	UIAllowedSources  []netip.Prefix
+	// UIWriteTimeout overrides the UI write deadline (0 = UIWriteTimeout;
+	// tests shorten it).
+	UIWriteTimeout time.Duration
+}
+
+// New returns the handler of the gate's one server.
+func New(o Options) http.Handler {
+	if o.MCP == nil || o.UI == nil {
+		panic("router: MCP and UI handlers are required")
+	}
+	uiWrite := o.UIWriteTimeout
+	if uiWrite <= 0 {
+		uiWrite = UIWriteTimeout
+	}
+	mcpSide := sourceFilter(o.MCPAllowedSources, withoutCookies(o.MCP))
+
+	mux := http.NewServeMux()
+	// The MCP handler clears the deadline of an authenticated request only;
+	// the source filter's 403 and every unauthenticated answer keep it.
+	mcpBounded := writeDeadline(OtherWriteTimeout, mcpSide)
+	mux.Handle(config.MCPPath, mcpBounded)
+	mux.Handle(entra.WellKnownPath, mcpBounded)
+	mux.Handle(entra.WellKnownPath+config.MCPPath, mcpBounded)
+	mux.Handle(config.UIPrefix+"/", writeDeadline(uiWrite, sourceFilter(o.UIAllowedSources, o.UI)))
+	mux.Handle("/", writeDeadline(OtherWriteTimeout, http.HandlerFunc(root)))
+	return mux
+}
+
+// root redirects the bare host to the UI; everything else unknown is 404.
+func root(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		http.Redirect(w, r, config.UIPrefix+"/", http.StatusFound)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+// writeDeadline sets the connection's write deadline for this response: d
+// from now, or none for d == 0. Errors (a ResponseWriter without deadline
+// support, e.g. in tests) are ignored.
+func writeDeadline(d time.Duration, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var t time.Time
+		if d > 0 {
+			t = time.Now().Add(d)
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(t)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// withoutCookies removes the Cookie header: identity on the MCP side comes
+// from the bearer token only.
+func withoutCookies(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("Cookie")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// sourceFilter lets only connections from allowed ranges through; an empty
+// list allows every source.
+func sourceFilter(allowed []netip.Prefix, next http.Handler) http.Handler {
+	if len(allowed) == 0 {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ip, ok := ratelimit.RemoteAddr(r); ok {
+			for _, p := range allowed {
+				if p.Contains(ip) {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+		}
+		http.Error(w, "forbidden", http.StatusForbidden)
+	})
+}

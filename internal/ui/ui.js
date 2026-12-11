@@ -1,0 +1,110 @@
+// agent-gate UI helper: wires the passkey buttons. Served as a static
+// same-origin file (CSP script-src 'self'); no inline scripts, no inline
+// event handlers, no eval. Needs passkey.js (window.agentGatePasskey).
+//
+// A button with data-passkey-approve or data-passkey-register names its form
+// (data-form), the begin URL (data-begin) and the hidden field that receives
+// the authenticator's response (data-field). On click: POST the form's CSRF
+// token to the begin URL (the server keeps the ceremony state in the
+// session and answers with the WebAuthn options), run the ceremony, put the
+// response into the field and submit the form.
+(function () {
+  "use strict";
+
+  function setStatus(btn, msg) {
+    const form = document.getElementById(btn.getAttribute("data-form"));
+    const s = form ? form.querySelector("[data-status]") : null;
+    if (s) { s.textContent = msg; }
+  }
+
+  async function begin(url, form) {
+    const body = new URLSearchParams();
+    body.set("csrf", form.elements.csrf.value);
+    const r = await fetch(url, {
+      method: "POST", body: body, credentials: "same-origin",
+      headers: { "Accept": "application/json" }
+    });
+    const text = await r.text();
+    if (!r.ok) {
+      let msg = "refused";
+      // the begin routes answer JSON; a refusal before them (session, form
+      // token, origin) is an HTML page, of which only the status is shown
+      try { msg = JSON.parse(text).error || msg; } catch (e) { msg = "refused (HTTP " + r.status + ") – reload the page"; }
+      throw new Error(msg);
+    }
+    return text;
+  }
+
+  function wire(selector, run) {
+    document.querySelectorAll(selector).forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const form = document.getElementById(btn.getAttribute("data-form"));
+        if (!form) { return; }
+        if (!window.PublicKeyCredential || !window.agentGatePasskey) {
+          setStatus(btn, "this browser does not support passkeys");
+          return;
+        }
+        btn.disabled = true;
+        setStatus(btn, "waiting for your passkey…");
+        try {
+          const options = await begin(btn.getAttribute("data-begin"), form);
+          form.elements[btn.getAttribute("data-field")].value = await run(options);
+          form.submit();
+        } catch (e) {
+          setStatus(btn, "not done: " + (e && e.message ? e.message : String(e)));
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  // Times: <time class="lt" datetime="…"> arrives in the gate's local time
+  // (no offset) and is shown in the browser's local time; the gate's value
+  // with its offset stays in the title. Rows the live script inserts later
+  // are converted too.
+  function pad(n) { return (n < 10 ? "0" : "") + n; }
+  function localize() {
+    document.querySelectorAll("time.lt[datetime]:not([data-local])").forEach(function (el) {
+      const d = new Date(el.getAttribute("datetime"));
+      if (isNaN(d.getTime())) { return; }
+      const hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
+      el.textContent = el.getAttribute("data-fmt") === "hm" ? hm
+        : d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + hm + ":" + pad(d.getSeconds());
+      el.setAttribute("data-local", "");
+    });
+  }
+
+  // Event rows are one line each; a click (or Enter / Space) shows the
+  // whole record. Selecting text in a row does not toggle it.
+  function toggleRow(tr) {
+    const open = tr.classList.toggle("ev-open");
+    tr.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+  function eventRows() {
+    document.addEventListener("click", function (e) {
+      const tr = e.target.closest ? e.target.closest("tr.ev-row") : null;
+      if (!tr || e.target.closest("a, button")) { return; }
+      if (window.getSelection && String(window.getSelection()) !== "") { return; }
+      toggleRow(tr);
+    });
+    document.addEventListener("keydown", function (e) {
+      const tr = e.target;
+      if (!tr.classList || !tr.classList.contains("ev-row")) { return; }
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleRow(tr); }
+    });
+  }
+
+  function init() {
+    wire("[data-passkey-approve]", function (o) { return window.agentGatePasskey.approve(o); });
+    wire("[data-passkey-register]", function (o) { return window.agentGatePasskey.register(o); });
+    localize();
+    if (window.MutationObserver) { new MutationObserver(localize).observe(document.body, { childList: true, subtree: true }); }
+    eventRows();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();

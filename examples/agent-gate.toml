@@ -1,0 +1,303 @@
+# Example agent-gate configuration (schema version 2). No secrets here:
+# credentials are names of Passbolt resources ("ssh:<name>", "token:<name>") in
+# the gate's Passbolt folder, or names of systemd credentials.
+#
+# Who may use which target is NOT in this file: permission roles (the Entra app
+# roles agent-gate-scope-<name>) are mapped to targets in
+# <state_dir>/assignments.json, seeded with
+#   agent-gate assignments set agent-gate-scope-site <target> ro|rw [--filter <rw-filter>]
+version = 2
+
+[server]
+# One address and port for everything: the MCP endpoint at <url>/mcp (Entra
+# bearer tokens; <url>/mcp is the identifier URI of the Entra app), its metadata
+# at <url>/.well-known/oauth-protected-resource[/mcp], and the UI for people at
+# <url>/admin (Entra sign-in, redirect URI <url>/admin/callback).
+listen       = "0.0.0.0:443"
+url          = "https://gate.example.net"              # public base URL: https, host[:port], no path
+tls_cert     = "/etc/agent-gate/tls/fullchain.pem"     # one public certificate,
+tls_key      = "/etc/agent-gate/tls/privkey.pem"       # renewed in place (re-read without a restart)
+state_dir    = "/var/lib/agent-gate"                   # assignments.json
+audit_dir    = "/var/log/agent-gate"
+mcp_allowed_sources = []                               # optional CIDRs allowed to reach /mcp and the metadata
+ui_allowed_sources  = []                               # optional CIDRs allowed to reach /admin – set it to the
+                                                       # people's internal ranges whenever the gate is exposed
+ui_targets   = false                                   # true: administrators may define targets on the settings
+                                                       # page (targets.json in state_dir); off: only this file
+
+[entra]
+tenant_id = "11111111-2222-3333-4444-555555555555"
+client_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"     # the gate's app registration
+mcp_scope = "mcp"                                      # delegated scope of MCP access tokens
+mcp_client_ids = ["cccccccc-0000-0000-0000-000000000001"]     # required: the MCP client app(s) allowed (the Claude client registration)
+
+[passbolt]
+url        = "https://passbolt.example.net"
+credential = "passbolt-gate"                           # systemd-creds name of the sealed key of the gate's account
+folder_id  = "00000000-0000-0000-0000-000000000001"
+
+[unlock]
+default_ttl = "8h"                                     # how long an activation opens a target without unlock_ttl
+max_ttl     = "12h"                                    # longest activation / unlock_ttl (hard cap 24h)
+
+[approval]
+# Passkey at approval (deploy.md §13): "required" = approving a write needs a
+# user-verified passkey / security key gesture bound to the request. Needs a
+# DNS host name in server.url (the RP ID; changing it invalidates every
+# registered passkey) and the optional claim auth_time in the ID token. A
+# target may override it with its own approval_passkey setting (the
+# target wins in both directions).
+passkey = "off"                                        # "off" (default) | "required"
+
+# Forward every audit record to a remote syslog receiver as it is written (RFC 5424,
+# octet-counting framing over TCP/TLS – the receiver must support it and accept
+# ~65 KiB messages; see deploy.md §12). The local files stay the primary record;
+# forwarding never blocks the gate. Strongly recommended before multi-user use.
+# [audit]
+# forward    = "syslog+tls://logs.example.net:6514"   # or syslog+tcp://host:port, syslog+udp://host:port
+# forward_ca = "/etc/agent-gate/log-ca.pem"           # optional CA bundle (syslog+tls only); default: system roots
+
+# ── targets ─────────────────────────────────────────────────────────────────
+# description: one line shown to people (admin UI) and agents (list_targets).
+# agent_notes (optional): free text for agents, shown verbatim – labelled as
+# operator notes – in the target sheet (gate_help) to the people who can see
+# the target: what the system is and where things are. One paragraph of
+# printable characters, at most 600 bytes. Never put secrets, hosts or
+# credential names in it (deploy.md §5).
+
+[targets.ha-ssh]
+kind        = "ssh"
+description = "Home Assistant OS, Advanced SSH add-on (root only, hence allowlist)"
+agent_notes = "Home Assistant OS. Configuration is in /config (automations.yaml, configuration.yaml, packages/); logs: ha core logs. Writes go through the SSH add-on shell; prefer ha-api for service calls."
+host        = "192.168.1.10"
+host_key    = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample"
+ro = { mode = "ssh-allowlist", user = "hassio", credential = "ha", allowlist = "ha-read", prefix = ". /etc/profile.d/homeassistant.sh 2>/dev/null;" }
+rw = { user = "hassio", credential = "ha" }
+
+[targets.ha-api]
+kind        = "http"
+description = "Home Assistant REST API (non-admin user token)"
+agent_notes = "Home Assistant REST API, non-admin user. States: GET /api/states and /api/states/<entity_id>; history: GET /api/history/period/<ISO time>. Template rendering and the error log need an admin and are not available. Services (writes): POST /api/services/<domain>/<service> with a JSON body."
+base_url    = "https://192.168.1.10:8123"
+# tls_server_name: reach the target by its LAN address, but verify its certificate (system CAs, e.g. Let's Encrypt)
+# for this DNS name, which is also sent as SNI. Avoids hairpin NAT through the router (the target would see every
+# client as the router). Chain, validity and name are still verified; the Host header stays as in base_url.
+# https only, a host name (no scheme, port, path or IP), not together with tls_fingerprint (which pins one
+# certificate instead of verifying a CA chain – it breaks at every automatic renewal).
+tls_server_name = "ha.example.net"
+# extra_routes = ["POST /api/template"] would add template rendering as a read – Home Assistant allows
+# it only to administrators, so it is useful only with an admin token (which can do much more).
+ro = { mode = "http-get", credential = "ha-api", auth = "bearer" }
+rw = { credential = "ha-api", auth = "bearer" }
+
+[targets.router]
+kind        = "ssh"
+description = "OpenWrt router (root only, hence allowlist)"
+agent_notes = "OpenWrt. Read the configuration with uci show <package> (network, wireless, firewall, dhcp); system log with logread. A change is uci set … followed by uci commit and a service reload, in one write request."
+host        = "192.168.1.1"
+host_key    = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampl2"
+unlock_ttl  = "1h"                       # root on the router: open for one hour after an activation
+# approval_passkey = "required"          # e.g. require a passkey here even while [approval] passkey = "off"
+ro = { mode = "ssh-allowlist", user = "root", credential = "router", allowlist = "openwrt-read" }
+rw = { user = "root", credential = "router" }
+
+[targets.mikrotik]
+kind        = "ssh"
+description = "MikroTik RouterOS"
+agent_notes = "RouterOS CLI, not a Unix shell: e.g. /interface print, /ip address print, /log print where topics~\"wireguard\". The read account has policy=read only."
+host        = "192.168.2.10"
+host_key    = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampl3"
+ro = { mode = "ssh-trusted", user = "claude-ro", credential = "mikrotik-ro", why = "user group has policy=ssh,read only – the router refuses writes" }
+rw = { user = "claude-rw", credential = "mikrotik-rw" }
+
+[targets.cameras]
+kind             = "http"
+description      = "IP cameras, viewer account"
+base_url         = "http://192.168.2.11"
+allow_plain_http = true
+ro = { mode = "http-trusted", credential = "cam", auth = "basic", why = "viewer role cannot change settings" }
+
+# ── cloud APIs with minted credentials (design §5.4, deploy §11) ────────────
+# Azure: a service principal authenticating with a certificate; GitHub: a GitHub App. The long-lived private key is
+# the Passbolt resource "key:<credential>"; the gate mints a short-lived bearer token in memory. ro and rw use separate
+# identities (two service principals) or permission sets (one App), which validation enforces. The access tables are
+# written as sub-tables ([targets.<name>.ro]) – TOML inline tables cannot span lines.
+#
+# [targets.azure-arm]
+# kind        = "http"
+# description = "Azure Resource Manager"
+# base_url    = "https://management.azure.com"
+#
+# [targets.azure-arm.ro]
+# mode       = "http-trusted"
+# why        = "service principal has only the Reader role"
+# auth       = "entra-client-credentials"
+# credential = "azure-reader"                          # Passbolt: key:azure-reader (private key + certificate)
+# tenant_id  = "11111111-2222-3333-4444-555555555555"
+# client_id  = "00000000-0000-0000-0000-0000000000a1"  # the reader app registration
+# scope      = "https://management.azure.com/.default"
+#
+# [targets.azure-arm.rw]
+# auth       = "entra-client-credentials"
+# credential = "azure-writer"                          # a second principal with its own key
+# tenant_id  = "11111111-2222-3333-4444-555555555555"
+# client_id  = "00000000-0000-0000-0000-0000000000a2"
+# scope      = "https://management.azure.com/.default"
+#
+# [targets.graph]
+# kind        = "http"
+# description = "Microsoft Graph"
+# base_url    = "https://graph.microsoft.com"
+#
+# [targets.graph.ro]
+# mode       = "http-trusted"
+# why        = "service principal has only read application permissions"
+# auth       = "entra-client-credentials"
+# credential = "azure-reader"
+# tenant_id  = "11111111-2222-3333-4444-555555555555"
+# client_id  = "00000000-0000-0000-0000-0000000000a1"
+# scope      = "https://graph.microsoft.com/.default"
+#
+# # A read route that is a POST, on an http-get target (http-trusted with a Reader principal needs no listing):
+# [targets.log-analytics]
+# kind     = "http"
+# base_url = "https://api.loganalytics.io"
+#
+# [targets.log-analytics.ro]
+# mode         = "http-get"
+# extra_routes = ["POST /v1/workspaces/*/query"]
+# auth         = "entra-client-credentials"
+# credential   = "azure-reader"
+# tenant_id    = "11111111-2222-3333-4444-555555555555"
+# client_id    = "00000000-0000-0000-0000-0000000000a1"
+# scope        = "https://api.loganalytics.io/.default"
+#
+# [targets.github]
+# kind        = "http"
+# description = "GitHub REST API (GraphQL is refused in ro)"
+# base_url    = "https://api.github.com"
+#
+# [targets.github.ro]
+# mode            = "http-trusted"
+# why             = "token minted with read-only permissions, verified"
+# auth            = "github-app"
+# credential      = "github-app-key"                   # Passbolt: key:github-app-key (the App's private key)
+# app_id          = "123456"
+# installation_id = "7890"
+# permissions     = { contents = "read", pull_requests = "read", issues = "read", metadata = "read" }
+# repositories    = []                                 # optional: names without owner
+#
+# [targets.github.rw]
+# auth            = "github-app"
+# credential      = "github-app-key"                   # the same App and key, a wider permission set
+# app_id          = "123456"
+# installation_id = "7890"
+# permissions     = { contents = "write", pull_requests = "write", issues = "write", metadata = "read" }
+
+# ── put_file: deploying files from git (design §6, deploy §14) ─────────────
+# A source is a repository read through an http target whose API is the GitHub REST API (its ro access: the App's ro
+# permission set needs contents = "read"). A target's put section says which sources may be written where. The agent
+# names source, full commit SHA, path and dest; the gate fetches the file itself and the human approves a diff.
+#
+# --- example: put_file ---
+# [sources.infra]
+# description = "infrastructure repository"
+# target      = "github"                   # the http target above
+# repo        = "example-org/infra"        # owner/name
+# paths       = ["ha/**"]                  # repository paths that may be deployed (required)
+#
+# [targets.ha-ssh.put]
+# sources    = ["infra"]
+# roots      = ["/config"]                 # dest must lie inside one of these directories
+# deny_paths = ["**/secrets.yaml", "**/.storage/**", "**/*.pem", "**/id_*"]
+# mode       = "0644"                      # mode of new files; an existing file keeps its mode (and owner, as root)
+# --- end of example ---
+
+# ── allowlists (ssh-allowlist targets) ──────────────────────────────────────
+# Interpreters, editors, tee, dd, cp, mv, sed and awk are deliberately absent.
+
+[allowlists.ha-read]
+deny_paths = ["**/secrets.yaml", "**/.storage/auth*", "**/.storage/*token*", "**/*.pem", "**/*.key", "**/id_*", "/etc/shadow"]
+
+[allowlists.ha-read.programs]
+cat    = {}
+ls     = {}
+head   = {}
+tail   = {}
+grep   = {}
+stat   = {}
+wc     = {}
+df     = {}
+du     = {}
+free   = {}
+ps     = {}
+uptime = {}
+uname  = {}
+find   = { deny_prefixes = ["-exec", "-ok", "-delete", "-fprint", "-fls"] }
+# ha: only explicitly listed read subcommands (an allowlist, not a list of forbidden verbs)
+# and harmless flags; --endpoint would send the Supervisor token to another host, --follow never ends
+ha     = { args_pattern = '(info|(core|supervisor|host|os|network|dns|audio|multicast|observer|resolution|jobs) (info|logs|stats|check)|(addons|apps) (list|info|logs|stats)( [a-z0-9_]+)?|backups (list|info)( [a-z0-9]+)?)( --raw-json| --no-progress| --lines [0-9]+)*' }
+
+[allowlists.openwrt-read]
+deny_paths = ["/etc/shadow", "**/*.key", "**/*.pem", "**/id_*", "/etc/dropbear/*"]
+
+[allowlists.openwrt-read.programs]
+cat      = {}
+ls       = {}
+head     = {}
+tail     = {}
+grep     = {}
+wc       = {}
+df       = {}
+free     = {}
+ps       = {}
+uptime   = {}
+uname    = {}
+# logread: reading forms only (-F/-p write files, -r sends the log to a remote host, -f never ends)
+logread  = { args_pattern = '((-l [0-9]+|-e [A-Za-z0-9_.:][A-Za-z0-9_.:-]*|-t)( (-l [0-9]+|-e [A-Za-z0-9_.:][A-Za-z0-9_.:-]*|-t))*)?' }
+uci      = { first_arg_in = ["show", "get", "export"] }
+# wg: show without the keys ("private-key", "preshared-keys" and "dump" print them)
+wg       = { first_arg_in = ["show"], deny_words = ["private-key", "preshared-keys", "dump"] }
+# ip: read forms only. deny_words cannot work here: iproute2 accepts abbreviated
+# subcommands ("ip link se …" is set, "ip netns ex …" is exec). The subcommand is
+# show, list or absent (= show); selector values follow their keyword only.
+ip       = { args_pattern = '((-4|-6|-s|-d|-j|-br|-brief|-o) )*(a|addr|address|l|link|r|route|n|neigh|neighbor|neighbour|ru|rule)( (show|list)( (up|(dev|table|to|from|proto|scope|type|vrf|master|label) [A-Za-z0-9_.:/][A-Za-z0-9_.:/-]*))*)?' }
+ubus     = { args_pattern = 'list( [A-Za-z0-9_.-]+)?|call [A-Za-z0-9_.-]+ (status|info|board|dump|get[A-Za-z_]*)' }
+opkg     = { first_arg_in = ["list", "list-installed", "list-upgradable", "info", "status"] }
+dmesg    = { deny_short_flags = "cCnDE", deny_options = ["clear", "read-clear", "console-level", "console-off", "console-on"] }
+nft      = { first_arg_in = ["list"] }
+
+# ── rw filters (optional) ───────────────────────────────────────────────────
+# An rw filter narrows what a role may SUBMIT for writing on a target; every
+# write is still approved by the person. A filter is attached to an assignment
+# (permission role → target) by an administrator in the UI, or with
+#   agent-gate assignments set agent-gate-scope-<name> <target> rw --filter <filter>
+# A filter has http routes ("METHOD /path", '*' matches within one path
+# segment; the query string is not matched), an ssh_allowlist (the name of an
+# [allowlists.*] entry: the shell-free argv engine of ssh-allowlist – the
+# command is stored re-quoted, free-form shell is not available; an optional
+# ssh_prefix, fixed by policy, is sent before it and shown on the approval
+# page), put (destination globs of put_file steps; a filter without put admits
+# no put_file step), or several of them. It
+# applies to targets of the kinds it has a rule for. A person holding several
+# roles with rw on a target: unfiltered rw wins; otherwise any of their
+# filters may be used. A regex over shell text is deliberately not offered.
+#
+# --- example: rw filters ---
+# [allowlists.ha-restart]
+# [allowlists.ha-restart.programs]
+# ha = { args_pattern = 'core restart' }
+#
+# [rw_filters.ha-lights]
+# description = "light and switch services only"
+# http = ["POST /api/services/light/*", "POST /api/services/switch/*"]
+#
+# [rw_filters.ha-restart]
+# description = "restart Home Assistant core"
+# ssh_allowlist = "ha-restart"
+# ssh_prefix = ". /etc/profile.d/homeassistant.sh;"   # the HA SSH add-on needs the login profile for `ha`
+#
+# [rw_filters.ha-deploy]
+# description = "deploy automations and packages from git"
+# put = ["/config/automations.yaml", "/config/packages/**"]
+# --- end of example ---

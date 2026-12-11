@@ -1,0 +1,189 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/jetsoft-cz/agent-gate/internal/access"
+	"github.com/jetsoft-cz/agent-gate/internal/audit"
+	"github.com/jetsoft-cz/agent-gate/internal/config"
+	"github.com/jetsoft-cz/agent-gate/internal/entra"
+	"github.com/jetsoft-cz/agent-gate/internal/gate"
+	"github.com/jetsoft-cz/agent-gate/internal/listen"
+	"github.com/jetsoft-cz/agent-gate/internal/mcpserver"
+	"github.com/jetsoft-cz/agent-gate/internal/pki"
+	"github.com/jetsoft-cz/agent-gate/internal/router"
+	"github.com/jetsoft-cz/agent-gate/internal/ui"
+	"github.com/jetsoft-cz/agent-gate/internal/vault"
+)
+
+// logAssignmentWarnings reports assignments that do not act as stored: on a
+// target not in effect, rw on a target without rw, an unusable rw filter.
+func logAssignmentWarnings(logf func(string, ...any), d *access.Decider) {
+	for _, e := range d.Dangling() {
+		logf("warning: assignment %s → %s: target is not configured, ignored", e.Role, e.Target)
+	}
+	for _, e := range d.Capped() {
+		logf("warning: assignment %s → %s = rw: target defines no rw, acts as ro", e.Role, e.Target)
+	}
+	for _, u := range d.UnusableFilters() {
+		logf("warning: assignment %s → %s = %s: %s", u.Role, u.Target, u.Grant(), u.Reason)
+	}
+}
+
+func serve(args []string) {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfig, "configuration file")
+	fs.Parse(args)
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	credsDir := os.Getenv("CREDENTIALS_DIRECTORY")
+	if credsDir == "" {
+		log.Fatal("CREDENTIALS_DIRECTORY is not set – run under systemd with LoadCredentialEncrypted= for the sealed Passbolt key")
+	}
+	if err := lockMemory(); err != nil {
+		log.Printf("warning: could not lock memory (secrets may be swapped): %v", err)
+	}
+
+	auditLog, err := audit.Open(cfg.Server.AuditDir, 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer auditLog.Close()
+
+	// Forwarding to a remote syslog receiver: every record is also queued for
+	// the sink after it was written locally; it never blocks the gate.
+	var forwarder *audit.Forwarder
+	if cfg.Audit.Forward != "" {
+		forwarder, err = audit.NewForwarder(audit.ForwardOptions{URL: cfg.Audit.Forward, CAFile: cfg.Audit.ForwardCA, Report: auditLog.Record})
+		if err != nil {
+			log.Fatal(err)
+		}
+		auditLog.SetForwarder(forwarder)
+		log.Printf("agent-gate: audit records are forwarded to %s", cfg.Audit.Forward)
+	}
+
+	store, err := access.Open(filepath.Join(cfg.Server.StateDir, access.FileName))
+	if err != nil {
+		log.Fatal(err)
+	}
+	decider := access.NewDecider(store, cfg.AccessTargets())
+
+	src := &vault.Passbolt{URL: cfg.Passbolt.URL, Credential: cfg.Passbolt.Credential, FolderID: cfg.Passbolt.FolderID,
+		Keys: vault.CredsDir{Dir: credsDir}}
+	g := gate.New(cfg, vault.New(src, cfg.Unlock.MaxTTL.Duration), decider)
+	g.Audit = auditLog
+	g.UIURL = cfg.UIURL()
+	if forwarder != nil {
+		g.AuditForward = forwarder
+	}
+	// Targets defined in the UI (targets.json in state_dir), only with
+	// [server] ui_targets = true. One that does not validate against this
+	// configuration is left out and reported; a file that does not parse
+	// stops the start.
+	if cfg.Server.UITargets {
+		problems, err := g.LoadUITargets(cfg.Server.StateDir)
+		if err != nil {
+			log.Fatalf("UI targets: %v", err)
+		}
+		for _, p := range problems {
+			log.Printf("warning: UI target %q is not in effect: %v", p.Name, p.Err)
+		}
+		log.Printf("agent-gate: administrators can define targets in the UI ([server] ui_targets = true)")
+	} else if _, err := os.Stat(filepath.Join(cfg.Server.StateDir, gate.TargetsFileName)); err == nil {
+		log.Printf("warning: %s is ignored: [server] ui_targets is off, only the configuration file's targets are in effect",
+			filepath.Join(cfg.Server.StateDir, gate.TargetsFileName))
+	}
+	// Assignments are checked against the targets in effect (the file's and
+	// the UI's), so only after the UI targets are loaded.
+	logAssignmentWarnings(log.Printf, decider)
+	// Passkeys (passkeys.json in state_dir) are opened on first use; report
+	// a problem now. Where a passkey is required, approval is refused until
+	// it is fixed (fail closed); the gate itself keeps running.
+	if err := g.PasskeysAvailable(); err != nil {
+		if cfg.AnyPasskeyRequired() {
+			log.Printf("warning: %v", err)
+		}
+	} else if cfg.AnyPasskeyRequired() {
+		log.Printf("agent-gate: passkey at approval required for some targets (relying party %s)", cfg.PasskeyConfig().RPID)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// One publicly trusted certificate, renewed in place (e.g. lego / certbot)
+	// and re-read without a restart.
+	cert, err := pki.LoadFileCert(cfg.Server.TLSCert, cfg.Server.TLSKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// MCP: Entra access tokens (resource server only). Discovery happens here:
+	// if Entra is unreachable the gate exits and systemd restarts it.
+	verifier, err := entra.NewVerifier(ctx, cfg.EntraConfig())
+	if err != nil {
+		log.Fatal(err)
+	}
+	mcpHandler := mcpserver.Handler(mcpserver.Options{
+		Gate: g, Verifier: verifier,
+		// the detail never contains the token itself; called within the
+		// unauthenticated budget for rejected tokens
+		OnReject: func(r *http.Request, err error) { log.Printf("mcp: rejected request from %s: %v", r.RemoteAddr, err) },
+	})
+
+	// UI: Entra sign-in (authorization code + PKCE) as a public client – no
+	// client secret that could expire and silently break the UI.
+	auth, err := entra.NewAuthenticator(ctx, cfg.EntraConfig(), cfg.RedirectURL())
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// One server: /mcp and the metadata for agents, /admin for people.
+	uiServer := ui.New(g, auditLog, auth)
+	handler := router.New(router.Options{
+		MCP: mcpHandler, UI: uiServer.Handler(),
+		MCPAllowedSources: cfg.MCPAllowedSources(), UIAllowedSources: cfg.UIAllowedSources(),
+	})
+	// Server messages: noise from clients that are not signed in (TLS
+	// handshake errors, malformed requests) within the unauthenticated budget,
+	// anything else (panics, accept errors) always.
+	srv := listen.NewServer(cfg.Server.Listen, handler, cert.TLSConfig(), g.ServerLog(os.Stderr))
+	// open live streams of the UI never become idle: end them on shutdown
+	srv.RegisterOnShutdown(uiServer.Close)
+
+	errc := make(chan error, 1)
+	go func() { errc <- listen.ServeTLS(srv) }()
+	log.Printf("agent-gate: listening on %s – MCP %s, UI %s; %d targets, %d assignments",
+		cfg.Server.Listen, cfg.MCPURL(), cfg.UIURL(), len(cfg.Targets), len(store.Snapshot()))
+
+	select {
+	case <-ctx.Done():
+	case err := <-errc:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("server error: %v", err)
+		}
+	}
+	g.Shutdown()
+	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv.Shutdown(shutdown)
+	if forwarder != nil {
+		// send what is queued (at most audit.FlushTimeout), before the local
+		// log is closed
+		auditLog.SetForwarder(nil)
+		forwarder.Close(audit.FlushTimeout)
+	}
+	fmt.Fprintln(os.Stderr, "agent-gate stopped, all activations ended and secrets wiped")
+}

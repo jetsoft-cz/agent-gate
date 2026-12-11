@@ -1,0 +1,8 @@
+#!/bin/sh
+# Installed by agent-gate-install.sh as /usr/local/sbin/agent-gate-cert-hook.
+# lego calls it after issuing / renewing: copy the certificate where agent-gate reads it
+# (re-read within a minute, no restart).
+set -eu
+install -d -m 0750 -o root -g agent-gate /etc/agent-gate/tls
+install -m 0644 -o root -g agent-gate "$LEGO_CERT_PATH"     /etc/agent-gate/tls/fullchain.pem
+install -m 0640 -o root -g agent-gate "$LEGO_CERT_KEY_PATH" /etc/agent-gate/tls/privkey.pem

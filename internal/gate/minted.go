@@ -1,0 +1,241 @@
+package gate
+
+// Minted credentials (G3): an http access with auth = entra-client-credentials
+// or github-app is authenticated by a short-lived token that the gate mints
+// from a long-lived PEM key in the vault ("key:<credential>").
+//
+// The token is obtained only on the path every credential takes: admit (sign-
+// in → authorization → the person's live activation) → lease → vault.Get,
+// which re-checks the activation. Only then is the cache asked; a token is
+// served from the cache only to a caller that has just passed the same path.
+// The long-lived key is wiped right after the cache has copied it (if a mint
+// starts); the token is wiped after the target call.
+//
+// Tokens live only in one process-wide mint.Cache. It is wiped whenever the
+// vault wipes or replaces its secrets (vault.OnWipe: expiry of the last
+// activation, the last Lock, LockAll, a reload on activation). The cache
+// generation is taken before the key is read from the vault, so a mint for a
+// key read before a wipe is refused (mint.ErrWiped → locked), and a mint in
+// flight during a wipe never repopulates the cache.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/jetsoft-cz/agent-gate/internal/audit"
+	"github.com/jetsoft-cz/agent-gate/internal/config"
+	"github.com/jetsoft-cz/agent-gate/internal/mint"
+	"github.com/jetsoft-cz/agent-gate/internal/vault"
+)
+
+// certWarnBefore: a certificate expiring within this time is audited as a
+// warning (once per process, minter and certificate).
+const certWarnBefore = 60 * 24 * time.Hour
+
+// Sides of a target's access, part of the minter map key.
+const (
+	sideRO = "ro"
+	sideRW = "rw"
+)
+
+func minterID(target, side string) string { return target + "/" + side }
+
+// buildMinters constructs the minters of every minted access with hc (nil:
+// mint's default client). The configuration was validated, so construction
+// errors are not expected; a failing access gets no minter and its calls
+// answer target_error.
+func buildMinters(cfg *config.Config, hc *http.Client) (map[string]mint.Minter, error) {
+	out := map[string]mint.Minter{}
+	var errs []error
+	for name, t := range cfg.Targets {
+		for side, a := range map[string]*config.Access{sideRO: t.RO, sideRW: t.RW} {
+			if !a.Minted() {
+				continue
+			}
+			m, err := a.NewMinter(hc)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("targets.%s.%s: %w", name, side, err))
+				continue
+			}
+			out[minterID(name, side)] = m
+		}
+	}
+	return out, errors.Join(errs...)
+}
+
+// SetMintHTTPClient replaces the HTTP client of every minter (tests: a client
+// trusting a fake token provider). There is deliberately no config knob for
+// it. Call it before the gate is used.
+func (g *Gate) SetMintHTTPClient(hc *http.Client) error {
+	m, err := buildMinters(g.conf(), hc)
+	if err != nil {
+		return err
+	}
+	g.mintMu.Lock()
+	defer g.mintMu.Unlock()
+	g.minters = m
+	return nil
+}
+
+// minter returns the minter of target's side, nil if it has none.
+func (g *Gate) minter(target, side string) mint.Minter {
+	g.mintMu.Lock()
+	defer g.mintMu.Unlock()
+	return g.minters[minterID(target, side)]
+}
+
+// mintWiped runs under the vault's lock whenever the vault wipes or replaces
+// its secrets: tokens and what was learnt from the keys go with them.
+func (g *Gate) mintWiped() {
+	g.mint.Wipe()
+	g.mintMu.Lock()
+	clear(g.certExpiry)
+	g.mintMu.Unlock()
+}
+
+// minted returns the minter keys of target's minted accesses.
+func (g *Gate) mintedKeys(target string) []string {
+	var keys []string
+	for _, side := range []string{sideRO, sideRW} {
+		if m := g.minter(target, side); m != nil {
+			keys = append(keys, m.Key())
+		}
+	}
+	return keys
+}
+
+// httpCredential returns the credential of one http access of the lease's
+// target and the auth to send it with: the static secret ("token:<name>")
+// with the access's auth, or a minted token as bearer. mintKey is the
+// minter's key for a minted token ("" otherwise). The caller wipes cred.
+func (l *lease) httpCredential(ctx context.Context, a *config.Access, side string) (cred []byte, auth, mintKey string, err error) {
+	if !a.Minted() {
+		b, err := l.secret(ctx, vault.KindToken, a.Credential)
+		return b, a.Auth, "", err
+	}
+	m := l.g.minter(l.name, side)
+	if m == nil {
+		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "mint_misconfigured", Message: side + ": no minter"})
+		return nil, "", "", errNoCredential()
+	}
+	gen := l.g.mint.Generation() // before the key is read: a wipe in between refuses the mint
+	key, err := l.secret(ctx, vault.KindKey, a.Credential)
+	if err != nil {
+		return nil, "", "", err
+	}
+	defer vault.Wipe(key)
+	if a.Auth == config.AuthEntra {
+		if err := l.checkCertificate(ctx, m.Key(), side, a.Credential, key); err != nil {
+			return nil, "", "", err
+		}
+	}
+	res, err := l.g.mint.GetAt(ctx, gen, m, key)
+	if err != nil {
+		return nil, "", "", l.mintError(ctx, side, err)
+	}
+	if res.Minted {
+		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeMint, Target: l.name, Code: side,
+			Message: fmt.Sprintf("new %s token for %s, expires %s", side, a.Auth, res.Expires.UTC().Format(time.RFC3339))})
+	}
+	return res.Value, config.AuthBearer, m.Key(), nil
+}
+
+// checkCertificate audits a warning, once per process, minter and
+// certificate, when the certificate of an Entra key expires within
+// certWarnBefore, and refuses an expired one. A bundle that cannot be parsed
+// is left to mint, which refuses it with ErrInvalidSecret.
+func (l *lease) checkCertificate(ctx context.Context, mintKey, side, credential string, key []byte) error {
+	g := l.g
+	g.mintMu.Lock()
+	notAfter, known := g.certExpiry[mintKey]
+	g.mintMu.Unlock()
+	if !known {
+		exp, err := mint.CertificateExpiry(key)
+		if err != nil {
+			return nil
+		}
+		notAfter = exp
+		g.mintMu.Lock()
+		g.certExpiry[mintKey] = exp
+		g.mintMu.Unlock()
+	}
+	now := time.Now()
+	date := notAfter.UTC().Format(time.DateOnly)
+	if !now.Before(notAfter) {
+		g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "credential_expired",
+			Message: fmt.Sprintf("%s: the certificate of key:%s expired on %s; create a new one (see the deployment guide)", side, credential, date)})
+		return errCredentialRejected()
+	}
+	if notAfter.Sub(now) < certWarnBefore {
+		warnID := mintKey + "|" + notAfter.UTC().Format(time.RFC3339)
+		g.mintMu.Lock()
+		seen := g.certWarned[warnID]
+		g.certWarned[warnID] = true
+		g.mintMu.Unlock()
+		if !seen {
+			g.record(ctx, l.p, audit.Event{Type: audit.TypeWarning, Target: l.name, Code: "certificate_expiring",
+				Message: fmt.Sprintf("%s: the certificate of key:%s expires on %s (in %d days); create a new one before then", side, credential, date, int(notAfter.Sub(now).Hours()/24))})
+		}
+	}
+	return nil
+}
+
+func errCredentialRejected() *Error {
+	return errf(CodeCredentialRejected, "credential for this target was rejected by the provider; tell the operator – retrying will not help").see("cloud")
+}
+
+// mintError maps a failed mint to a generic error for the agent. Details (the
+// provider's error code and bounded description – never a secret or token,
+// see mint.Error) go to the audit log only.
+func (l *lease) mintError(ctx context.Context, side string, err error) error {
+	rec := func(code string) {
+		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: code, Message: side + ": " + err.Error()})
+	}
+	var me *mint.Error
+	switch {
+	case errors.Is(err, mint.ErrWiped):
+		return l.g.errLocked(l.name)
+	case errors.Is(err, mint.ErrRejected), errors.Is(err, mint.ErrInvalidSecret):
+		rec("mint_rejected")
+		return errCredentialRejected()
+	case errors.Is(err, mint.ErrUnavailable):
+		rec("mint_unavailable")
+		msg := "the token provider for this target is unavailable – try again later"
+		if errors.As(err, &me) && me.RetryAfter > 0 {
+			msg = fmt.Sprintf("the token provider for this target is unavailable – try again in %d seconds", int(me.RetryAfter.Round(time.Second)/time.Second))
+		}
+		return errf(CodeUnavailable, "%s", msg).see("cloud")
+	case errors.Is(err, mint.ErrGrantExceeded):
+		// The App granted more than the configured permission set: it is
+		// misconfigured, and for ro the read guarantee would be gone.
+		rec("mint_escalated_grant")
+		return errf(CodeTarget, "unexpected answer from the token provider; tell the operator")
+	case errors.Is(err, mint.ErrBadResponse):
+		rec("mint_bad_response")
+		return errf(CodeTarget, "unexpected answer from the token provider; tell the operator")
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		rec("mint_timeout")
+		return errf(CodeUnavailable, "the token provider for this target did not answer in time – try again later")
+	default:
+		rec("mint_failed")
+		return errf(CodeTarget, "credential for this target is not available; tell the operator")
+	}
+}
+
+// tokenRejectedNote is what the caller learns when the target answered 401 to
+// a minted token: the token was dropped, the call is not repeated.
+const tokenRejectedNote = "the target rejected the minted token (HTTP 401); it was dropped and the next call mints a new one – this call was not retried"
+
+// dropRejected drops the cached token of mintKey after the target answered
+// 401 to it, and reports whether it did.
+func (g *Gate) dropRejected(ctx context.Context, l *lease, mintKey string, status int) bool {
+	if mintKey == "" || status != http.StatusUnauthorized {
+		return false
+	}
+	g.mint.WipeKey(mintKey)
+	g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "minted_token_rejected", Message: "the target answered 401 to a minted token; it was dropped"})
+	return true
+}

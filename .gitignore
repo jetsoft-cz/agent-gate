@@ -1,0 +1,21 @@
+# build output
+/bin/
+/dist/
+
+# local configs and keys – never commit
+*.local.toml
+*.key
+*.pem
+*.asc
+*.cred
+.env*
+/scripts/install/install.env
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# built binaries
+/agent-gate
+*.exe
