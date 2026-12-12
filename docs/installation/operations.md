@@ -5,7 +5,7 @@
 | What | Who | How |
 |---|---|---|
 | agent-gate code (binary) | a gate admin on the VM | `sudo agent-gate-upgrade` |
-| `agent-gate.toml` (targets, allowlists, rw filters) | anyone may propose (an agent opens a pull request); a gate admin applies | review and merge in your configuration repository → on the VM `sudo agent-gate-config-apply` |
+| `agent-gate.toml` (targets, allowlists, rw filters) | anyone may propose (an agent opens a pull request); a gate admin applies | review and merge in your configuration repository → on the VM `sudo agent-gate-config-apply` (pull, or `--file` after `scp`) |
 | Targets defined in the UI, assignments (role → target) | `agent-gate-admin` in the UI | [deploy.md §5a, §6](../deploy.md#5a-targets-defined-in-the-ui) |
 | Who holds which role | Entra admin | enterprise application → *Users and groups* |
 | Who may activate | Passbolt: sharing of the gate account's TOTP resource | [deploy.md §3](../deploy.md#3-passbolt-the-gates-one-account) |
@@ -51,16 +51,29 @@ keep the previous binary yourself.
 
 ## Changing the configuration: `agent-gate-config-apply`
 
-The configuration lives in your own git repository (`CONFIG_REPO`, `CONFIG_PATH` in `install.env`), read over HTTPS if it is public, or
-over SSH with its own deploy key (`/root/.ssh/agent-gate-config-deploy`, no write access). It is a separate key on purpose: GitHub accepts the
-first key offered and then refuses a repository the key does not belong to, so each script passes exactly its own key
-(`GIT_SSH_COMMAND -F /dev/null -i …`).
+Two ways to bring `agent-gate.toml` to the VM:
+
+- **From a file** – the simplest: a gate admin copies the file over SSH and applies it. No repository or deploy key on
+  the VM; keep the file in version control on your side anyway.
+
+  ```bash
+  scp agent-gate.toml <admin>@<vm>:/tmp/agent-gate.toml
+  ssh -t <admin>@<vm> sudo agent-gate-config-apply --file /tmp/agent-gate.toml
+  ```
+
+  The script works on a private copy of the file (it cannot change between check and install) and records its
+  SHA-256 and time in `/etc/agent-gate/config-commit`.
+- **From a repository** – the VM pulls it (`CONFIG_REPO`, `CONFIG_PATH` in `install.env`): over HTTPS if it is public,
+  over SSH with its own deploy key (`/root/.ssh/agent-gate-config-deploy`, no write access). It is a separate key on
+  purpose: GitHub accepts the first key offered and then refuses a repository the key does not belong to, so each script
+  passes exactly its own key (`GIT_SSH_COMMAND -F /dev/null -i …`). You get the commit list and the deployed commit.
 
 ```bash
-sudo agent-gate-config-apply          # latest commit of CONFIG_BRANCH: commits, diff, check-config, ask, apply, restart
-sudo agent-gate-config-apply <commit> # a specific commit
-sudo agent-gate-config-apply --check  # only show the diff and run check-config
-sudo agent-gate-config-apply --status
+sudo agent-gate-config-apply                 # latest commit of CONFIG_BRANCH: commits, diff, check-config, ask, apply, restart
+sudo agent-gate-config-apply <commit>        # a specific commit
+sudo agent-gate-config-apply --file <path>   # a file copied to the VM
+sudo agent-gate-config-apply --check [<commit>|--file <path>]   # only show the diff and run check-config
+sudo agent-gate-config-apply --status        # what is applied, SHA-256 of the installed file
 ```
 
 It validates the new file with the installed binary before anything changes, keeps the previous file as
@@ -70,9 +83,10 @@ It validates the new file with the installed binary before anything changes, kee
   before merging, so that `y` on the VM is not the first test.
 - Without branch protection on the configuration repository, whoever can push to it decides what the next apply
   deploys. Reading the diff before `y` is then the only control. Pass a specific commit when in doubt.
-- If the configuration also lives in a larger infrastructure repository applied by Ansible (as in our first
-  installation), the same rules hold: pulled on the VM with a read-only key, previewed with `--check --diff`, applied
-  by a person.
+- With `--file` the source of truth is wherever the admin keeps the file. Apply only what is committed there, so
+  that the next admin does not overwrite a change they never saw.
+- If the configuration also lives in a larger infrastructure repository, apply it from there with `--file` (or pull
+  it); do not let a second tool (Ansible etc.) write the same file, or the two overwrite each other.
 
 ## Certificates
 

@@ -28,8 +28,7 @@ the network between them.
 - the syslog receiver, if `[audit] forward` is set.
 
 The VM around it additionally needs: the DNS provider's API and Let's Encrypt (`acme-v02.api.letsencrypt.org`) for the
-certificate, the OS package mirrors for security updates, `github.com:22` for `agent-gate-upgrade` and
-`agent-gate-config-apply`, and DNS / NTP. If your network can filter outbound traffic, allow exactly these.
+certificate, the OS package mirrors for security updates, `github.com:443` for `agent-gate-upgrade` (`github.com:22` only for repositories given by SSH URL), and DNS / NTP. If your network can filter outbound traffic, allow exactly these.
 
 ## The targets
 

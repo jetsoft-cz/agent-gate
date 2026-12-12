@@ -30,8 +30,8 @@ machine, the network around it and the day-to-day work.
 
 - **One dedicated VM, nothing else on it.** The gate holds every credential to every target while somebody is
   activated. Treat the VM as a vault.
-- **Only people deploy the gate.** Code (`agent-gate-upgrade`) and configuration (`agent-gate-config-apply`) are pulled
-  by a person on the VM, who sees what changes and confirms. An agent may at most open a pull request. The gate never
+- **Only people deploy the gate.** Code (`agent-gate-upgrade`) and configuration (`agent-gate-config-apply`) are brought
+  to the VM by a person (pulled from git, or a configuration file copied over SSH), who sees what changes and confirms. An agent may at most open a pull request. The gate never
   has a target that points at itself: an agent must not be able to change the rules it is checked against.
 - **Agents hold no keys.** The machine where Claude Code runs reaches the gate on 443 and nothing on the gate VM
   besides.
@@ -47,7 +47,7 @@ machine, the network around it and the day-to-day work.
 | How does the gate reach the targets (same LAN, site-to-site VPN)? Which address will the targets see? | That address goes into every `from=` restriction | [network.md](network.md) |
 | Which host name, and which DNS provider issues the certificate (DNS-01)? | The name is bound into Entra (identifier URI) and into every passkey. Do not change it later | [deploy.md §2, §4, §13](../deploy.md) |
 | Who are the gate admins, who may activate? | Entra roles; sharing of the gate account's TOTP in Passbolt | [deploy.md §2, §3](../deploy.md) |
-| Where does the configuration live? | A git repository of yours (`agent-gate.toml`): a private one over SSH with a read-only deploy key, a public one over HTTPS | [operations.md](operations.md) |
+| Where does the configuration live? | `agent-gate.toml` in version control on your side: copied over SSH and applied with `--file` (simplest), or pulled by the VM from a repository (private over SSH with a read-only deploy key, public over HTTPS) | [operations.md](operations.md) |
 
 ## Order of work
 
@@ -64,8 +64,8 @@ machine, the network around it and the day-to-day work.
 7. **Passbolt**: the gate's account, its folder, its TOTP shared with the people who activate; `agent-gate enroll`
    seals the account key ([deploy.md §3](../deploy.md#3-passbolt-the-gates-one-account)).
 8. **Targets**: accounts and keys on each target ([targets.md](targets.md)), resources in the gate's Passbolt folder.
-9. **Configuration**: `agent-gate.toml` in your repository, then on the VM `sudo agent-gate-upgrade` (builds the binary)
-   and `sudo agent-gate-config-apply`.
+9. **Configuration**: on the VM `sudo agent-gate-upgrade` (builds the binary), then `agent-gate.toml` with
+   `sudo agent-gate-config-apply --file …` (after `scp`) or from your repository ([operations.md](operations.md)).
 10. **Start**: run the install script once more. It starts `agent-gate` when the binary, the configuration, the
     certificate and the sealed Passbolt key all exist.
 11. **Assignments, people, agents**: [deploy.md §6, §9, §10](../deploy.md#6-assignments-permission-role--target).
