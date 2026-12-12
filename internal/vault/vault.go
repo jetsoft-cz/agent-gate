@@ -20,6 +20,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -314,8 +315,13 @@ func (v *Vault) Values() [][]byte {
 	defer v.mu.Unlock()
 	v.pruneLocked()
 	out := make([][]byte, 0, len(v.secrets))
-	for _, s := range v.secrets {
+	for k, s := range v.secrets {
 		out = append(out, append([]byte(nil), s...))
+		// a token with a username field is also sent as "user:password"
+		// (basic, digest): mask that form and its base64 too
+		if u := v.meta[k].Username; u != "" && strings.HasPrefix(k, string(KindToken)+":") {
+			out = append(out, UserPassword(u, s))
+		}
 	}
 	return out
 }
@@ -395,4 +401,22 @@ func Wipe(b []byte) {
 	for i := range b {
 		b[i] = 0
 	}
+}
+
+// UserPassword returns the "user:password" value basic and digest auth send
+// for a token resource: with the resource's username field set, that
+// username, a colon and the resource's password (the password may contain
+// colons); without it, the password field as it is, which must then hold
+// "user:password" itself. A password that already starts with
+// "<username>:" is taken as it is too (resources stored the old way with
+// the username filled in for reference). The caller wipes both values.
+func UserPassword(username string, password []byte) []byte {
+	u := strings.TrimSpace(username)
+	if u == "" || bytes.HasPrefix(password, []byte(u+":")) {
+		return append([]byte(nil), password...)
+	}
+	out := make([]byte, 0, len(u)+1+len(password))
+	out = append(out, u...)
+	out = append(out, ':')
+	return append(out, password...)
 }

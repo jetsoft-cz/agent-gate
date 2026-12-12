@@ -113,7 +113,12 @@ func (g *Gate) mintedKeys(target string) []string {
 // minter's key for a minted token ("" otherwise). The caller wipes cred.
 func (l *lease) httpCredential(ctx context.Context, a *config.Access, side string) (cred []byte, auth, mintKey string, err error) {
 	if !a.Minted() {
-		b, err := l.secret(ctx, vault.KindToken, a.Credential)
+		b, meta, err := l.secretWithMeta(ctx, vault.KindToken, a.Credential)
+		if err == nil && (a.Auth == config.AuthBasic || a.Auth == config.AuthDigest) {
+			joined := vault.UserPassword(meta.Username, b)
+			vault.Wipe(b)
+			b = joined
+		}
 		return b, a.Auth, "", err
 	}
 	m := l.g.minter(l.name, side)

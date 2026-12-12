@@ -618,21 +618,28 @@ func (g *Gate) admit(p access.Principal, target string, need access.Right) (*lea
 // refusal is audited (credential_binding) and the caller gets the same
 // generic error as for a missing credential.
 func (l *lease) secret(ctx context.Context, kind vault.Kind, name string) ([]byte, error) {
+	b, _, err := l.secretWithMeta(ctx, kind, name)
+	return b, err
+}
+
+// secretWithMeta is secret that also returns the metadata of the
+// credential's Passbolt resource (e.g. its username for basic and digest).
+func (l *lease) secretWithMeta(ctx context.Context, kind vault.Kind, name string) ([]byte, vault.Meta, error) {
 	b, meta, err := l.getWithMeta(kind, name)
 	switch {
 	case errors.Is(err, vault.ErrLocked):
-		return nil, l.g.errLocked(l.name)
+		return nil, vault.Meta{}, l.g.errLocked(l.name)
 	case err != nil:
 		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "credential_missing", Message: err.Error()})
-		return nil, errNoCredential()
+		return nil, vault.Meta{}, errNoCredential()
 	}
 	if err := l.bound(name, meta); err != nil {
 		vault.Wipe(b)
 		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "credential_binding",
 			Message: fmt.Sprintf("Passbolt resource %q may not be used by this target: %v", string(kind)+":"+name, err)})
-		return nil, errNoCredential()
+		return nil, vault.Meta{}, errNoCredential()
 	}
-	return b, nil
+	return b, meta, nil
 }
 
 // bound checks the binding of a UI target's credential for every access of

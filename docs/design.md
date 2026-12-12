@@ -87,7 +87,7 @@ This document describes the tool as built. Where it is heading is described in [
 A call without a live activation returns `locked`: "ask the user to activate their access in the agent-gate UI".
 
 ### 4.3 Resource naming in Passbolt
-Credential forms: `ssh:<credential>` = OpenSSH private key, `token:<credential>` = HTTP token or `user:password`, `key:<credential>` = PEM private key material for [minted credentials](#54-minted-credentials) (an Entra service principal's RSA private key together with its certificate, or a GitHub App's private key). Other names (`wg:…`, the TOTP resource, unknown kinds) are ignored. Targets in the config refer to credential names, never to values; which kind is read follows from the access: `ssh` targets → `ssh:`, `http` with `auth = bearer | basic | digest | header:<Name>` → `token:` (`basic` and `digest` take `user:password`), `http` with a minted `auth` → `key:`.
+Credential forms: `ssh:<credential>` = OpenSSH private key, `token:<credential>` = HTTP token or `user:password`, `key:<credential>` = PEM private key material for [minted credentials](#54-minted-credentials) (an Entra service principal's RSA private key together with its certificate, or a GitHub App's private key). Other names (`wg:…`, the TOTP resource, unknown kinds) are ignored. Targets in the config refer to credential names, never to values; which kind is read follows from the access: `ssh` targets → `ssh:`, `http` with `auth = bearer | basic | digest | header:<Name>` → `token:` (`basic` and `digest` take `user:password`: with the resource's username field set, the gate sends that username, a colon and the resource's password, which may then contain colons; without it the password field holds `user:password` itself, and a password already starting with `<username>:` is taken as it is – added 2026-12-12), `http` with a minted `auth` → `key:`.
 
 ### 4.4 Verified about `go-passbolt` (2026-11-18)
 - Latest tag `v0.8.4` (2026-11-05), MIT, tested against Passbolt API ≥ 5.6.1.
@@ -343,7 +343,7 @@ Applies to `ro` output, `rw` results and the audit log – not to the content of
   - `option (key|password|private_key|preshared_key) '…'` (UCI),
   - YAML/JSON keys `token|api_key|password|secret|access_token|refresh_token`,
   - RouterOS `password=`, `private-key=`.
-- **Known values:** every secret currently loaded in the vault and every minted token currently cached (§5.4) is also masked literally, for everybody, should it ever appear in output (implemented; the pattern rules come in M3); a `user:password` value also as its password part and as the base64 form basic auth sends. The values are taken before the call runs and again when its output is masked, and both sets are masked: an activation ending during the call (its secrets wiped) does not unmask the output.
+- **Known values:** every secret currently loaded in the vault and every minted token currently cached (§5.4) is also masked literally, for everybody, should it ever appear in output (implemented; the pattern rules come in M3); a `user:password` value also as its password part and as the base64 form basic auth sends (for a token resource with a username field, the joined `username:password` too). The values are taken before the call runs and again when its output is masked, and both sets are masked: an activation ending during the call (its secrets wiped) does not unmask the output.
 - Rules live in the config; a default rule set ships with the code and its tests.
 
 ## 8. MCP interface (for the agent)
