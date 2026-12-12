@@ -25,8 +25,8 @@ import (
 
 type Spec struct {
 	BaseURL        string
-	Auth           string // bearer | basic | header:<Name>
-	Secret         []byte // token, or "user:password" for basic
+	Auth           string // bearer | basic | digest | header:<Name>
+	Secret         []byte // token, or "user:password" for basic and digest
 	TLSFingerprint string // optional SHA-256 of the leaf certificate (hex, colons allowed)
 	// TLSServerName optionally replaces the host of BaseURL as the name sent
 	// in SNI and verified in the certificate (CA verification stays on): for
@@ -188,21 +188,33 @@ func Do(ctx context.Context, s Spec, r Request) (*Response, error) {
 		max = exec.DefaultMaxOutput
 	}
 
-	var body io.Reader
-	if r.Body != "" {
-		body = strings.NewReader(r.Body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
-	if err != nil {
-		return nil, err
-	}
 	if err := CheckHeaders(r.Headers); err != nil {
 		return nil, err
 	}
-	for k, v := range r.Headers {
-		req.Header.Set(k, v)
+	newReq := func() (*http.Request, error) {
+		var body io.Reader
+		if r.Body != "" {
+			body = strings.NewReader(r.Body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range r.Headers {
+			req.Header.Set(k, v)
+		}
+		return req, nil
 	}
-	if err := setAuth(req, s.Auth, s.Secret); err != nil {
+	req, err := newReq()
+	if err != nil {
+		return nil, err
+	}
+	if s.Auth == "digest" {
+		// Fail before anything is sent when the credential cannot answer a challenge.
+		if !bytes.Contains(s.Secret, []byte(":")) {
+			return nil, errors.New(`digest auth credential must be "user:password"`)
+		}
+	} else if err := setAuth(req, s.Auth, s.Secret); err != nil {
 		return nil, err
 	}
 
@@ -213,6 +225,26 @@ func Do(ctx context.Context, s Spec, r Request) (*Response, error) {
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: %w", method, u.Redacted(), err)
+	}
+	if s.Auth == "digest" && resp.StatusCode == http.StatusUnauthorized {
+		// The first request carried no credential; answer the challenge once.
+		c, ok := pickDigest(digestChallenges(resp.Header))
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		if !ok {
+			return nil, fmt.Errorf("%s %s: 401 without a supported Digest challenge (MD5 / SHA-256, qop auth)", method, u.Redacted())
+		}
+		if req, err = newReq(); err != nil {
+			return nil, err
+		}
+		a, err := digestAuthorization(c, method, req.URL.RequestURI(), s.Secret)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", a)
+		if resp, err = client.Do(req); err != nil {
+			return nil, fmt.Errorf("%s %s: %w", method, u.Redacted(), err)
+		}
 	}
 	defer resp.Body.Close()
 

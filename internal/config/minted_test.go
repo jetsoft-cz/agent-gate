@@ -137,7 +137,7 @@ func TestMintedInvalid(t *testing.T) {
 		{"minted fields on an ssh target", `user = "reader", credential = "box" }`, `user = "reader", credential = "box", auth = "github-app", app_id = "1", permissions = { contents = "read" } }`,
 			[]string{"targets.box.ro: auth / extra_routes are for http targets", "targets.box.ro: app_id / permissions are minted-credential settings of http targets"}},
 		{"unknown auth", `auth = "github-app", credential = "github-app-key", app_id = "123456", installation_id = "7890", permissions = { contents = "write"`,
-			`auth = "github-pat", credential = "github-app-key", app_id = "123456", installation_id = "7890", permissions = { contents = "write"`, []string{"rw.auth must be bearer, basic, header:<Name>, entra-client-credentials or github-app"}},
+			`auth = "github-pat", credential = "github-app-key", app_id = "123456", installation_id = "7890", permissions = { contents = "write"`, []string{"rw.auth must be bearer, basic, digest, header:<Name>, entra-client-credentials or github-app"}},
 		{"rw with why", `rw = { auth = "entra-client-credentials"`, `rw = { why = "x", auth = "entra-client-credentials"`, []string{"rw takes no mode, extra_routes or why"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -115,7 +115,8 @@ kind             = "http"
 description      = "IP cameras, viewer account"
 base_url         = "http://192.168.2.11"
 allow_plain_http = true
-ro = { mode = "http-trusted", credential = "cam", auth = "basic", why = "viewer role cannot change settings" }
+# IP cameras usually accept only Digest; "cam" is the resource token:cam = "user:password" (basic works the same way).
+ro = { mode = "http-trusted", credential = "cam", auth = "digest", why = "viewer role cannot change settings" }
 
 # ── cloud APIs with minted credentials (design §5.4, deploy §11) ────────────
 # Azure: a service principal authenticating with a certificate; GitHub: a GitHub App. The long-lived private key is

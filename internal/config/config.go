@@ -275,7 +275,7 @@ type Access struct {
 	Allowlist  string `toml:"allowlist"`
 	Prefix     string `toml:"prefix"`
 	// Auth is how an http target is authenticated: a static credential from
-	// the vault ("token:<credential>") sent as bearer | basic |
+	// the vault ("token:<credential>") sent as bearer | basic | digest |
 	// header:<Name>, or a minted token (AuthEntra, AuthGitHubApp) obtained
 	// with the PEM key "key:<credential>" and sent as a bearer token.
 	Auth        string   `toml:"auth"`
@@ -303,6 +303,7 @@ type Access struct {
 const (
 	AuthBearer    = "bearer"
 	AuthBasic     = "basic"
+	AuthDigest    = "digest"
 	AuthEntra     = "entra-client-credentials"
 	AuthGitHubApp = "github-app"
 )
@@ -1068,12 +1069,12 @@ func httpAccess(where string, a *Access, ro bool) []error {
 				}
 			}
 		}
-	case a.Auth == AuthBearer || a.Auth == AuthBasic || reHeader.MatchString(a.Auth):
+	case a.Auth == AuthBearer || a.Auth == AuthBasic || a.Auth == AuthDigest || reHeader.MatchString(a.Auth):
 		if f := append(entraF, ghF...); len(f) > 0 {
 			add(": %s are only for auth = %q or %q", strings.Join(f, " / "), AuthEntra, AuthGitHubApp)
 		}
 	default:
-		add(".auth must be bearer, basic, header:<Name>, %s or %s, got %q", AuthEntra, AuthGitHubApp, a.Auth)
+		add(".auth must be bearer, basic, digest, header:<Name>, %s or %s, got %q", AuthEntra, AuthGitHubApp, a.Auth)
 	}
 	if a.Minted() {
 		if _, err := a.NewMinter(nil); err != nil {

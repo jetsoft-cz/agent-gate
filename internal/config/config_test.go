@@ -270,7 +270,7 @@ func TestInvalid(t *testing.T) {
 		{"option with dashes", `deny_options = ["clear", `, `deny_options = ["--clear", `, "without dashes"},
 		{"bad pattern", `args_pattern = 'list(`, `args_pattern = '(list(`, "args_pattern"},
 		{"bad glob", `"/etc/dropbear/*"]`, `"[x"]`, "invalid glob"},
-		{"no ro", "ro = { mode = \"http-trusted\", credential = \"cam\", auth = \"basic\", why = \"viewer role cannot change settings\" }", "", "ro is required"},
+		{"no ro", "ro = { mode = \"http-trusted\", credential = \"cam\", auth = \"digest\", why = \"viewer role cannot change settings\" }", "", "ro is required"},
 		{"bad kind", `kind        = "ssh"
 description = "MikroTik`, `kind        = "telnet"
 description = "MikroTik`, "kind must be"},
