@@ -169,6 +169,10 @@ type Target struct {
 	// certificate instead of the host of BaseURL – for a target reached by IP
 	// whose certificate names only a DNS name. CA verification stays on.
 	TLSServerName string  `toml:"tls_server_name"`
+	// TLSLegacyRSA (https only) also offers the TLS 1.2 RSA key exchange
+	// suites Go no longer offers by default – for old devices (IP cameras)
+	// that know nothing else. No forward secrecy; certificate checks unchanged.
+	TLSLegacyRSA bool `toml:"tls_legacy_rsa"`
 	RO            *Access `toml:"ro"`
 	RW            *Access `toml:"rw"`
 	// UnlockTTL optionally shortens (or, up to max_ttl, lengthens) how long a
@@ -769,8 +773,8 @@ func (c *Config) validateTarget(name string, t Target, maxTTL time.Duration) []e
 		if !reHostKey.MatchString(t.HostKey) {
 			add("host_key must be a pinned public key (\"ssh-ed25519 AAAA…\")")
 		}
-		if t.BaseURL != "" || t.AllowPlainHTTP || t.TLSFingerprint != "" || t.TLSServerName != "" {
-			add("base_url / allow_plain_http / tls_fingerprint / tls_server_name are for http targets")
+		if t.BaseURL != "" || t.AllowPlainHTTP || t.TLSFingerprint != "" || t.TLSServerName != "" || t.TLSLegacyRSA {
+			add("base_url / allow_plain_http / tls_fingerprint / tls_server_name / tls_legacy_rsa are for http targets")
 		}
 		if t.RO != nil {
 			switch t.RO.Mode {
@@ -817,6 +821,9 @@ func (c *Config) validateTarget(name string, t Target, maxTTL time.Duration) []e
 			add("base_url scheme must be http or https")
 		case u.RawQuery != "" || u.Fragment != "" || u.User != nil:
 			add("base_url must not contain a query, fragment or credentials")
+		}
+		if t.TLSLegacyRSA && err == nil && u.Scheme != "https" {
+			add("tls_legacy_rsa needs an https base_url")
 		}
 		if t.TLSServerName != "" {
 			if err == nil && u.Scheme != "https" {

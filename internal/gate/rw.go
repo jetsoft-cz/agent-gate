@@ -732,7 +732,7 @@ func (g *Gate) rwHTTP(ctx context.Context, l *lease, req httpexec.Request) appro
 	defer vault.Wipe(secret)
 	m := g.outMask(secret)
 	res, err := httpexec.Do(ctx, httpexec.Spec{
-		BaseURL: t.BaseURL, Auth: auth, Secret: secret, TLSFingerprint: t.TLSFingerprint, TLSServerName: t.TLSServerName,
+		BaseURL: t.BaseURL, Auth: auth, Secret: secret, TLSFingerprint: t.TLSFingerprint, TLSServerName: t.TLSServerName, TLSLegacyRSA: t.TLSLegacyRSA,
 		Timeout: g.rwTimeout(), MaxBody: g.MaxOutput,
 	}, req)
 	if err != nil {

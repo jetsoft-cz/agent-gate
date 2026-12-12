@@ -327,7 +327,7 @@ func (g *Gate) fetchSource(ctx context.Context, p access.Principal, n int, pf *a
 	m := g.outMask(secret)
 	do := func(path, accept string, max int) (*httpexec.Response, error) {
 		req := httpexec.Request{Method: "GET", Path: path, Headers: map[string]string{"Accept": accept, "X-GitHub-Api-Version": "2022-11-28"}}
-		res, err := httpexec.Do(ctx, httpexec.Spec{BaseURL: l.target.BaseURL, Auth: auth, Secret: secret, TLSFingerprint: l.target.TLSFingerprint, TLSServerName: l.target.TLSServerName,
+		res, err := httpexec.Do(ctx, httpexec.Spec{BaseURL: l.target.BaseURL, Auth: auth, Secret: secret, TLSFingerprint: l.target.TLSFingerprint, TLSServerName: l.target.TLSServerName, TLSLegacyRSA: l.target.TLSLegacyRSA,
 			Timeout: g.callTimeout(), MaxBody: max}, req)
 		e := audit.Event{Type: audit.TypeRO, Target: l.name, Method: "GET", Path: path, Message: "put_file: fetch from source " + pf.Source}
 		if err != nil {

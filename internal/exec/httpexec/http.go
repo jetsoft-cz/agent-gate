@@ -33,6 +33,8 @@ type Spec struct {
 	// targets reached by IP whose certificate carries only a DNS name. The
 	// connection still goes to the host of BaseURL, and so does the Host header.
 	TLSServerName string
+	// TLSLegacyRSA also offers the TLS 1.2 RSA key exchange suites (old devices).
+	TLSLegacyRSA bool
 	Timeout       time.Duration
 	MaxBody       int // 0 = 256 KiB
 }
@@ -289,6 +291,14 @@ var rootCAs *x509.CertPool
 
 func newClient(s Spec, timeout time.Duration) (*http.Client, error) {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAs}
+	if s.TLSLegacyRSA {
+		// An explicit list is used as given: Go's secure suites plus the RSA
+		// key exchange ones it dropped from the defaults (Go 1.22).
+		for _, c := range tls.CipherSuites() {
+			tlsCfg.CipherSuites = append(tlsCfg.CipherSuites, c.ID)
+		}
+		tlsCfg.CipherSuites = append(tlsCfg.CipherSuites, tls.TLS_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_RSA_WITH_AES_256_GCM_SHA384)
+	}
 	if s.TLSServerName != "" {
 		if s.TLSFingerprint != "" {
 			// two verification policies; config validation refuses this too
