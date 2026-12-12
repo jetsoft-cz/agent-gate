@@ -79,7 +79,10 @@ apt-get install -y -qq --no-install-recommends nftables git ca-certificates curl
 tss=()
 for base in esys-3.0.2-0 rc0 mu-4.0.1-0 mu0 tcti-device0; do
   for suffix in t64 ""; do
-    if apt-cache show "libtss2-$base$suffix" >/dev/null 2>&1; then tss+=("libtss2-$base$suffix"); break; fi
+    # A candidate, not just a name: Ubuntu 24.04 still knows libtss2-mu0 (replaced by the t64 package) and
+    # apt-cache show succeeds for it, but it has no installable version.
+    cand=$(apt-cache policy "libtss2-$base$suffix" 2>/dev/null | awk '/Candidate:/ {print $2}')
+    if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then tss+=("libtss2-$base$suffix"); break; fi
   done
 done
 if [ ${#tss[@]} -gt 0 ]; then
