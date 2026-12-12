@@ -77,7 +77,7 @@ What it sets up:
 | Updates | `unattended-upgrades` on (security updates) |
 | Gate | system user `agent-gate`, `/etc/agent-gate` (root:agent-gate 0750), `/var/lib/agent-gate` and `/var/log/agent-gate` (0700), the hardened unit `agent-gate.service` |
 | Certificate | pinned `lego` (SHA-256 checked), hook, `agent-gate-cert.service` + daily timer for your DNS provider; issues the first certificate once the DNS credentials are sealed |
-| Build and deploy | pinned Go toolchain (SHA-256 checked), read-only deploy keys for the agent-gate repository and your configuration repository, `/usr/local/sbin/agent-gate-upgrade` and `agent-gate-config-apply` |
+| Build and deploy | pinned Go toolchain (SHA-256 checked), agent-gate repository over HTTPS (or a read-only deploy key for an SSH URL), the same for your configuration repository, `/usr/local/sbin/agent-gate-upgrade` and `agent-gate-config-apply` |
 | Start | enables `agent-gate` only when binary, config, certificate and sealed Passbolt key exist; then lists what is still missing and the listening sockets |
 
 **Before you close your SSH session** after the first run (or after changing `SSH_SOURCES`, `ADMIN_USER` or the key),

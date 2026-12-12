@@ -2,7 +2,7 @@
 # Installed by agent-gate-install.sh as /usr/local/sbin/agent-gate-upgrade.
 #
 # Builds and deploys agent-gate from its repository (GATE_REPO in /etc/agent-gate/admin-scripts.env),
-# read with the deploy key /root/.ssh/agent-gate-deploy (no write access):
+# over HTTPS (public repository, no key) or over SSH with the deploy key /root/.ssh/agent-gate-deploy (no write access):
 #   sudo agent-gate-upgrade                  latest origin/main: shows the new commits, asks, builds, deploys
 #   sudo agent-gate-upgrade <commit|tag>     a specific version
 #   sudo agent-gate-upgrade --test [<ref>]   also runs go test ./... before deploying (slow)
@@ -33,9 +33,14 @@ export PATH=/usr/local/go/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export GOTOOLCHAIN=local CGO_ENABLED=0
 export GOPATH=$BUILD/gopath GOCACHE=$BUILD/cache
 export GIT_TERMINAL_PROMPT=0
-# Exactly this key, ignoring /root/.ssh/config: GitHub accepts the first key offered and then refuses a repository
-# that key does not belong to.
-export GIT_SSH_COMMAND="ssh -F /dev/null -i $KEY -o IdentitiesOnly=yes -o UserKnownHostsFile=/root/.ssh/known_hosts -o StrictHostKeyChecking=yes"
+# SSH URL (git@host:path, ssh://) = deploy key; HTTPS = anonymous read of a public repository, no key.
+USE_KEY=1
+case "$GATE_REPO" in http://*|https://*) USE_KEY=0 ;; esac
+if [ "$USE_KEY" -eq 1 ]; then
+  # Exactly this key, ignoring /root/.ssh/config: GitHub accepts the first key offered and then refuses a repository
+  # that key does not belong to.
+  export GIT_SSH_COMMAND="ssh -F /dev/null -i $KEY -o IdentitiesOnly=yes -o UserKnownHostsFile=/root/.ssh/known_hosts -o StrictHostKeyChecking=yes"
+fi
 
 service_enabled() { systemctl is-enabled --quiet agent-gate 2>/dev/null; }
 
@@ -79,12 +84,17 @@ case "${1:-}" in
 esac
 
 command -v go >/dev/null || die "Go not found in /usr/local/go – run agent-gate-install.sh"
-[ -f "$KEY" ] || die "deploy key $KEY missing – run agent-gate-install.sh"
+if [ "$USE_KEY" -eq 1 ]; then
+  [ -f "$KEY" ] || die "deploy key $KEY missing – run agent-gate-install.sh"
+  hint="is $KEY.pub a deploy key (read-only) of the repository?"
+else
+  hint="is the repository public?"
+fi
 
 # --- source ---------------------------------------------------------------------------------------------
 if [ ! -d "$SRC/.git" ]; then
   echo "Cloning $GATE_REPO …"
-  git clone --quiet "$GATE_REPO" "$SRC" || die "clone failed – is $KEY.pub a deploy key (read-only) of the repository?"
+  git clone --quiet "$GATE_REPO" "$SRC" || die "clone failed – $hint"
 fi
 git -C "$SRC" remote set-url origin "$GATE_REPO"
 git -C "$SRC" fetch --quiet --prune --tags origin || die "git fetch failed"

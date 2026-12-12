@@ -47,7 +47,7 @@ machine, the network around it and the day-to-day work.
 | How does the gate reach the targets (same LAN, site-to-site VPN)? Which address will the targets see? | That address goes into every `from=` restriction | [network.md](network.md) |
 | Which host name, and which DNS provider issues the certificate (DNS-01)? | The name is bound into Entra (identifier URI) and into every passkey. Do not change it later | [deploy.md §2, §4, §13](../deploy.md) |
 | Who are the gate admins, who may activate? | Entra roles; sharing of the gate account's TOTP in Passbolt | [deploy.md §2, §3](../deploy.md) |
-| Where does the configuration live? | A git repository of yours (`agent-gate.toml`), pulled with a read-only deploy key | [operations.md](operations.md) |
+| Where does the configuration live? | A git repository of yours (`agent-gate.toml`): a private one over SSH with a read-only deploy key, a public one over HTTPS | [operations.md](operations.md) |
 
 ## Order of work
 
@@ -56,9 +56,9 @@ machine, the network around it and the day-to-day work.
 2. **VM**: create it with UEFI, Secure Boot, a TPM 2.0 / vTPM and no swap ([vm.md](vm.md), [azure.md](azure.md)).
 3. **DNS**: an A record for the host name: public if the gate is exposed, otherwise only in your internal resolver.
 4. **Base setup**: copy `scripts/install/` to the VM, fill in `install.env`, `sudo bash agent-gate-install.sh`
-   ([vm.md](vm.md#the-install-script)). It prints the deploy keys and what is still missing.
-5. **Deploy keys**: add the printed public keys to the agent-gate repository and to your configuration repository,
-   **without write access**.
+   ([vm.md](vm.md#the-install-script)). It prints what is still missing, and deploy keys for repositories given by SSH URL.
+5. **Deploy keys** (only for SSH URLs): add the printed public keys to those repositories, **without write access**.
+   The agent-gate repository itself is public and read over HTTPS without a key.
 6. **Certificate**: a person seals the DNS API key with `systemd-creds` (the script prints the commands) and runs the
    install script again, which issues the certificate.
 7. **Passbolt**: the gate's account, its folder, its TOTP shared with the people who activate; `agent-gate enroll`

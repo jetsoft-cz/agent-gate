@@ -27,13 +27,17 @@ warn() { echo "WARNING: $*" >&2; }
 : "${GATE_DOMAIN:?set in $ENV_FILE}" "${ACME_EMAIL:?set in $ENV_FILE}" "${ADMIN_USER:?set in $ENV_FILE}"
 : "${SSH_SOURCES:?set in $ENV_FILE}" "${HTTPS_SOURCES:?set in $ENV_FILE}"
 : "${LEGO_DNS_PROVIDER:?}" "${LEGO_DNS_CREDENTIALS:?}" "${LEGO_VERSION:?}" "${LEGO_SHA256:?}"
-: "${GO_VERSION:?}" "${GO_SHA256:?}" "${GATE_REPO:?}"
+: "${GO_VERSION:?}" "${GO_SHA256:?}"
+# Public repository over HTTPS by default: no key, anyone can install. An SSH URL (fork, private copy) uses a deploy key.
+GATE_REPO=${GATE_REPO:-https://github.com/jetsoft-cz/agent-gate.git}
 SSH_SOURCES6=${SSH_SOURCES6:-}
 HTTPS_SOURCES6=${HTTPS_SOURCES6:-}
 ADMIN_PUBKEY_FILE=${ADMIN_PUBKEY_FILE:-}
 CONFIG_REPO=${CONFIG_REPO:-}
 CONFIG_PATH=${CONFIG_PATH:-agent-gate.toml}
 CONFIG_BRANCH=${CONFIG_BRANCH:-main}
+# SSH URL (git@host:path, ssh://) = deploy key; HTTPS = anonymous read of a public repository.
+ssh_url() { case "$1" in ""|http://*|https://*) return 1 ;; *) return 0 ;; esac; }
 QGA_RESTRICT=${QGA_RESTRICT:-yes}
 AZURE_DISABLE_EXTENSIONS=${AZURE_DISABLE_EXTENSIONS:-no}
 case "$ADMIN_PUBKEY_FILE" in /*|"") ;; *) ADMIN_PUBKEY_FILE=$HERE/$ADMIN_PUBKEY_FILE ;; esac
@@ -245,9 +249,12 @@ ln -sfn "/usr/local/go-$GO_VERSION" /usr/local/go
 
 grep -qxF "$GITHUB_HOSTKEY" /root/.ssh/known_hosts 2>/dev/null || echo "$GITHUB_HOSTKEY" >> /root/.ssh/known_hosts
 chmod 0600 /root/.ssh/known_hosts
-# Keys are created on the VM and never leave it; only the public part goes to GitHub, as a deploy key WITHOUT write access.
-[ -f /root/.ssh/agent-gate-deploy ] || ssh-keygen -q -t ed25519 -N "" -C "agent-gate@$(hostname)-readonly" -f /root/.ssh/agent-gate-deploy
-if [ -n "$CONFIG_REPO" ]; then
+# Deploy keys only for SSH URLs. They are created on the VM and never leave it; only the public part goes to GitHub,
+# as a deploy key WITHOUT write access.
+if ssh_url "$GATE_REPO"; then
+  [ -f /root/.ssh/agent-gate-deploy ] || ssh-keygen -q -t ed25519 -N "" -C "agent-gate@$(hostname)-readonly" -f /root/.ssh/agent-gate-deploy
+fi
+if ssh_url "$CONFIG_REPO"; then
   [ -f /root/.ssh/agent-gate-config-deploy ] || ssh-keygen -q -t ed25519 -N "" -C "agent-gate-config@$(hostname)-readonly" -f /root/.ssh/agent-gate-config-deploy
 fi
 put "$HERE/agent-gate-upgrade.sh" /usr/local/sbin/agent-gate-upgrade 0755 || true
@@ -339,12 +346,19 @@ fi
 
 # --- summary --------------------------------------------------------------------------------------------
 note "Summary"
-echo "Deploy key for $GATE_REPO (GitHub → Settings → Deploy keys, WITHOUT write access):"
-echo "  $(cat /root/.ssh/agent-gate-deploy.pub)"
-if [ -n "$CONFIG_REPO" ]; then
-  echo "Deploy key for $CONFIG_REPO (WITHOUT write access):"
-  echo "  $(cat /root/.ssh/agent-gate-config-deploy.pub)"
-fi
+deploy_key() { # url key-file
+  if ssh_url "$1"; then
+    echo "Deploy key for $1 (GitHub → Settings → Deploy keys, WITHOUT write access):"
+    echo "  $(cat "$2.pub")"
+  elif [ -n "$1" ]; then
+    echo "$1: HTTPS, no deploy key"
+    if [ -f "$2" ]; then
+      echo "  unused key $2 – remove it from the repository's deploy keys, then: sudo rm $2 $2.pub"
+    fi
+  fi
+}
+deploy_key "$GATE_REPO" /root/.ssh/agent-gate-deploy
+deploy_key "$CONFIG_REPO" /root/.ssh/agent-gate-config-deploy
 if [ ${#missing[@]} -gt 0 ]; then
   echo
   echo "Still missing – do it, then run this script again:"

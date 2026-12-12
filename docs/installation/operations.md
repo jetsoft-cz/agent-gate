@@ -20,8 +20,11 @@ breaks sign-ins in progress. Tell the people who are activated before upgrading 
 
 ## Upgrading agent-gate: `agent-gate-upgrade`
 
-The VM builds the binary itself from the agent-gate repository, read with a deploy key **without write access**
-(`/root/.ssh/agent-gate-deploy`, created by the install script).
+The VM builds the binary itself from the agent-gate repository (`GATE_REPO`). By default that is the public repository
+over HTTPS, read anonymously. With an SSH URL (a private fork) it is read with a deploy key **without write access**
+(`/root/.ssh/agent-gate-deploy`, created by the install script). Switching between the two: change `GATE_REPO`, run the
+install script; the next upgrade sets the new URL on the checkout. The install script then lists a key that is no
+longer used; remove it from GitHub and from the VM.
 
 ```bash
 sudo agent-gate-upgrade              # latest origin/main: shows the new commits, asks, builds, deploys
@@ -48,8 +51,8 @@ keep the previous binary yourself.
 
 ## Changing the configuration: `agent-gate-config-apply`
 
-The configuration lives in your own git repository (`CONFIG_REPO`, `CONFIG_PATH` in `install.env`), read with its own
-deploy key (`/root/.ssh/agent-gate-config-deploy`, no write access). It is a separate key on purpose: GitHub accepts the
+The configuration lives in your own git repository (`CONFIG_REPO`, `CONFIG_PATH` in `install.env`), read over HTTPS if it is public, or
+over SSH with its own deploy key (`/root/.ssh/agent-gate-config-deploy`, no write access). It is a separate key on purpose: GitHub accepts the
 first key offered and then refuses a repository the key does not belong to, so each script passes exactly its own key
 (`GIT_SSH_COMMAND -F /dev/null -i …`).
 
@@ -117,12 +120,12 @@ re-sealing.
 ## Rebuilding or moving the gate
 
 1. New VM ([vm.md](vm.md)), the **same host name** (passkeys and the Entra identifier URI are bound to it).
-2. `agent-gate-install.sh`, new deploy keys into GitHub, seal the DNS key, certificate.
+2. `agent-gate-install.sh`, new deploy keys into GitHub (SSH URLs only), seal the DNS key, certificate.
 3. Restore `/var/lib/agent-gate/*.json` (owner `agent-gate`, mode 0600).
 4. Seal the Passbolt account, `agent-gate-upgrade`, `agent-gate-config-apply`, run the install script to start.
 5. **If the address changed**: update every target's `from=` / `address=` restriction and the DNS record. Targets
    refuse the gate until then.
-6. Remove the old VM's deploy keys from GitHub and destroy the old VM and its disks.
+6. Remove the old VM's deploy keys (if any) from GitHub and destroy the old VM and its disks.
 
 ## OS updates and reboots
 

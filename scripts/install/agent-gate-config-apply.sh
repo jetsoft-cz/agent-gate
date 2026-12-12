@@ -2,7 +2,8 @@
 # Installed by agent-gate-install.sh as /usr/local/sbin/agent-gate-config-apply.
 #
 # Applies agent-gate.toml from your configuration repository (CONFIG_REPO, CONFIG_PATH, CONFIG_BRANCH in
-# /etc/agent-gate/admin-scripts.env), read with the deploy key /root/.ssh/agent-gate-config-deploy (no write access):
+# /etc/agent-gate/admin-scripts.env), over HTTPS (public repository, no key) or over SSH with the deploy key
+# /root/.ssh/agent-gate-config-deploy (no write access):
 #   sudo agent-gate-config-apply             latest commit of CONFIG_BRANCH: commits, diff, check-config, ask, apply
 #   sudo agent-gate-config-apply <commit>    a specific commit
 #   sudo agent-gate-config-apply --check [<commit>]   only the diff and check-config, nothing changes
@@ -29,8 +30,13 @@ CONFIG_BRANCH=${CONFIG_BRANCH:-main}
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export GIT_TERMINAL_PROMPT=0
-# Exactly this key: GitHub accepts the first key offered and then refuses a repository that key does not belong to.
-export GIT_SSH_COMMAND="ssh -F /dev/null -i $KEY -o IdentitiesOnly=yes -o UserKnownHostsFile=/root/.ssh/known_hosts -o StrictHostKeyChecking=yes"
+# SSH URL = deploy key; HTTPS = anonymous read of a public repository, no key.
+USE_KEY=1
+case "$CONFIG_REPO" in http://*|https://*) USE_KEY=0 ;; esac
+if [ "$USE_KEY" -eq 1 ]; then
+  # Exactly this key: GitHub accepts the first key offered and then refuses a repository that key does not belong to.
+  export GIT_SSH_COMMAND="ssh -F /dev/null -i $KEY -o IdentitiesOnly=yes -o UserKnownHostsFile=/root/.ssh/known_hosts -o StrictHostKeyChecking=yes"
+fi
 
 REF=origin/$CONFIG_BRANCH
 CHECK_ONLY=0
@@ -48,7 +54,12 @@ case "${1:-}" in
 esac
 
 [ -x "$BIN" ] || die "$BIN missing – deploy the binary first (agent-gate-upgrade)"
-[ -f "$KEY" ] || die "deploy key $KEY missing – set CONFIG_REPO and run agent-gate-install.sh"
+if [ "$USE_KEY" -eq 1 ]; then
+  [ -f "$KEY" ] || die "deploy key $KEY missing – set CONFIG_REPO and run agent-gate-install.sh"
+  hint="is $KEY.pub a deploy key (read-only) of the repository?"
+else
+  hint="is the repository public?"
+fi
 
 # --- repository -----------------------------------------------------------------------------------------
 # The checkout and its history are root's only: 0700 on the directory, also for a checkout made before.
@@ -56,7 +67,7 @@ install -d -m 0700 -o root -g root "$SRC"
 chmod 0700 "$SRC"
 if [ ! -d "$SRC/.git" ]; then
   echo "Cloning $CONFIG_REPO …"
-  git clone --quiet --no-checkout "$CONFIG_REPO" "$SRC" || die "clone failed – is $KEY.pub a deploy key (read-only) of the repository?"
+  git clone --quiet --no-checkout "$CONFIG_REPO" "$SRC" || die "clone failed – $hint"
 fi
 git -C "$SRC" remote set-url origin "$CONFIG_REPO"
 git -C "$SRC" fetch --quiet --prune origin || die "git fetch failed"
