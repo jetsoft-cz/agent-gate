@@ -142,14 +142,20 @@ func (p *Passbolt) FetchResources(ctx context.Context, otp string) (map[string]R
 	defer c.Logout(context.WithoutCancel(ctx)) //nolint:errcheck // best effort; also zeroes the client's key
 
 	Report(ctx, StageList, 0, 0)
-	resources, err := c.GetResources(ctx, &api.GetResourcesOptions{FilterHasParent: []string{p.FolderID}})
+	// One request for the whole folder with every resource's encrypted
+	// secret, instead of three requests per resource (resource, type,
+	// secret); the secrets are decrypted here. Resource types are fetched
+	// once per type; a secret the list does not carry is fetched as before.
+	resources, err := c.GetResources(ctx, &api.GetResourcesOptions{FilterHasParent: []string{p.FolderID},
+		ContainSecret: true})
 	if err != nil {
 		return nil, fmt.Errorf("listing Passbolt folder: %w", err)
 	}
+	types := map[string]api.ResourceType{}
 	out := make(map[string]Resource, len(resources))
 	for i, r := range resources {
 		Report(ctx, StageFetch, i, len(resources))
-		_, name, username, uri, password, description, err := helper.GetResource(ctx, c, r.ID)
+		name, username, uri, password, description, err := p.decrypt(ctx, c, r, types)
 		if err != nil {
 			return nil, fmt.Errorf("reading Passbolt resource %s: %w", r.ID, err)
 		}
@@ -160,6 +166,34 @@ func (p *Passbolt) FetchResources(ctx context.Context, otp string) (map[string]R
 	}
 	Report(ctx, StageFetch, len(resources), len(resources))
 	return out, nil
+}
+
+// decrypt reads one resource of the folder listing: its secret from the
+// listing where present (otherwise fetched), its type fetched once per type
+// (cached in types), then decrypted locally (helper.GetResourceFromData, as
+// helper.GetResource does after its own three requests).
+func (p *Passbolt) decrypt(ctx context.Context, c *api.Client, r api.Resource, types map[string]api.ResourceType) (name, username, uri, password, description string, err error) {
+	rType, ok := types[r.ResourceTypeID]
+	if !ok {
+		t, err := c.GetResourceType(ctx, r.ResourceTypeID)
+		if err != nil {
+			return "", "", "", "", "", fmt.Errorf("getting resource type: %w", err)
+		}
+		rType = *t
+		types[r.ResourceTypeID] = rType
+	}
+	var secret api.Secret
+	if len(r.Secrets) > 0 && r.Secrets[0].Data != "" {
+		secret = r.Secrets[0]
+	} else {
+		s, err := c.GetSecret(ctx, r.ID)
+		if err != nil {
+			return "", "", "", "", "", fmt.Errorf("getting resource secret: %w", err)
+		}
+		secret = *s
+	}
+	_, name, username, uri, password, description, err = helper.GetResourceFromData(c, r, secret, rType)
+	return name, username, uri, password, description, err
 }
 
 // Verify checks that a key, passphrase and OTP can log in, and returns the

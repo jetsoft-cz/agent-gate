@@ -874,9 +874,12 @@ func (g *Gate) ActivateWith(ctx context.Context, p access.Principal, otp string,
 		}
 	}()
 	wasActive, _, _ := g.vault.Status(p.OID)
+	start := time.Now()
 	n, err := g.vault.Activate(ctx, p.OID, otp, ttl)
+	took := time.Since(start)
 	rejected = errors.Is(err, vault.ErrOTP)
-	e := audit.Event{Type: audit.TypeActivate, Message: fmt.Sprintf("ttl %s, %d credentials", ttl, n)}
+	e := audit.Event{Type: audit.TypeActivate, DurationMS: took.Milliseconds(),
+		Message: fmt.Sprintf("ttl %s, %d credentials, took %.1fs", ttl, n, took.Seconds())}
 	if err == nil {
 		switch {
 		case opening == OpenNone:
