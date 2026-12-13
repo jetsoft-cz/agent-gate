@@ -239,7 +239,7 @@ out of effect at the next start – their rights stay stored and return when it 
 
 0. **In the config**, set `ui_targets = true` in `[server]` and restart the gate.
 1. **In Passbolt**, for every credential the target will use (in the gate's folder, named `ssh:<name>` /
-   `token:<name>` as usual):
+   `token:<name>` as usual; field layout in [credentials.md](credentials.md)):
    - set the resource's **URI** to the target's address: `ssh://192.168.1.12` (or `ssh://host:2222`) for ssh, the
      scheme, host and port of `base_url` for http (`https://192.168.1.12:8123`; the path does not matter). Use the
      same host spelling as in the target: a name and its IP address are different hosts. A target with
