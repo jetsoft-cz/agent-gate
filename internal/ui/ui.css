@@ -591,10 +591,10 @@ tr.t-closed .tname { color: var(--text-muted); }
 .agent-label .icon { width: 14px; height: 14px; margin-right: 4px; vertical-align: -2px; }
 .agent-label .note { font-weight: 500; }
 .step-no { font-variant-numeric: tabular-nums; margin-right: 6px; }
-/* the reason of a request waiting for approval: what the person has to
+/* the reason of a request (pending or decided): what the person has to
    understand before deciding, tinted so it is read first */
-.rw-pending .agent-reason { background: var(--info-bg); border-color: var(--info-border); }
-.rw-pending .agent-reason .agent-label { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-border); }
+.agent-reason { background: var(--info-bg); border-color: var(--info-border); }
+.agent-reason .agent-label { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-border); }
 .agent .reason { margin: 0; padding: 6px var(--sp-3); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 pre.code {
