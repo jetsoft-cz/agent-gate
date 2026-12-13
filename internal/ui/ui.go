@@ -47,6 +47,7 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/gate"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey"
 	"github.com/jetsoft-cz/agent-gate/internal/ratelimit"
+	"github.com/jetsoft-cz/agent-gate/internal/vault"
 )
 
 const (
@@ -89,7 +90,8 @@ type Authenticator interface {
 type Gate interface {
 	Status(p access.Principal) (*gate.Status, error)
 	MaxTTL() time.Duration
-	Activate(ctx context.Context, p access.Principal, otp string, ttl time.Duration) (int, error)
+	ActivateWith(ctx context.Context, p access.Principal, otp string, ttl time.Duration, opening gate.Opening) (int, error)
+	SetTargetOpen(ctx context.Context, p access.Principal, target string, open bool) error
 	Lock(ctx context.Context, p access.Principal) error
 	LockAll(ctx context.Context, p access.Principal) error
 
@@ -161,6 +163,9 @@ type Server struct {
 	sessions map[string]*session
 	// activating marks persons with an activation in flight (by oid).
 	activating map[string]bool
+	// progress is how far each person's activation in flight is (by oid),
+	// for the UNLOCK dialog (GET /activate/progress).
+	progress map[string]*actProgress
 
 	// live updates (live.go)
 	live      *hub
@@ -206,7 +211,7 @@ func (ss *session) clearCeremonies() {
 func New(g Gate, events Events, auth Authenticator) *Server {
 	s := &Server{
 		gate: g, events: events, auth: auth, now: time.Now,
-		sessions: map[string]*session{}, activating: map[string]bool{},
+		sessions: map[string]*session{}, activating: map[string]bool{}, progress: map[string]*actProgress{},
 	}
 	s.loginRate = ratelimit.NewCounter[netip.Prefix](loginWindow, loginTrack, func() time.Time { return s.now() })
 	s.exchanges = ratelimit.NewCounter[netip.Prefix](loginWindow, loginTrack, func() time.Time { return s.now() })
@@ -262,6 +267,8 @@ func (s *Server) routes() []route {
 		{"GET " + path("/login"), s.login},
 		{"GET " + config.CallbackPath, s.callback},
 		{"POST " + path("/activate"), s.withSession(s.activate)},
+		{"GET " + path("/activate/progress"), s.activateProgress},
+		{"POST " + path("/target-access"), s.withSession(s.targetAccess)},
 		{"POST " + path("/lock"), s.withSession(s.lock)},
 		{"POST " + path("/lock-all"), s.withSession(s.lockAll)},
 		{"POST " + path("/logout"), s.withSession(s.logout)},
@@ -590,18 +597,80 @@ func (s *Server) activate(w http.ResponseWriter, r *http.Request, ss *session) {
 		return
 	}
 	s.activating[p.OID] = true
+	prog := &actProgress{Running: true, Stage: "start"}
+	s.progress[p.OID] = prog
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		delete(s.activating, p.OID)
+		delete(s.progress, p.OID)
 		s.mu.Unlock()
 	}()
 
-	n, err := s.gate.Activate(r.Context(), p, otp, ttl)
-	if err != nil {
+	opening := gate.OpenAll
+	switch r.PostFormValue("open") {
+	case "none":
+		opening = gate.OpenNone
+	case "keep":
+		opening = gate.OpenKeep
+	}
+	ctx := vault.WithProgress(r.Context(), func(stage string, done, total int) {
+		s.mu.Lock()
+		prog.Stage, prog.Done, prog.Total = stage, done, total
+		s.mu.Unlock()
+	})
+	n, err := s.gate.ActivateWith(ctx, p, otp, ttl, opening)
+	switch {
+	case err != nil:
 		s.setFlash(ss, toneDanger, activationMessage(err))
-	} else {
+	case opening == gate.OpenNone:
+		s.setFlash(ss, toneSuccess, "unlocked ("+strconv.Itoa(n)+" credentials loaded) – every target is closed: open the ones the agent may use")
+	default:
 		s.setFlash(ss, toneSuccess, "activated ("+strconv.Itoa(n)+" credentials loaded)")
+	}
+	s.back(w, r)
+}
+
+// actProgress is how far an activation in flight is: the vault's stage
+// (vault.Stage…) and, while loading the keys, how many of how many.
+type actProgress struct {
+	Running bool   `json:"running"`
+	Stage   string `json:"stage"`
+	Done    int    `json:"done"`
+	Total   int    `json:"total"`
+}
+
+// activateProgress answers the UNLOCK dialog's polling with the person's own
+// activation in flight (running false when there is none). Read-only and
+// about the caller only, so no form token; same origin only.
+func (s *Server) activateProgress(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	ss := s.currentSession(r)
+	if ss == nil || !sameOrigin(r) {
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte(`{"running":false}`))
+		return
+	}
+	s.mu.Lock()
+	var cur actProgress
+	if p := s.progress[ss.p.OID]; p != nil {
+		cur = *p
+	}
+	s.mu.Unlock()
+	json.NewEncoder(w).Encode(cur)
+}
+
+// targetAccess opens or closes one target within the person's activation.
+func (s *Server) targetAccess(w http.ResponseWriter, r *http.Request, ss *session) {
+	name := r.PostFormValue("target")
+	open := r.PostFormValue("open") == "1"
+	if err := s.gate.SetTargetOpen(r.Context(), ss.p, name, open); err != nil {
+		s.setFlash(ss, toneDanger, "not changed: "+errMsg(err))
+	} else if open {
+		s.setFlash(ss, toneSuccess, "target "+name+" is open")
+	} else {
+		s.setFlash(ss, toneSuccess, "target "+name+" is closed")
 	}
 	s.back(w, r)
 }

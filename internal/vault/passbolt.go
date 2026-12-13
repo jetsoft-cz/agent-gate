@@ -141,12 +141,14 @@ func (p *Passbolt) FetchResources(ctx context.Context, otp string) (map[string]R
 	}
 	defer c.Logout(context.WithoutCancel(ctx)) //nolint:errcheck // best effort; also zeroes the client's key
 
+	Report(ctx, StageList, 0, 0)
 	resources, err := c.GetResources(ctx, &api.GetResourcesOptions{FilterHasParent: []string{p.FolderID}})
 	if err != nil {
 		return nil, fmt.Errorf("listing Passbolt folder: %w", err)
 	}
 	out := make(map[string]Resource, len(resources))
-	for _, r := range resources {
+	for i, r := range resources {
+		Report(ctx, StageFetch, i, len(resources))
 		_, name, username, uri, password, description, err := helper.GetResource(ctx, c, r.ID)
 		if err != nil {
 			return nil, fmt.Errorf("reading Passbolt resource %s: %w", r.ID, err)
@@ -156,6 +158,7 @@ func (p *Passbolt) FetchResources(ctx context.Context, otp string) (map[string]R
 		}
 		out[name] = Resource{Value: []byte(password), URI: uri, Username: username, Description: description}
 	}
+	Report(ctx, StageFetch, len(resources), len(resources))
 	return out, nil
 }
 

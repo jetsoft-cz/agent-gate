@@ -885,9 +885,9 @@ var contrastPairs = []struct {
 	min    float64
 }{
 	{"text", "bg", 4.5}, {"text", "surface", 4.5}, {"text", "surface-2", 4.5}, {"text", "zebra", 4.5}, {"text", "code-bg", 4.5},
-	{"text", "agent-bg", 4.5}, {"text", "danger-bg", 4.5}, {"text", "warning-bg", 4.5}, {"text", "fixed-bg", 4.5},
+	{"text", "agent-bg", 4.5}, {"text", "danger-bg", 4.5}, {"text", "info-bg", 4.5}, {"text", "warning-bg", 4.5}, {"text", "fixed-bg", 4.5},
 	{"text-muted", "bg", 4.5}, {"text-muted", "surface", 4.5}, {"text-muted", "surface-2", 4.5}, {"text-muted", "zebra", 4.5},
-	{"text-muted", "danger-bg", 4.5}, {"text-muted", "warning-bg", 4.5},
+	{"text-muted", "danger-bg", 4.5}, {"text-muted", "warning-bg", 4.5}, {"text-muted", "info-bg", 4.5},
 	{"link", "bg", 4.5}, {"link", "surface", 4.5}, {"link", "zebra", 4.5},
 	{"success-fg", "success-bg", 4.5}, {"warning-fg", "warning-bg", 4.5}, {"danger-fg", "danger-bg", 4.5}, {"info-fg", "info-bg", 4.5}, {"neutral-fg", "neutral-bg", 4.5},
 	{"danger-fg", "surface", 4.5},

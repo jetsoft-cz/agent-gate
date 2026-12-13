@@ -127,6 +127,19 @@ func (d pageData) TargetsOpen() int {
 	return n
 }
 
+// TargetsClosed reports whether the person closed any target within a live
+// activation (the target list is then shown open).
+func (d pageData) TargetsClosed() bool {
+	if d.Status != nil {
+		for _, t := range d.Status.Targets {
+			if t.Closed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // The dashboard: the person's access, the requests waiting for them, their
 // recent requests, for administrators the emergency stop, and at the bottom
 // the person's recent events. With "View all" on (administrators only,
@@ -439,25 +452,35 @@ const accessCard = `{{define "lockall"}}{{if .Admin}}<form class="access-lock lo
 <input id="otp" class="otp" name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,8}" maxlength="8" size="8" required aria-describedby="otp-help"></div>
 <div class="field"><label for="ttl">Open for</label>
 <select id="ttl" name="ttl"><option value="">each target its own time</option>{{range .TTLs}}<option value="{{.}}">at most {{.}}</option>{{end}}</select></div>
-{{if .Status.Active}}<button class="btn-primary">{{icon "unlock"}}Activate again</button>{{else}}<button class="btn-primary btn-unlock">{{icon "lock"}}UNLOCK</button>{{end}}
-<p id="otp-help" class="help">The 6–8 digit code from your own Passbolt. Activating loads the secrets of your targets into the gate for the chosen time; the agent never sees them.</p></form>{{end}}
-{{- define "targets"}}{{if .Targets}}<div class="table-wrap"><table><thead><tr><th scope="col">Target</th><th scope="col">Kind</th><th scope="col">Read mode</th><th scope="col">Write</th><th scope="col">Access</th></tr></thead><tbody>
-{{range .Targets}}<tr><th scope="row"><span class="tname">{{.Name}}</span>{{if .Description}}<span class="desc">{{.Description}}</span>{{end}}</th>
+{{if .Status.Active}}<input type="hidden" name="open" value="keep"><button class="btn-primary">{{icon "unlock"}}Activate again</button>{{else}}<div class="unlock-buttons"><button class="btn-primary btn-unlock" name="open" value="all" title="Load the keys and open every target for the agent">{{icon "lock"}}UNLOCK ALL</button>
+<button class="btn-unlock btn-unlock-sel" name="open" value="none" title="Load the keys but keep every target closed; then unlock, one by one, the targets the agent may use">{{icon "lock"}}UNLOCK</button></div>{{end}}
+<p id="otp-help" class="help">The 6–8 digit code from your own Passbolt. Activating loads the secrets of your targets into the gate for the chosen time; the agent never sees them.{{if not .Status.Active}} <b>UNLOCK ALL</b> opens every target; <b>UNLOCK</b> loads the keys with every target closed – then unlock only the targets the agent may use.{{else}} Activating again keeps your choice of open targets.{{end}}</p></form>
+<div class="busy-dialog" data-unlock-dialog hidden role="alertdialog" aria-modal="true" aria-labelledby="busy-h" aria-describedby="busy-msg"><div class="busy-box">
+<span class="busy-spin" aria-hidden="true"></span><h2 id="busy-h">Unlocking</h2>
+<p id="busy-msg" class="busy-msg" aria-live="polite">Signing in to Passbolt…</p>
+<div class="busy-bar" aria-hidden="true"><span data-bar></span></div>
+<p class="help">Signing in to Passbolt with your one-time password and loading the keys of your targets. Keep this page open.</p></div></div>{{end}}
+{{- define "targets"}}{{if .Status.Targets}}<div class="table-wrap"><table><thead><tr><th scope="col">Target</th><th scope="col">Kind</th><th scope="col">Read mode</th><th scope="col">Write</th><th scope="col">Access</th></tr></thead><tbody>
+{{range .Status.Targets}}<tr{{if .Closed}} class="t-closed"{{end}}><th scope="row"><span class="tname">{{.Name}}</span>{{if .Description}}<span class="desc">{{.Description}}</span>{{end}}</th>
 <td>{{template "badge" (badge "kind" .Kind)}}</td><td>{{template "badge" (badge "mode" .ROMode)}}</td>
 <td>{{if .RW}}{{if eq .RWScope "filtered"}}{{template "badge" (badge "right" "rw-filtered")}}<span class="desc">{{range $i, $f := .RWFilters}}{{if $i}}, {{end}}{{$f.Name}}{{end}}</span>{{else}}{{template "badge" (badge "right" "rw")}}{{end}}{{else}}{{template "badge" (badge "right" "ro")}}{{end}}</td>
-<td>{{if .Active}}<span class="badge badge-success">{{icon "unlock"}}until {{lthm .Until}}</span>{{else}}{{template "badge" (badge "access" "locked")}}{{end}}</td></tr>{{end}}
+<td><div class="t-access">{{if .Active}}<span class="badge badge-success">{{icon "unlock"}}until {{lthm .Until}}</span>{{else if .Closed}}{{template "badge" (badge "access" "closed")}}{{else}}{{template "badge" (badge "access" "locked")}}{{end}}
+{{- if .Active}}<form class="t-toggle" method="post" action="{{path "/target-access"}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="target" value="{{.Name}}"><input type="hidden" name="open" value="0"><button class="btn-danger-outline btn-small" title="Lock this target: the agent cannot use it until you unlock it again; your keys stay loaded">{{icon "lock"}}Lock<span class="vh"> {{.Name}}</span></button></form>
+{{- else if .Closed}}<form class="t-toggle" method="post" action="{{path "/target-access"}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="target" value="{{.Name}}"><input type="hidden" name="open" value="1"><button class="btn-small" title="Unlock this target for the agent (until your activation ends)">{{icon "unlock"}}Unlock<span class="vh"> {{.Name}}</span></button></form>{{end}}</div></td></tr>{{end}}
 </tbody></table></div>
 {{else}}<p class="empty">{{icon "info"}}No targets are assigned to you. An administrator assigns targets to your roles.</p>{{end}}{{end}}
 {{- define "access"}}{{if .Status.Active}}<section class="card access access-on" aria-labelledby="access-h" data-region="access">
 <div class="access-line"><h2 id="access-h">{{icon "key"}}Your access</h2>
 <span class="badge badge-success">{{icon "unlock"}}active until {{lt .Status.Until}}</span>
 <form class="access-lock" method="post" action="{{path "/lock"}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn-danger-outline btn-small">{{icon "lock"}}Lock mine</button></form>{{template "lockall" .}}
-<details class="extend"><summary class="disclosure">{{icon "clock"}}Extend · targets ({{.TargetsOpen}} of {{len .Status.Targets}} open)</summary>
-<div class="extend-body">{{template "otpform" .}}{{template "targets" .Status}}</div></details></div>
+<details class="extend"><summary class="disclosure">{{icon "clock"}}Extend</summary>
+<div class="extend-body">{{template "otpform" .}}</div></details></div>
+<details class="extend targets-open"{{if .TargetsClosed}} open{{end}}><summary class="disclosure">{{icon "server"}}Targets ({{.TargetsOpen}} of {{len .Status.Targets}} open)</summary>
+<div class="extend-body"><p class="help">Lock a target and the agent cannot use it – reads and approvals on it fail with “locked” – while your keys stay loaded; unlock it again any time before your access ends.</p>{{template "targets" .}}</div></details>
 </section>{{else}}<section class="card access access-off" aria-labelledby="access-h" data-region="access">
 <div class="card-head"><h2 id="access-h">{{icon "key"}}Your access</h2>{{template "badge" (badge "access" "inactive")}}{{template "lockall" .}}</div>
 <div class="unlock-panel"><span class="unlock-mark">{{icon "lock"}}</span>{{template "otpform" .}}</div>
-{{if .Status.Targets}}<details class="extend"><summary class="disclosure">{{icon "server"}}Your targets ({{len .Status.Targets}})</summary><div class="extend-body">{{template "targets" .Status}}</div></details>{{else}}{{template "targets" .Status}}{{end}}
+{{if .Status.Targets}}<details class="extend"><summary class="disclosure">{{icon "server"}}Your targets ({{len .Status.Targets}})</summary><div class="extend-body">{{template "targets" .}}</div></details>{{else}}{{template "targets" .}}{{end}}
 </section>{{end}}{{end}}`
 
 // viewAllSwitch is the administrators' "View all" switch of the dashboard: a

@@ -269,6 +269,12 @@ func (f *fakeGate) Activate(ctx context.Context, p access.Principal, otp string,
 	}
 	return 3, nil
 }
+func (f *fakeGate) ActivateWith(ctx context.Context, p access.Principal, otp string, ttl time.Duration, _ gate.Opening) (int, error) {
+	return f.Activate(ctx, p, otp, ttl)
+}
+func (f *fakeGate) SetTargetOpen(ctx context.Context, p access.Principal, target string, open bool) error {
+	return nil
+}
 func (f *fakeGate) Lock(ctx context.Context, p access.Principal) error    { return nil }
 func (f *fakeGate) LockAll(ctx context.Context, p access.Principal) error { return nil }
 

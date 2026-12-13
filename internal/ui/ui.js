@@ -94,7 +94,77 @@
     });
   }
 
+  // UNLOCK: the form is submitted normally (it works without JavaScript);
+  // with JavaScript its buttons are disabled at once – the choice of the
+  // clicked button is kept in a hidden field – and a modal dialog covers the
+  // page, showing how far the activation is (GET <form action>/progress,
+  // polled) until the gate answers with the next page.
+  var STAGES = {
+    start: "Starting…",
+    queue: "Waiting for another person's unlock to finish…",
+    login: "Signing in to Passbolt and checking your one-time password…",
+    list: "Listing the keys in the gate's folder…",
+    fetch: "Loading and decrypting the keys…"
+  };
+  function unlockDialog(form) {
+    var dlg = document.querySelector("[data-unlock-dialog]");
+    if (!dlg) { return; }
+    if (dlg.parentNode !== document.body) { document.body.appendChild(dlg); } // out of the live region
+    var msg = dlg.querySelector(".busy-msg"), bar = dlg.querySelector(".busy-bar"), fill = dlg.querySelector("[data-bar]");
+    dlg.hidden = false;
+    bar.classList.add("indeterminate");
+    var url = form.action.replace(/\/$/, "") + "/progress", stopped = false, seen = false;
+    async function poll() {
+      if (stopped || dlg.hidden) { return; }
+      try {
+        var r = await fetch(url, { credentials: "same-origin", headers: { "Accept": "application/json" }, cache: "no-store" });
+        var p = await r.json();
+        if (p.running) {
+          seen = true;
+          var text = STAGES[p.stage] || STAGES.start;
+          if (p.stage === "fetch" && p.total > 0) {
+            text += " " + p.done + " / " + p.total;
+            bar.classList.remove("indeterminate");
+            fill.style.width = Math.round(100 * p.done / p.total) + "%";
+          } else {
+            bar.classList.add("indeterminate");
+            fill.style.width = "";
+          }
+          msg.textContent = text;
+        } else if (seen) {
+          msg.textContent = "Done – loading the page…";
+        }
+      } catch (e) { /* the next page is on its way, or a blip: keep polling */ }
+      setTimeout(poll, 400);
+    }
+    setTimeout(poll, 150);
+    // back/forward cache: the restored page must not stay covered
+    window.addEventListener("pageshow", function (e) {
+      if (e.persisted) { stopped = true; dlg.hidden = true; form.removeAttribute("data-sent"); form.querySelectorAll("button").forEach(function (b) { b.disabled = false; }); }
+    }, { once: true });
+  }
+  function busyForms() {
+    document.addEventListener("submit", function (e) {
+      var form = e.target;
+      if (!form || !form.classList) { return; }
+      var unlock = form.classList.contains("unlock-form"), toggle = form.classList.contains("t-toggle");
+      if (!unlock && !toggle) { return; }
+      if (form.hasAttribute("data-sent")) { e.preventDefault(); return; } // a second click
+      var sub = e.submitter;
+      if (sub && sub.name) { // a disabled button is not submitted: keep its value
+        var h = document.createElement("input");
+        h.type = "hidden"; h.name = sub.name; h.value = sub.value;
+        form.querySelectorAll("input[type=hidden][name=\"" + sub.name + "\"]").forEach(function (o) { o.remove(); });
+        form.appendChild(h);
+      }
+      form.setAttribute("data-sent", "");
+      setTimeout(function () { form.querySelectorAll("button").forEach(function (b) { b.disabled = true; }); }, 0);
+      if (unlock) { unlockDialog(form); }
+    });
+  }
+
   function init() {
+    busyForms();
     wire("[data-passkey-approve]", function (o) { return window.agentGatePasskey.approve(o); });
     wire("[data-passkey-register]", function (o) { return window.agentGatePasskey.register(o); });
     localize();

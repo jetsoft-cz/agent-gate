@@ -511,10 +511,42 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 .unlock-panel select { min-height: 58px; }
 .btn-unlock { min-height: 58px; padding: 12px 28px; font-size: var(--fs-xl); letter-spacing: 0.06em; }
 .btn-unlock .icon { width: 22px; height: 22px; }
+.unlock-buttons { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.btn-unlock-sel { background: var(--surface); }
+
+/* targets: each with its own Lock / Unlock within the activation */
+.access-on .targets-open { margin: var(--sp-3) 0 0; }
+.t-access { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.t-toggle { margin: 0; }
+tr.t-closed .tname { color: var(--text-muted); }
+
+/* UNLOCK in progress: a modal over the page until the gate answers */
+.busy-dialog {
+  position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; padding: var(--sp-4);
+  background: color-mix(in srgb, var(--shadow-color) 45%, transparent);
+}
+.busy-dialog[hidden] { display: none; }
+.busy-box {
+  width: min(460px, 100%); padding: var(--sp-5); text-align: center;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: 0 8px 32px color-mix(in srgb, var(--shadow-color) 35%, transparent);
+}
+.busy-box h2 { margin: var(--sp-3) 0 var(--sp-2); }
+.busy-msg { font-weight: 600; min-height: 1.4em; }
+.busy-spin {
+  display: inline-block; width: 44px; height: 44px; border-radius: 50%;
+  border: 4px solid var(--border); border-top-color: var(--accent); animation: busy-spin 0.9s linear infinite;
+}
+@keyframes busy-spin { to { transform: rotate(360deg); } }
+.busy-bar { height: 8px; margin: var(--sp-3) 0; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); overflow: hidden; }
+.busy-bar span { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s ease; }
+.busy-bar.indeterminate span { width: 30%; animation: busy-slide 1.2s ease-in-out infinite; }
+@keyframes busy-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+
 @media (max-width: 480px) {
   .unlock-mark { display: none; }
   .unlock-panel { padding: var(--sp-3); }
-  .unlock-panel .field, .btn-unlock { flex: 1 1 100%; }
+  .unlock-panel .field, .unlock-buttons, .btn-unlock { flex: 1 1 100%; }
   .unlock-panel input.otp { width: 100%; }
 }
 
@@ -557,8 +589,8 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 .step-no { font-variant-numeric: tabular-nums; margin-right: 6px; }
 /* the reason of a request waiting for approval: what the person has to
    understand before deciding, tinted so it is read first */
-.rw-pending .agent-reason { background: var(--danger-bg); border-color: var(--danger-border); }
-.rw-pending .agent-reason .agent-label { background: var(--danger-bg); color: var(--danger-fg); border-color: var(--danger-border); }
+.rw-pending .agent-reason { background: var(--info-bg); border-color: var(--info-border); }
+.rw-pending .agent-reason .agent-label { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-border); }
 .agent .reason { margin: 0; padding: 6px var(--sp-3); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 pre.code {

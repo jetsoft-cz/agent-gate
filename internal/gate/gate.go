@@ -175,6 +175,7 @@ type Gate struct {
 	targetRev map[string]uint64
 	revSeq    uint64
 	vault     *vault.Vault
+	sel       targetSel // each person's choice of open targets (targetsel.go)
 	access    *access.Decider
 	Audit     audit.Recorder // nil = no audit (tests only)
 	Timeout   time.Duration  // per call; 0 = 30 s
@@ -600,8 +601,8 @@ func (g *Gate) admit(p access.Principal, target string, need access.Right) (*lea
 		return nil, err
 	}
 	ttl := g.conf().TargetTTL(target)
-	if _, live := g.vault.Until(p.OID, ttl); !live {
-		return nil, g.errLocked(target)
+	if _, live := g.liveFor(p, target); !live {
+		return nil, g.errNotOpen(p, target)
 	}
 	return &lease{g: g, p: p, name: target, target: t, ttl: ttl}, nil
 }
@@ -628,7 +629,7 @@ func (l *lease) secretWithMeta(ctx context.Context, kind vault.Kind, name string
 	b, meta, err := l.getWithMeta(kind, name)
 	switch {
 	case errors.Is(err, vault.ErrLocked):
-		return nil, vault.Meta{}, l.g.errLocked(l.name)
+		return nil, vault.Meta{}, l.g.errNotOpen(l.p, l.name)
 	case err != nil:
 		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "credential_missing", Message: err.Error()})
 		return nil, vault.Meta{}, errNoCredential()
@@ -674,6 +675,9 @@ func (l *lease) get(kind vault.Kind, name string) ([]byte, error) {
 
 // getWithMeta is the one place that calls the vault for a credential.
 func (l *lease) getWithMeta(kind vault.Kind, name string) ([]byte, vault.Meta, error) {
+	if !l.g.sel.open(l.p.OID, l.name) { // closed by the person since admit
+		return nil, vault.Meta{}, vault.ErrLocked
+	}
 	return l.g.vault.GetWithMeta(l.p.OID, l.ttl, kind, name)
 }
 
@@ -758,6 +762,9 @@ type TargetInfo struct {
 	RWFilters []FilterDesc `json:"rw_filters,omitempty"`
 	Active    bool         `json:"active"` // the person's activation is live for this target
 	Until     *time.Time   `json:"active_until,omitempty"`
+	// Closed: the activation would be live, but the person switched this
+	// target off in the UI (it is locked for them until they open it).
+	Closed bool `json:"closed,omitempty"`
 	// The compact form of the target sheet (help.go): one line each on what
 	// may be read and written, and the call that returns the full sheet.
 	ReadSummary  string `json:"read"`
@@ -798,8 +805,10 @@ func (g *Gate) Status(p access.Principal) (*Status, error) {
 				ti.RWScope, ti.RWFilters = RWFiltered, g.filterInfos(sc)
 			}
 		}
-		if until, live := g.vault.Until(p.OID, g.conf().TargetTTL(name)); live {
+		if until, live := g.liveFor(p, name); live {
 			ti.Active, ti.Until = true, &until
+		} else {
+			ti.Closed = g.closedFor(p, name)
 		}
 		sh := g.sheet(p, name, t)
 		ti.ReadSummary, ti.WriteSummary, ti.Help = sh.ReadSummary(), sh.WriteSummary(), targetHelp(name)
@@ -817,6 +826,12 @@ func (g *Gate) MaxTTL() time.Duration { return g.conf().Unlock.MaxTTL.Duration }
 // longest target time among p's visible targets, so secrets do not stay in
 // memory longer than anybody can use them.
 func (g *Gate) Activate(ctx context.Context, p access.Principal, otp string, ttl time.Duration) (int, error) {
+	return g.ActivateWith(ctx, p, otp, ttl, OpenAll)
+}
+
+// ActivateWith is Activate that says which targets the activation opens
+// (Opening). The choice changes only when the activation succeeds.
+func (g *Gate) ActivateWith(ctx context.Context, p access.Principal, otp string, ttl time.Duration, opening Opening) (int, error) {
 	if !access.MaySignIn(p) {
 		return 0, errSignIn()
 	}
@@ -858,9 +873,21 @@ func (g *Gate) Activate(ctx context.Context, p access.Principal, otp string, ttl
 			g.denied(ctx, p, "activate", "", "", "otp_lockout_global")
 		}
 	}()
+	wasActive, _, _ := g.vault.Status(p.OID)
 	n, err := g.vault.Activate(ctx, p.OID, otp, ttl)
 	rejected = errors.Is(err, vault.ErrOTP)
 	e := audit.Event{Type: audit.TypeActivate, Message: fmt.Sprintf("ttl %s, %d credentials", ttl, n)}
+	if err == nil {
+		switch {
+		case opening == OpenNone:
+			g.sel.reset(p.OID, true)
+			e.Message += ", every target closed"
+		case opening == OpenKeep && wasActive:
+			// the person's choice of open targets stays
+		default:
+			g.sel.reset(p.OID, false)
+		}
+	}
 	if err != nil {
 		e.Type, e.Code, e.Message = audit.TypeError, "activate_failed", err.Error()
 	}
@@ -884,6 +911,7 @@ func (g *Gate) Lock(ctx context.Context, p access.Principal) error {
 		return errSignIn()
 	}
 	g.vault.Lock(p.OID)
+	g.sel.clear(p.OID)
 	g.record(ctx, p, audit.Event{Type: audit.TypeLock})
 	return nil
 }
@@ -895,6 +923,7 @@ func (g *Gate) LockAll(ctx context.Context, p access.Principal) error {
 		return errf(CodeForbidden, "only an administrator can lock everybody")
 	}
 	g.vault.LockAll()
+	g.sel.clearAll()
 	g.record(ctx, p, audit.Event{Type: audit.TypeLock, Message: "all activations"})
 	return nil
 }

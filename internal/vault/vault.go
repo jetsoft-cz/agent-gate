@@ -106,6 +106,33 @@ func MetaOf(r Resource) Meta {
 	return Meta{URI: strings.TrimSpace(r.URI), Username: strings.TrimSpace(r.Username), ReadOnly: reReadOnly.MatchString(r.Description)}
 }
 
+// Stages of an activation, reported to a Progress.
+const (
+	StageQueue = "queue" // waiting for another person's Passbolt login to finish
+	StageLogin = "login" // logging in to Passbolt with the OTP
+	StageList  = "list"  // listing the resources of the gate's folder
+	StageFetch = "fetch" // reading and decrypting the resources (done of total)
+)
+
+// Progress receives the stages of an activation as it goes (for the UI). It
+// must not block. It never receives anything secret.
+type Progress func(stage string, done, total int)
+
+type progressKey struct{}
+
+// WithProgress returns ctx carrying f, which Activate and the Passbolt
+// source call as the activation proceeds.
+func WithProgress(ctx context.Context, f Progress) context.Context {
+	return context.WithValue(ctx, progressKey{}, f)
+}
+
+// Report passes a stage to the Progress in ctx, if there is one.
+func Report(ctx context.Context, stage string, done, total int) {
+	if f, ok := ctx.Value(progressKey{}).(Progress); ok && f != nil {
+		f(stage, done, total)
+	}
+}
+
 type activation struct {
 	start time.Time
 	ttl   time.Duration
@@ -181,8 +208,12 @@ func (v *Vault) Activate(ctx context.Context, oid, otp string, ttl time.Duration
 	v.mu.Lock()
 	gen, pgen := v.gen, v.personGen[oid]
 	v.mu.Unlock()
-	v.fetchMu.Lock()
+	if !v.fetchMu.TryLock() {
+		Report(ctx, StageQueue, 0, 0)
+		v.fetchMu.Lock()
+	}
 	defer v.fetchMu.Unlock()
+	Report(ctx, StageLogin, 0, 0)
 	raw, err := v.fetch(ctx, otp)
 	if err != nil {
 		return 0, err

@@ -447,6 +447,9 @@ func accessFingerprint(st *gate.Status) string {
 	f(st.Active, st.Until)
 	for _, t := range st.Targets {
 		b.WriteString(t.Name + "=")
+		if t.Closed {
+			b.WriteString("closed")
+		}
 		f(t.Active, t.Until)
 	}
 	return b.String()

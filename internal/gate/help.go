@@ -184,6 +184,7 @@ type TargetSheet struct {
 	Write       WriteSheet
 	TTL         time.Duration // how long an activation opens this target
 	Active      bool
+	Closed      bool // the activation is live but the person closed this target
 	Until       time.Time
 	UIURL       string
 }
@@ -271,8 +272,10 @@ func (g *Gate) TargetSheet(ctx context.Context, p access.Principal, target strin
 func (g *Gate) sheet(p access.Principal, name string, t config.Target) *TargetSheet {
 	s := &TargetSheet{Name: name, Kind: t.Kind, Description: t.Description, AgentNotes: t.AgentNotes,
 		TTL: g.conf().TargetTTL(name), UIURL: g.UIURL}
-	if until, live := g.vault.Until(p.OID, s.TTL); live {
+	if until, live := g.liveFor(p, name); live {
 		s.Active, s.Until = true, until
+	} else {
+		s.Closed = g.closedFor(p, name)
 	}
 
 	// reading
@@ -636,6 +639,12 @@ func (s *TargetSheet) Markdown() string {
 	pf("\n## Your access now\n\n")
 	if s.Active {
 		pf("Active until %s.", s.Until.UTC().Format(time.RFC3339))
+	} else if s.Closed {
+		where := "the agent-gate UI"
+		if s.UIURL != "" {
+			where += " (" + s.UIURL + ")"
+		}
+		pf("Closed: your human's access is active, but they switched this target off in %s, so reads and approvals fail with `locked`. Do not retry; if you need the target, tell them why and ask them to open it there.", where)
 	} else {
 		where := "the agent-gate UI"
 		if s.UIURL != "" {

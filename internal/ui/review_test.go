@@ -14,6 +14,7 @@ import (
 
 	"github.com/jetsoft-cz/agent-gate/internal/access"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
+	"github.com/jetsoft-cz/agent-gate/internal/gate"
 	"github.com/jetsoft-cz/agent-gate/internal/gate/gatetest"
 )
 
@@ -164,11 +165,11 @@ type panicGate struct {
 	armed bool
 }
 
-func (p *panicGate) Activate(ctx context.Context, pr access.Principal, otp string, ttl time.Duration) (int, error) {
+func (p *panicGate) ActivateWith(ctx context.Context, pr access.Principal, otp string, ttl time.Duration, o gate.Opening) (int, error) {
 	if p.armed {
 		panic("activation exploded")
 	}
-	return p.Gate.Activate(ctx, pr, otp, ttl)
+	return p.Gate.ActivateWith(ctx, pr, otp, ttl, o)
 }
 
 // A panic during activation does not leave the person "in progress".
