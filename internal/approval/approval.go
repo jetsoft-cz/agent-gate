@@ -45,7 +45,8 @@ const (
 // that filter, for display only (not hashed, not serialized).
 //
 // Put is a put_file step (ssh targets): the gate itself fetched a file from a
-// git repository at an exact commit and writes it to a path on the target.
+// git repository at an exact commit – or took the content sent inline in the
+// request – and writes it to a path on the target.
 type Step struct {
 	Exec         string            `json:"exec,omitempty"`
 	Prefix       string            `json:"prefix,omitempty"`
@@ -60,11 +61,16 @@ type Step struct {
 // display fields are not serialized: they never reach the agent (rw_request /
 // rw_status return the request as JSON) and the hash covers the content
 // through NewSHA256, which execution verifies against Content.
+//
+// An inline step (Inline true) carries its content in the request itself:
+// Source, Repo, Commit and Path are empty, and Content is set by the caller
+// at submission (the agent's bytes) instead of being fetched from git.
 type PutFile struct {
-	Source    string  `json:"source"`
-	Repo      string  `json:"repo"`
-	Commit    string  `json:"commit"`
-	Path      string  `json:"path"`
+	Inline    bool    `json:"inline,omitempty"`
+	Source    string  `json:"source,omitempty"`
+	Repo      string  `json:"repo,omitempty"`
+	Commit    string  `json:"commit,omitempty"`
+	Path      string  `json:"path,omitempty"`
 	Dest      string  `json:"dest"`
 	NewSHA256 string  `json:"new_sha256"`
 	NewSize   int     `json:"new_size"`

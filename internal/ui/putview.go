@@ -17,6 +17,7 @@ import (
 
 type putView struct {
 	Source, SourceDescription, Repo, Commit, Path, Dest string
+	Inline                                              bool // content sent in the request, not fetched from git
 	New                                                 bool
 	NewSize, OldSize                                    string
 	NewSHA, OldSHA                                      string
@@ -84,7 +85,7 @@ func lineNo(n int) string {
 // to the current file (it was masked at submission; secrets loaded since are
 // hidden too).
 func putStepView(pf *approval.PutFile, mask func(string) string) *putView {
-	v := &putView{Source: pf.Source, SourceDescription: pf.SourceDescription, Repo: pf.Repo, Commit: pf.Commit, Path: pf.Path, Dest: pf.Dest,
+	v := &putView{Source: pf.Source, SourceDescription: pf.SourceDescription, Repo: pf.Repo, Commit: pf.Commit, Path: pf.Path, Dest: pf.Dest, Inline: pf.Inline,
 		New: !pf.Old.Exists, NewSize: gate.Bytes(pf.NewSize), NewSHA: pf.NewSHA256, Mode: pf.Mode,
 		OldSHA: pf.Old.SHA256, OldMode: pf.Old.Mode, OldOwner: pf.Old.Owner, Released: pf.Released(), OldShown: pf.OldShown, OldMasked: pf.OldMasked}
 	if pf.Old.Exists {

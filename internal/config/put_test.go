@@ -73,7 +73,7 @@ func TestPutInvalid(t *testing.T) {
 		{"source no description", strings.Replace(putOK, `description = "infrastructure repository"`, ``, 1), "description is required"},
 		{"source bad name", strings.Replace(strings.Replace(putOK, "[sources.infra]", "[sources.Infra]", 1), `sources = ["infra"]`, `sources = ["Infra"]`, 1), "invalid source name"},
 		{"put unknown source", strings.Replace(putOK, `sources = ["infra"]`, `sources = ["other"]`, 1), `unknown source "other"`},
-		{"put no sources", strings.Replace(putOK, `sources = ["infra"]`, ``, 1), "sources is required"},
+		{"put no sources", strings.Replace(putOK, `sources = ["infra"]`, ``, 1), "sources or inline = true is required"},
 		{"put no roots", strings.Replace(putOK, `roots = ["/config"]`, ``, 1), "roots is required"},
 		{"put relative root", strings.Replace(putOK, `"/config"]`, `"config"]`, 1), "absolute"},
 		{"put root dotdot", strings.Replace(putOK, `"/config"]`, `"/config/../etc"]`, 1), `".."`},
@@ -129,5 +129,25 @@ func TestExamplePutBlock(t *testing.T) {
 	}
 	if c.Source("infra") == nil || c.Targets["ha-ssh"].Put == nil || !c.Targets["ha-ssh"].Put.AllowsSource("infra") {
 		t.Error("put example")
+	}
+}
+
+// A put section with inline content only needs no source.
+func TestPutInlineOnly(t *testing.T) {
+	c, err := loadText(t, putBase+`
+[targets.ha.put]
+inline = true
+roots = ["/config"]
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := c.Targets["ha"].Put
+	if !p.AllowsInline() || p.AllowsSource("infra") || len(p.Sources) != 0 {
+		t.Fatalf("%+v", p)
+	}
+	var none *Put
+	if none.AllowsInline() {
+		t.Error("nil put allows inline")
 	}
 }

@@ -168,13 +168,13 @@ type Target struct {
 	// TLSServerName (https only) is the name sent in SNI and verified in the
 	// certificate instead of the host of BaseURL – for a target reached by IP
 	// whose certificate names only a DNS name. CA verification stays on.
-	TLSServerName string  `toml:"tls_server_name"`
+	TLSServerName string `toml:"tls_server_name"`
 	// TLSLegacyRSA (https only) also offers the TLS 1.2 RSA key exchange
 	// suites Go no longer offers by default – for old devices (IP cameras)
 	// that know nothing else. No forward secrecy; certificate checks unchanged.
-	TLSLegacyRSA bool `toml:"tls_legacy_rsa"`
-	RO            *Access `toml:"ro"`
-	RW            *Access `toml:"rw"`
+	TLSLegacyRSA bool    `toml:"tls_legacy_rsa"`
+	RO           *Access `toml:"ro"`
+	RW           *Access `toml:"rw"`
 	// UnlockTTL optionally shortens (or, up to max_ttl, lengthens) how long a
 	// person's activation opens this target; 0 = [unlock] default_ttl.
 	UnlockTTL Duration `toml:"unlock_ttl"`
@@ -217,7 +217,12 @@ const ProviderGitHub = "github"
 
 // Put is a target's [targets.<name>.put] table.
 type Put struct {
-	Sources   []string `toml:"sources"`    // names of [sources.*] that may be deployed here
+	Sources []string `toml:"sources"` // names of [sources.*] that may be deployed here
+	// Inline allows put_file steps that carry the content in the request
+	// itself (no source): the gate reads the current file from the target and
+	// the human approves the difference, as for a file from git – only the
+	// provenance of the content is not checked.
+	Inline    bool     `toml:"inline"`
 	Roots     []string `toml:"roots"`      // dest must be inside one of these directories
 	DenyPaths []string `toml:"deny_paths"` // dest globs never writable this way
 	// Mode is the mode of NEW files ("0644" when empty); an existing file
@@ -239,6 +244,10 @@ func (p *Put) NewMode() uint32 {
 	}
 	return uint32(v)
 }
+
+// AllowsInline reports whether put_file steps with inline content may write
+// to the target.
+func (p *Put) AllowsInline() bool { return p != nil && p.Inline }
 
 // AllowsSource reports whether source may be deployed to the target.
 func (p *Put) AllowsSource(source string) bool {
@@ -934,8 +943,8 @@ func (c *Config) validatePut(name string, t Target, p *Put) []error {
 	if t.RW == nil {
 		add("put needs an rw access on the target (files are written with it)")
 	}
-	if len(p.Sources) == 0 {
-		add("sources is required: the [sources.*] that may be deployed to this target")
+	if len(p.Sources) == 0 && !p.Inline {
+		add("sources or inline = true is required: the [sources.*] that may be deployed to this target, or content sent in the request")
 	}
 	for _, s := range p.Sources {
 		if _, ok := c.Sources[s]; !ok {

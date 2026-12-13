@@ -16,7 +16,7 @@ func TestRWRequestPutFileStep(t *testing.T) {
 			continue
 		}
 		b, _ := json.Marshal(tl.InputSchema)
-		for _, w := range []string{`"put_file"`, `"commit"`, `"dest"`, `"source"`} {
+		for _, w := range []string{`"put_file"`, `"commit"`, `"dest"`, `"source"`, `"content"`} {
 			if !strings.Contains(string(b), w) {
 				t.Errorf("rw_request schema lacks %s: %s", w, b)
 			}
@@ -34,5 +34,13 @@ func TestRWRequestPutFileStep(t *testing.T) {
 	}})
 	if !isErr || !strings.Contains(text, "put_file writes files on ssh targets") {
 		t.Fatalf("%v %s", isErr, text)
+	}
+	// inline content is accepted by the schema and reaches the gate (here
+	// refused: an http target), not taken for a step from git
+	text, isErr = call(t, cs, "rw_request", map[string]any{"target": "api", "reason": "deploy", "steps": []any{
+		map[string]any{"put_file": map[string]any{"content": "a: 1\n", "dest": "/config/a.yaml"}},
+	}})
+	if !isErr || !strings.Contains(text, "put_file writes files on ssh targets") || strings.Contains(text, "commit") {
+		t.Fatalf("inline: %v %s", isErr, text)
 	}
 }

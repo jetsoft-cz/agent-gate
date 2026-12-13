@@ -99,7 +99,7 @@ const putStep = `{{define "putstep"}}{{$s := .}}{{with .Put}}<div class="agent" 
 {{else}}<details class="diff-disclosure"{{if $s.Open}} open{{end}}><summary class="disclosure">{{icon "file-text"}}View diff {{template "putchange" .}}<span class="diff-stat"><span class="diff-add-n">+{{.Added}}</span> <span class="diff-del-n">−{{.Removed}}</span><span class="vh"> lines</span></span></summary>
 {{if .OldMasked}}<p class="legend">{{icon "shield"}}Values matching stored secrets are hidden in the current file as <span class="diff-masked">«masked:…»</span>; on those lines the difference is approximate.</p>{{end}}
 <div class="agent" role="group" aria-label="Changes from the current file to the new content">
-<div class="agent-label">{{icon "file-text"}}Changes <span class="note note-wide">– lines marked - are on the target now{{if .OldMasked}} (masked){{end}}, lines marked + come from git, commit {{printf "%.12s" .Commit}}; {{.Removed}} removed, {{.Added}} added</span></div>
+<div class="agent-label">{{icon "file-text"}}Changes <span class="note note-wide">– lines marked - are on the target now{{if .OldMasked}} (masked){{end}}, lines marked + {{if .Inline}}were sent by the agent (not from git){{else}}come from git, commit {{printf "%.12s" .Commit}}{{end}}; {{.Removed}} removed, {{.Added}} added</span></div>
 <div class="diff-wrap"><table class="diff">
 <thead><tr><th scope="col">current</th><th scope="col">new</th><th scope="col"><span class="vh">change</span></th><th scope="col">line</th></tr></thead>
 {{range .Hunks}}<tbody><tr class="diff-hunk"><td colspan="4">{{.Header}}</td></tr>
@@ -108,22 +108,22 @@ const putStep = `{{define "putstep"}}{{$s := .}}{{with .Put}}<div class="agent" 
 {{end}}</table></div></div></details>{{end}}{{end}}{{end}}
 {{- define "putchange"}}{{if .New}}{{template "badge" (badge "change" "new")}}{{else}}{{template "badge" (badge "change" "overwrite")}}{{end}}{{end}}
 {{- define "fullcontent"}}{{template "longnote" .}}<div class="agent" role="group" aria-label="Full new content">
-<div class="agent-label">{{icon "file-text"}}Full new content <span class="note note-wide">– from git, commit {{printf "%.12s" .Put.Commit}}; exactly what will be written ({{.Put.NewSize}})</span></div>
+<div class="agent-label">{{icon "file-text"}}Full new content <span class="note note-wide">– {{if .Put.Inline}}sent by the agent, not from git{{else}}from git, commit {{printf "%.12s" .Put.Commit}}{{end}}; exactly what will be written ({{.Put.NewSize}})</span></div>
 {{if .Long}}<div class="scrollbox" tabindex="0" role="region" aria-label="Full new content of step {{.N}}, {{.Lines}} lines, scrollable">{{end}}<pre class="code">
 {{.Put.Full}}</pre>{{if .Long}}</div>{{end}}</div>{{end}}
 {{- define "putfacts"}}{{$s := .}}{{with .Put}}<div class="put-facts">
 <p class="sub">{{template "steplabel" $s}}: the file</p>
 <div class="agent" role="group" aria-label="File named by the agent">
-<div class="agent-label">{{icon "file-text"}}File <span class="note note-wide">– named by the agent; the gate fetched the content itself</span></div>
-<dl class="facts quoted"><div class="full"><dt>Path in the repository</dt><dd class="mono">{{.Path}}</dd></div>
+<div class="agent-label">{{icon "file-text"}}File <span class="note note-wide">– {{if .Inline}}named by the agent; the content was sent by the agent in the request (the gate does not know where it came from){{else}}named by the agent; the gate fetched the content itself{{end}}</span></div>
+<dl class="facts quoted">{{if not .Inline}}<div class="full"><dt>Path in the repository</dt><dd class="mono">{{.Path}}</dd></div>{{end}}
 <div class="full"><dt>Destination on the target</dt><dd class="mono">{{.Dest}}</dd></div></dl></div>
 <dl class="facts facts-compact">
-<div><dt>Source</dt><dd><span class="mono">{{.Source}}</span>{{if .SourceDescription}}<span class="desc">{{.SourceDescription}}</span>{{end}}</dd></div>
-<div><dt>Repository</dt><dd class="mono">{{.Repo}}</dd></div>
+{{if .Inline}}<div><dt>Source</dt><dd>inline – sent by the agent</dd></div>{{else}}<div><dt>Source</dt><dd><span class="mono">{{.Source}}</span>{{if .SourceDescription}}<span class="desc">{{.SourceDescription}}</span>{{end}}</dd></div>
+<div><dt>Repository</dt><dd class="mono">{{.Repo}}</dd></div>{{end}}
 <div><dt>Change</dt><dd>{{template "putchange" .}}</dd></div>
 <div><dt>Size</dt><dd>{{if .New}}{{.NewSize}}{{else}}{{.OldSize}} → {{.NewSize}}{{end}}</dd></div>
 <div><dt>Mode</dt><dd><span class="mono">{{.Mode}}</span> {{if .New}}(new file){{else}}(kept){{end}}{{if .OldOwner}}; owner <span class="mono">{{.OldOwner}}</span> kept where the account can{{end}}</dd></div>
-<div class="full"><dt>Commit</dt><dd class="mono">{{.Commit}}</dd></div>
+{{if not .Inline}}<div class="full"><dt>Commit</dt><dd class="mono">{{.Commit}}</dd></div>{{end}}
 <div class="full"><dt>New content (sha256)</dt><dd class="mono">{{.NewSHA}}</dd></div>
 {{if not .New}}<div class="full"><dt>Current file on the target (sha256)</dt><dd class="mono">{{.OldSHA}}</dd></div>{{end}}
 </dl>

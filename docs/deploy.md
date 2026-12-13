@@ -160,7 +160,7 @@ and check it:
 agent-gate check-config /etc/agent-gate/agent-gate.toml
 ```
 
-The config holds target definitions only – never who may use them. More targets can be defined in the UI (§5a). Passkeys at approval: §13. Deploying files from git (`[sources.*]`, `[targets.<name>.put]`): §14.
+The config holds target definitions only – never who may use them. More targets can be defined in the UI (§5a). Passkeys at approval: §13. Deploying files (`[sources.*]`, `[targets.<name>.put]`, inline content): §14.
 
 ### Describing targets for agents: `description` and `agent_notes`
 
@@ -777,7 +777,7 @@ with a real browser and authenticator, nor against the real Entra behaviour of `
 `auth_time` claim – check those at the first deployment (register, approve, and a step-up refusal after more than
 5 minutes).
 
-## 14. Deploying files from git: `put_file`
+## 14. Deploying files: `put_file` (from git or inline)
 
 A `put_file` step deploys one file of a git repository, at an exact commit, to a path on an ssh target (design §6,
 *put_file*). The agent commits and pushes its change and names the file; the gate fetches the content itself, shows
@@ -841,6 +841,25 @@ mode       = "0644"                                           # mode of NEW file
 - **Owner:** an existing file keeps its owner only where the account may `chown` (root); otherwise the new file
   belongs to the account and the step result says "owner … NOT kept". For the Home Assistant SSH add-on (root) owners
   are kept.
+
+### Inline content (no source)
+
+Where a git source is more than needed – a private repository the gate would need a token for, or files that are
+reviewed in the approval anyway – a target may accept the content in the request itself:
+
+```toml
+[targets.ha-site-ssh.put]
+inline     = true                                             # put_file with {"content", "dest"}; sources may be omitted
+roots      = ["/config"]
+deny_paths = ["**/secrets.yaml", "**/.storage/**", "**/*.pem", "**/id_*"]
+```
+
+The agent sends `{"put_file": {"content": "<whole file>", "dest": "/config/automations.yaml"}}` – content instead of
+source, commit and path. Everything else is as for a file from git: the gate reads the current file at submission and
+pins it, the human sees the diff and the full new content (labelled as sent by the agent, not from git), the same text
+rules, limits, roots, `deny_paths`, rw filters and own-credential check apply, and after approval exactly the sent bytes
+are written – or nothing (`target_changed`). What the gate cannot vouch for is where the content came from: the
+approval *is* the review. `inline` and `sources` may be combined; at least one is required.
 
 ### rw filters
 

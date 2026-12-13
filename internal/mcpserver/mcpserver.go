@@ -309,14 +309,15 @@ type stepIn struct {
 	Path    string            `json:"path,omitempty" jsonschema:"http targets: path relative to the target, starting with one '/', may include a query string"`
 	Body    string            `json:"body,omitempty" jsonschema:"http targets: request body as text (printable characters, tabs, newlines; binary bodies are not supported)"`
 	Headers map[string]string `json:"headers,omitempty" jsonschema:"http targets: extra headers (e.g. Content-Type); never credentials – the gate adds them"`
-	PutFile *putIn            `json:"put_file,omitempty" jsonschema:"ssh targets that allow it: deploy one file from a source repository at an exact commit; the gate fetches the content itself and your human approves the difference"`
+	PutFile *putIn            `json:"put_file,omitempty" jsonschema:"ssh targets that allow it: deploy one file – from a source repository at an exact commit (the gate fetches it itself) or, where the target sheet allows it, with the content inline; your human approves the difference against the file on the target"`
 }
 
 type putIn struct {
-	Source string `json:"source" jsonschema:"a source listed on the target sheet"`
-	Commit string `json:"commit" jsonschema:"the full commit SHA (lowercase hex) – never a branch, tag or abbreviation"`
-	Path   string `json:"path" jsonschema:"the file's path in the repository, relative to its root, with forward slashes"`
-	Dest   string `json:"dest" jsonschema:"the absolute path of the file on the target, inside the roots listed on the target sheet"`
+	Source  string  `json:"source,omitempty" jsonschema:"from git: a source listed on the target sheet"`
+	Commit  string  `json:"commit,omitempty" jsonschema:"from git: the full commit SHA (lowercase hex) – never a branch, tag or abbreviation"`
+	Path    string  `json:"path,omitempty" jsonschema:"from git: the file's path in the repository, relative to its root, with forward slashes"`
+	Content *string `json:"content,omitempty" jsonschema:"inline, where the target sheet allows it: the whole new content of the file as text (UTF-8, LF line endings) – instead of source, commit and path"`
+	Dest    string  `json:"dest" jsonschema:"the absolute path of the file on the target, inside the roots listed on the target sheet"`
 }
 
 type rwIn struct {
@@ -431,7 +432,11 @@ func newServer(g *gate.Gate) *mcp.Server {
 			}
 			steps[i].Exec = st.Exec
 			if st.PutFile != nil {
-				steps[i].Put = &approval.PutFile{Source: st.PutFile.Source, Commit: st.PutFile.Commit, Path: st.PutFile.Path, Dest: st.PutFile.Dest}
+				pf := &approval.PutFile{Source: st.PutFile.Source, Commit: st.PutFile.Commit, Path: st.PutFile.Path, Dest: st.PutFile.Dest}
+				if c := st.PutFile.Content; c != nil {
+					pf.Inline, pf.Content = true, append(make([]byte, 0, len(*c)), *c...)
+				}
+				steps[i].Put = pf
 			}
 		}
 		r, err := g.RWRequest(ctxFor(ctx, req), p, in.Target, steps, in.Reason)

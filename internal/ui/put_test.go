@@ -198,3 +198,28 @@ func TestPutViewMasksAgain(t *testing.T) {
 		}
 	}
 }
+
+// An inline step: the page says the content was sent by the agent, and shows
+// no source, repository, commit or repository path.
+func TestPutInlinePage(t *testing.T) {
+	f := newFixtureUI()
+	c := f.client(t, &fixMember)
+	pf := basePut("a: 1\n", "a: 2\n")
+	pf.Inline, pf.Source, pf.SourceDescription, pf.Repo, pf.Commit, pf.Path = true, "", "", "", "", ""
+	f.gate.add(putRequest("0c0000000000000000000009", pf))
+	_, page := c.get(t, path("/rw/0c0000000000000000000009"))
+	rows := diffRows(t, page)
+	if len(rows) != 2 || rows[0][4] != "a: 1" || rows[1][4] != "a: 2" {
+		t.Fatalf("rows %q", rows)
+	}
+	for _, w := range []string{"inline – sent by the agent", "were sent by the agent (not from git)", "/config/a.yaml"} {
+		if !strings.Contains(page, w) {
+			t.Errorf("page lacks %q", w)
+		}
+	}
+	for _, bad := range []string{"Path in the repository", "<dt>Commit</dt>", "<dt>Repository</dt>", "from git, commit"} {
+		if strings.Contains(page, bad) {
+			t.Errorf("page shows %q for an inline step", bad)
+		}
+	}
+}

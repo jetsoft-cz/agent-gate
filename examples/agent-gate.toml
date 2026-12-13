@@ -210,6 +210,7 @@ ro = { mode = "http-trusted", credential = "cam", auth = "digest", why = "viewer
 #
 # [targets.ha-ssh.put]
 # sources    = ["infra"]
+# inline     = true                       # also (or instead): content sent in the request, approved as a diff (deploy §14)
 # roots      = ["/config"]                 # dest must lie inside one of these directories
 # deny_paths = ["**/secrets.yaml", "**/.storage/**", "**/*.pem", "**/id_*"]
 # mode       = "0644"                      # mode of new files; an existing file keeps its mode (and owner, as root)

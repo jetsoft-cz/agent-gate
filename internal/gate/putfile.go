@@ -1,6 +1,7 @@
 package gate
 
-// put_file (M4): a write step whose content comes from git, approved as a
+// put_file (M4): a write step whose content comes from git – or, where the
+// target's put section sets inline, from the request itself – approved as a
 // diff. The agent names a file in a configured source repository at an exact
 // commit and the destination on an ssh target; the gate fetches the content
 // itself (the source's http target, its ro access), reads the current file
@@ -98,6 +99,34 @@ func (g *Gate) checkPutStep(p access.Principal, n int, targetName string, t conf
 	if t.Put == nil {
 		return nil, errf(CodeForbidden, "step %d: target %q does not accept put_file – deploy the file another way the target sheet allows, or tell the human", n, targetName).seeTarget(targetName)
 	}
+	if in.Inline {
+		if in.Source != "" || in.Commit != "" || in.Path != "" {
+			return nil, bad("give either content (inline) or source, commit and path (from git) – not both")
+		}
+		if !t.Put.AllowsInline() {
+			return nil, errf(CodeForbidden, "step %d: target %q does not accept put_file with inline content – use a source listed on the target sheet, or tell the human", n, targetName).seeTarget(targetName)
+		}
+		if in.Content == nil {
+			return nil, bad("content is missing")
+		}
+		if err := checkPutName("dest", in.Dest); err != nil {
+			return nil, bad("%v", err)
+		}
+		if err := policy.CleanAbs(in.Dest); err != nil {
+			return nil, bad("dest %v", err)
+		}
+		if len(in.Dest)-strings.LastIndexByte(in.Dest, '/')-1 > maxPutName {
+			return nil, bad("the file name of dest is longer than %d bytes", maxPutName)
+		}
+		if len(in.Content) > MaxPutFile {
+			return nil, bad("the content is larger than %s; put_file deploys reviewable text files only", Bytes(MaxPutFile))
+		}
+		out := &approval.PutFile{Inline: true, Dest: in.Dest, Content: append(make([]byte, 0, len(in.Content)), in.Content...)}
+		if err := g.putPolicy(p, n, targetName, t, out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
 	if !reCommit.MatchString(in.Commit) {
 		return nil, bad("commit must be the full commit SHA – 40 lowercase hex characters (64 in SHA-256 repositories) – never a branch, tag or abbreviation, which can move; commit and push your change, then take the SHA from `git rev-parse HEAD`")
 	}
@@ -106,16 +135,8 @@ func (g *Gate) checkPutStep(p access.Principal, n int, targetName string, t conf
 		return nil, err
 	}
 	for _, f := range []struct{ name, v string }{{"path", in.Path}, {"dest", in.Dest}} {
-		if len(f.v) > maxPutPath {
-			return nil, bad("%s is longer than %d bytes", f.name, maxPutPath)
-		}
-		if err := checkText(f.name, f.v, false); err != nil {
+		if err := checkPutName(f.name, f.v); err != nil {
 			return nil, bad("%v", err)
-		}
-		// the approval page shows the names as text, where such whitespace
-		// collapses: the approver would see a different name
-		if strings.TrimSpace(f.v) != f.v || strings.Contains(f.v, "\t") || strings.Contains(f.v, "  ") {
-			return nil, bad("%s %q has leading or trailing whitespace, a tab or two spaces in a row – not allowed in put_file names (single spaces inside are fine)", f.name, f.v)
 		}
 	}
 	if err := policy.CleanRel(in.Path); err != nil {
@@ -134,6 +155,23 @@ func (g *Gate) checkPutStep(p access.Principal, n int, targetName string, t conf
 	return out, nil
 }
 
+// checkPutName checks the path or dest text of a put_file step: length,
+// printable text, and no whitespace that the approval page would collapse.
+func checkPutName(name, v string) error {
+	if len(v) > maxPutPath {
+		return fmt.Errorf("%s is longer than %d bytes", name, maxPutPath)
+	}
+	if err := checkText(name, v, false); err != nil {
+		return err
+	}
+	// the approval page shows the names as text, where such whitespace
+	// collapses: the approver would see a different name
+	if strings.TrimSpace(v) != v || strings.Contains(v, "\t") || strings.Contains(v, "  ") {
+		return fmt.Errorf("%s %q has leading or trailing whitespace, a tab or two spaces in a row – not allowed in put_file names (single spaces inside are fine)", name, v)
+	}
+	return nil
+}
+
 // putPolicy checks a (validated) put_file step against the configuration as
 // it is now: the source still exists with the same repository, the target
 // accepts it, path is deployable from the source, dest is inside a root and
@@ -146,23 +184,29 @@ func (g *Gate) putPolicy(p access.Principal, n int, targetName string, t config.
 	if t.Put == nil {
 		return errf(CodeForbidden, "step %d: target %q does not accept put_file", n, targetName).seeTarget(targetName)
 	}
-	src := g.conf().Source(s.Source)
-	if src == nil || src.Repo != s.Repo {
-		return errSourceNotFound(s.Source)
-	}
-	if !t.Put.AllowsSource(s.Source) {
-		allowed := "none you can read"
-		if ps := g.putSheet(p, t, false); ps != nil {
-			names := make([]string, len(ps.Sources))
-			for i, s := range ps.Sources {
-				names[i] = s.Name
-			}
-			allowed = strings.Join(names, ", ")
+	if s.Inline {
+		if !t.Put.AllowsInline() {
+			return errf(CodeForbidden, "step %d: target %q does not accept put_file with inline content", n, targetName).seeTarget(targetName)
 		}
-		return deny("source %q may not be deployed to target %q (allowed: %s)", s.Source, targetName, allowed)
-	}
-	if !matchAny(src.Paths, s.Path) {
-		return deny("path %q is not deployable from source %q (allowed: %s)", s.Path, s.Source, strings.Join(src.Paths, ", "))
+	} else {
+		src := g.conf().Source(s.Source)
+		if src == nil || src.Repo != s.Repo {
+			return errSourceNotFound(s.Source)
+		}
+		if !t.Put.AllowsSource(s.Source) {
+			allowed := "none you can read"
+			if ps := g.putSheet(p, t, false); ps != nil && len(ps.Sources) > 0 {
+				names := make([]string, len(ps.Sources))
+				for i, s := range ps.Sources {
+					names[i] = s.Name
+				}
+				allowed = strings.Join(names, ", ")
+			}
+			return deny("source %q may not be deployed to target %q (allowed: %s)", s.Source, targetName, allowed)
+		}
+		if !matchAny(src.Paths, s.Path) {
+			return deny("path %q is not deployable from source %q (allowed: %s)", s.Path, s.Source, strings.Join(src.Paths, ", "))
+		}
 	}
 	inRoot := false
 	for _, r := range t.Put.Roots {
@@ -192,7 +236,9 @@ func (g *Gate) putApprovable(p access.Principal, r *approval.Request) error {
 			continue
 		}
 		n := i + 1
-		if _, err := g.sourceFor(p, s.Put.Source); err != nil {
+		if s.Put.Inline {
+			// no source: the content came with the request
+		} else if _, err := g.sourceFor(p, s.Put.Source); err != nil {
 			return errf(CodeNotFound, "step %d: %s – you can no longer read the source, so the request cannot be approved; reject it", n, errSourceNotFound(s.Put.Source).Msg)
 		}
 		if err := g.putPolicy(p, n, r.Target, t, s.Put); err != nil {
@@ -234,9 +280,12 @@ func (g *Gate) preparePuts(ctx context.Context, p access.Principal, targetName s
 		}
 		n := i + 1
 		pf := s.Put
-		content, err := g.fetchSource(ctx, p, n, pf)
-		if err != nil {
-			return err
+		content := pf.Content // inline: the agent's bytes, set by checkPutStep
+		if !pf.Inline {
+			var err error
+			if content, err = g.fetchSource(ctx, p, n, pf); err != nil {
+				return err
+			}
 		}
 		total += len(content)
 		if total > MaxPutTotal {
@@ -294,7 +343,7 @@ func checkPutContent(n int, b []byte) error {
 	case !utf8.Valid(b):
 		return bad("is not valid UTF-8 – put_file deploys text files only, binary content is not supported")
 	case strings.ContainsRune(string(b), '\r'):
-		return bad("contains CR characters (Windows line endings) – convert it to LF in the repository, commit and submit the new commit")
+		return bad("contains CR characters (Windows line endings) – convert it to LF (for a file from git: in the repository, then commit) and submit again")
 	}
 	if err := checkText("file content", string(b), true); err != nil {
 		return bad("cannot be reviewed: %v", err)
@@ -580,6 +629,9 @@ func putSummary(pf *approval.PutFile) string {
 		old = fmt.Sprintf("%d bytes sha256 %s mode %s", pf.Old.Size, pf.Old.SHA256, pf.Old.Mode)
 	}
 	s := fmt.Sprintf("put_file %s %s@%s -> %s", pf.Source, pf.Path, pf.Commit, pf.Dest)
+	if pf.Inline {
+		s = "put_file inline -> " + pf.Dest
+	}
 	if pf.NewSHA256 != "" {
 		s += fmt.Sprintf(" (new %d bytes sha256 %s mode %s; old %s)", pf.NewSize, pf.NewSHA256, pf.Mode, old)
 	}

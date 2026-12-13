@@ -231,6 +231,7 @@ type WriteSheet struct {
 // put_file is not available.
 type PutSheet struct {
 	Sources   []PutSourceSheet
+	Inline    bool // content may be sent in the request itself
 	Roots     []string
 	DenyPaths []string
 	NewMode   string // mode of new files
@@ -336,7 +337,8 @@ func (g *Gate) putSheet(p access.Principal, t config.Target, filtered bool) *Put
 		}
 		ps.Sources = append(ps.Sources, PutSourceSheet{Name: name, Description: src.Description, Repo: src.Repo, Paths: slices.Clone(src.Paths)})
 	}
-	if len(ps.Sources) == 0 {
+	ps.Inline = t.Put.AllowsInline()
+	if len(ps.Sources) == 0 && !ps.Inline {
 		return nil
 	}
 	return ps
@@ -456,7 +458,14 @@ func (s *TargetSheet) WriteSummary() string {
 		for _, src := range w.Put.Sources {
 			n = append(n, src.Name)
 		}
-		put = "; put_file from source(s) " + strings.Join(n, ", ") + " into " + strings.Join(w.Put.Roots, ", ")
+		var from []string
+		if len(n) > 0 {
+			from = append(from, "from source(s) "+strings.Join(n, ", "))
+		}
+		if w.Put.Inline {
+			from = append(from, "with inline content")
+		}
+		put = "; put_file " + strings.Join(from, " or ") + " into " + strings.Join(w.Put.Roots, ", ")
 	}
 	switch w.Scope {
 	case RWUnrestricted:
@@ -597,12 +606,22 @@ func (s *TargetSheet) Markdown() string {
 			pf("Not available to you on this target: the gate's configuration allows no put_file here, there is no source you can read, or your rw filters admit no put_file. Deploy changes with the steps above, or tell the human.\n")
 		} else {
 			pt := w.Put
-			pf("A put_file step writes one file whose content the gate fetches itself from a source repository at an exact commit; your human approves the difference against the file on the target. Step form: `{\"put_file\": {\"source\": \"<source>\", \"commit\": \"<full commit SHA>\", \"path\": \"<path in the repository>\", \"dest\": \"<absolute path on the target>\"}}`.\n\n")
-			pf("Sources you may deploy from:\n\n")
-			for _, src := range pt.Sources {
-				pf("- `%s` – %s; repository `%s`; paths %s\n", src.Name, oneLine(src.Description), src.Repo, MarkdownList(src.Paths))
+			pf("A put_file step writes one file; the gate reads the current file on the target and your human approves the difference, then exactly those bytes are written.")
+			if len(pt.Sources) > 0 {
+				pf(" From git – the gate fetches the content itself from a source repository at an exact commit: `{\"put_file\": {\"source\": \"<source>\", \"commit\": \"<full commit SHA>\", \"path\": \"<path in the repository>\", \"dest\": \"<absolute path on the target>\"}}`.")
 			}
-			pf("\n`dest` must lie inside %s", MarkdownList(pt.Roots))
+			if pt.Inline {
+				pf(" Inline – you send the whole new content as text (UTF-8, LF line endings): `{\"put_file\": {\"content\": \"<whole file>\", \"dest\": \"<absolute path on the target>\"}}`; read the current file first and send the complete new version, not a patch.")
+			}
+			pf("\n\n")
+			if len(pt.Sources) > 0 {
+				pf("Sources you may deploy from:\n\n")
+				for _, src := range pt.Sources {
+					pf("- `%s` – %s; repository `%s`; paths %s\n", src.Name, oneLine(src.Description), src.Repo, MarkdownList(src.Paths))
+				}
+				pf("\n")
+			}
+			pf("`dest` must lie inside %s", MarkdownList(pt.Roots))
 			if len(pt.DenyPaths) > 0 {
 				pf(" and must not match %s", MarkdownList(pt.DenyPaths))
 			}
