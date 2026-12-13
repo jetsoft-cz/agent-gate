@@ -516,7 +516,11 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 
 /* targets: each with its own Lock / Unlock within the activation */
 .access-on .targets-open { margin: var(--sp-3) 0 0; }
-.t-access { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.t-access { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; white-space: nowrap; }
+.btn-tiny { min-height: 24px; padding: 1px 8px; gap: 4px; font-size: var(--fs-xs); border-radius: 999px; }
+.btn-tiny .icon { width: 12px; height: 12px; }
+.btn-info { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-border); }
+.btn-info:hover { background: var(--info-border); }
 .t-toggle { margin: 0; }
 tr.t-closed .tname { color: var(--text-muted); }
 
