@@ -1104,6 +1104,17 @@ func (g *Gate) roHTTPPolicy(name string, t config.Target, req httpexec.Request) 
 	}
 	switch t.RO.Mode {
 	case config.ModeHTTPGet:
+		if len(t.RO.DenyRoutes) > 0 {
+			// matched on the decoded path the target receives, so that
+			// percent-encoding cannot make a denied path look different
+			rel, err := httpexec.ResolvePath(filterBase, req.Path)
+			if err != nil {
+				return errf(CodeBadRequest, "%v (the path is relative to the target and starts with one '/')", err).see("reading")
+			}
+			if r, denied := policy.RouteDenied(t.RO.DenyRoutes, req.Method, rel.Path); denied {
+				return errf(CodeDenied, "%s %s is refused on this target (deny route `%s`); it is not offered as a read – submit it with rw_request if it is needed", strings.ToUpper(req.Method), req.Path, r).seeTarget(name)
+			}
+		}
 		if !policy.HTTPReadAllowed(req.Method, req.Path, t.RO.ExtraRoutes) {
 			return errf(CodeDenied, "%s %s is not a read on this target (it allows GET, HEAD and its listed read routes); use a listed read route, or submit the change with rw_request", strings.ToUpper(req.Method), req.Path).seeTarget(name)
 		}

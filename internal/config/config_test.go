@@ -268,6 +268,7 @@ func TestInvalid(t *testing.T) {
 		{"tls_server_name with fingerprint", `tls_server_name = "ha.example.net"`, "tls_server_name = \"ha.example.net\"\ntls_fingerprint = \"" + strings.Repeat("ab", 32) + "\"", "tls_server_name and tls_fingerprint cannot be combined"},
 		{"bad auth", `credential = "ha-api", auth = "bearer" }`, `credential = "ha-api", auth = "token" }`, "auth must be"},
 		{"bad route", `credential = "ha-api", auth = "bearer" }`, `credential = "ha-api", auth = "bearer", extra_routes = ["post api"] }`, "extra_routes"},
+		{"bad deny route", `credential = "ha-api", auth = "bearer" }`, `credential = "ha-api", auth = "bearer", deny_routes = ["* goform"] }`, "deny_routes"},
 		{"program with path", "cat    = {}\nls     = {}\nhead", "\"/bin/cat\" = {}\nls     = {}\nhead", "bare command name"},
 		{"option with dashes", `deny_options = ["clear", `, `deny_options = ["--clear", `, "without dashes"},
 		{"bad pattern", `args_pattern = 'list(`, `args_pattern = '(list(`, "args_pattern"},

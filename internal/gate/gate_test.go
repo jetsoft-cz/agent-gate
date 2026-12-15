@@ -102,7 +102,7 @@ max_ttl = "4h"
 kind = "http"
 base_url = "BASE"
 allow_plain_http = true
-ro = { mode = "http-get", credential = "api", auth = "bearer", extra_routes = ["POST /api/template"] }
+ro = { mode = "http-get", credential = "api", auth = "bearer", extra_routes = ["POST /api/template"], deny_routes = ["* /goform/*"] }
 rw = { credential = "api", auth = "bearer" }
 
 [targets.api-trusted]
@@ -272,6 +272,14 @@ func TestPolicyBeforeVault(t *testing.T) {
 	}
 	if _, err := g.ROHTTP(ctx, alice, "api", httpexec.Request{Method: "POST", Path: "/api/services/light/turn_on"}); code(err) != CodeDenied {
 		t.Errorf("POST service: want denied, got %v", err)
+	}
+	// deny_routes come before GET/HEAD, on the decoded, collapsed path
+	for _, p := range []string{"/goform/SetIP", "/goform/SetIP?x=1", "/%67oform/SetIP", "/goform//SetIP", "/goform/SetIP/"} {
+		for _, m := range []string{"GET", "HEAD"} {
+			if _, err := g.ROHTTP(ctx, alice, "api", httpexec.Request{Method: m, Path: p}); code(err) != CodeDenied {
+				t.Errorf("%s %s: want denied, got %v", m, p, err)
+			}
+		}
 	}
 }
 

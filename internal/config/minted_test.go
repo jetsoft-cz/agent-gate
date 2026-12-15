@@ -135,10 +135,10 @@ func TestMintedInvalid(t *testing.T) {
 		{"minted fields on a static auth", `ro = { mode = "ssh-trusted"`, "[targets.cam]\nkind = \"http\"\nbase_url = \"https://cam.example.net\"\nro = { mode = \"http-get\", auth = \"bearer\", credential = \"cam\", app_id = \"1\", tenant_id = \"x\" }\n\n[targets.box2]\nkind = \"ssh\"\nhost = \"192.0.2.2\"\nhost_key = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampl3\"\nro = { mode = \"ssh-trusted\"",
 			[]string{`targets.cam.ro: tenant_id / app_id are only for auth = "entra-client-credentials" or "github-app"`}},
 		{"minted fields on an ssh target", `user = "reader", credential = "box" }`, `user = "reader", credential = "box", auth = "github-app", app_id = "1", permissions = { contents = "read" } }`,
-			[]string{"targets.box.ro: auth / extra_routes are for http targets", "targets.box.ro: app_id / permissions are minted-credential settings of http targets"}},
+			[]string{"targets.box.ro: auth / extra_routes / deny_routes are for http targets", "targets.box.ro: app_id / permissions are minted-credential settings of http targets"}},
 		{"unknown auth", `auth = "github-app", credential = "github-app-key", app_id = "123456", installation_id = "7890", permissions = { contents = "write"`,
 			`auth = "github-pat", credential = "github-app-key", app_id = "123456", installation_id = "7890", permissions = { contents = "write"`, []string{"rw.auth must be bearer, basic, digest, header:<Name>, entra-client-credentials or github-app"}},
-		{"rw with why", `rw = { auth = "entra-client-credentials"`, `rw = { why = "x", auth = "entra-client-credentials"`, []string{"rw takes no mode, extra_routes or why"}},
+		{"rw with why", `rw = { auth = "entra-client-credentials"`, `rw = { why = "x", auth = "entra-client-credentials"`, []string{"rw takes no mode, extra_routes, deny_routes or why"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !strings.Contains(mintedBase, tc.from) {

@@ -4,13 +4,16 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 // HTTPReadAllowed reports whether a request may pass the http-get ro mode:
 // GET and HEAD always, other methods only when "METHOD /path" matches one of
 // extraRoutes (e.g. "POST /api/template", which only renders) – see
-// RouteMatch. The query string is ignored for matching.
+// RouteMatch. The query string is ignored for matching. Deny routes are not
+// looked at here: the caller checks them first with RouteDenied, against the
+// decoded path the target receives.
 func HTTPReadAllowed(method, path string, extraRoutes []string) bool {
 	method = strings.ToUpper(method)
 	if method == "GET" || method == "HEAD" {
@@ -25,11 +28,40 @@ func RouteAllowed(routes []string, method, path string) bool {
 	return slices.ContainsFunc(routes, func(r string) bool { return RouteMatch(r, method, path) })
 }
 
+// RouteDenied reports whether method and path match one of denyRoutes (ro
+// deny_routes of an http-get target) and returns that route. path is the
+// decoded path the target receives; the query string is ignored, and
+// repeated '/' and a trailing '/' are collapsed first, because servers
+// commonly treat "/goform//x" and "/goform/x/" as "/goform/x" – a deny must
+// not be sidestepped by them.
+func RouteDenied(denyRoutes []string, method, path string) (string, bool) {
+	if len(denyRoutes) == 0 {
+		return "", false
+	}
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	var kept []string
+	for _, s := range strings.Split(path, "/") {
+		if s != "" {
+			kept = append(kept, s)
+		}
+	}
+	norm := "/" + strings.Join(kept, "/")
+	for _, r := range denyRoutes {
+		if RouteMatch(r, method, norm) {
+			return r, true
+		}
+	}
+	return "", false
+}
+
 // RouteMatch reports whether a request matches route, written as
 // "METHOD /path/glob" (the form of ro extra_routes and of rw_filters http
 // rules). It is the one route matcher of the gate:
 //
-//   - the method is compared case-insensitively;
+//   - the method is compared case-insensitively; a route method "*" matches
+//     any method (only deny_routes may be written so – ValidateDenyRoute);
 //   - the query string of path (everything from the first '?') is ignored,
 //     like a fragment;
 //   - the path is compared segment by segment ('/'-separated), case-sensitively
@@ -46,7 +78,7 @@ func RouteAllowed(routes []string, method, path string) bool {
 // segments, encoded slashes and the like are refused by ResolvePath anyway.
 func RouteMatch(route, method, path string) bool {
 	rm, rp, ok := strings.Cut(route, " ")
-	if !ok || !strings.EqualFold(rm, method) {
+	if !ok || (rm != "*" && !strings.EqualFold(rm, method)) {
 		return false
 	}
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
@@ -134,6 +166,19 @@ func ValidateRoute(route string) error {
 		if r < 0x21 || r == 0x7f {
 			return errors.New("route contains a control character")
 		}
+	}
+	return nil
+}
+
+// ValidateDenyRoute checks a route of ro deny_routes like ValidateRoute,
+// except that the method may also be "*" (any method).
+func ValidateDenyRoute(route string) error {
+	m, p, ok := strings.Cut(route, " ")
+	if !ok || m != "*" {
+		return ValidateRoute(route)
+	}
+	if err := ValidateRoute("GET " + p); err != nil {
+		return errors.New(strings.Replace(err.Error(), strconv.Quote("GET "+p), strconv.Quote(route), 1))
 	}
 	return nil
 }

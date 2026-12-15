@@ -196,6 +196,7 @@ type ReadSheet struct {
 	DenyPaths  []string       // ssh-allowlist
 	Prefix     bool           // ssh-allowlist: the gate adds a fixed prefix
 	Routes     []string       // http-get: extra read routes
+	DenyRoutes []string       // http-get: routes refused before any read is allowed
 	Cloud      string         // "entra" | "github" | "" (how a minted token is obtained)
 	NoGraphQL  bool           // ro refuses GraphQL (GitHub App targets)
 	Example    *ReadExample   // a call the gate accepts; nil where none is given
@@ -296,7 +297,7 @@ func (g *Gate) sheet(p access.Principal, name string, t config.Target) *TargetSh
 	case config.ModeSSHTrusted:
 		r.ExampleWhy = "any single-line read command of the target system is passed through; use that system's own read commands"
 	case config.ModeHTTPGet, config.ModeHTTPTrusted:
-		r.Routes = slices.Clone(t.RO.ExtraRoutes)
+		r.Routes, r.DenyRoutes = slices.Clone(t.RO.ExtraRoutes), slices.Clone(t.RO.DenyRoutes)
 		r.Example = &ReadExample{Tool: "ro_http", HTTP: &httpexec.Request{Method: "GET", Path: "/"}}
 	}
 
@@ -442,10 +443,14 @@ func (s *TargetSheet) ReadSummary() string {
 	case config.ModeSSHTrusted:
 		return "ro_exec: any single-line command (the account cannot write)"
 	case config.ModeHTTPGet:
-		if len(r.Routes) > 0 {
-			return fmt.Sprintf("ro_http: GET/HEAD and %d listed read route(s) (enforced by the gate)", len(r.Routes))
+		deny := ""
+		if len(r.DenyRoutes) > 0 {
+			deny = fmt.Sprintf(", except %d refused route(s)", len(r.DenyRoutes))
 		}
-		return "ro_http: GET/HEAD only (enforced by the gate)"
+		if len(r.Routes) > 0 {
+			return fmt.Sprintf("ro_http: GET/HEAD and %d listed read route(s)%s (enforced by the gate)", len(r.Routes), deny)
+		}
+		return fmt.Sprintf("ro_http: GET/HEAD only%s (enforced by the gate)", deny)
 	case config.ModeHTTPTrusted:
 		return "ro_http: any method (the credential cannot write)"
 	}
@@ -527,6 +532,13 @@ func (s *TargetSheet) Markdown() string {
 				pf("\n")
 			} else {
 				pf("No other read routes: only GET and HEAD.\n\n")
+			}
+			if len(r.DenyRoutes) > 0 {
+				pf("Refused routes – denied before GET, HEAD and the read routes above are allowed (same matching; a method `*` means any method; matched on the decoded path, with repeated and trailing `/` collapsed):\n\n")
+				for _, rt := range r.DenyRoutes {
+					pf("- `%s`\n", rt)
+				}
+				pf("\n")
 			}
 		}
 		pf("Paths are relative to the target and start with one `/`; a query string is allowed. The gate adds the credential: never send %s or any `proxy-…` header.", MarkdownList(httpexec.DeniedRequestHeaders()))

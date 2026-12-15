@@ -87,6 +87,8 @@ base_url    = "https://192.168.1.10:8123"
 tls_server_name = "ha.example.net"
 # extra_routes = ["POST /api/template"] would add template rendering as a read – Home Assistant allows
 # it only to administrators, so it is useful only with an admin token (which can do much more).
+# deny_routes = ["* /goform/*"] refuses routes before GET/HEAD are allowed (a method "*" is any method) – for
+# devices whose GET handlers change settings; matched on the decoded path, "*" within one segment.
 ro = { mode = "http-get", credential = "ha-api", auth = "bearer" }
 rw = { credential = "ha-api", auth = "bearer" }
 

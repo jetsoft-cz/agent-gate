@@ -26,6 +26,52 @@ func TestHTTPReadAllowed(t *testing.T) {
 	}
 }
 
+func TestRouteDenied(t *testing.T) {
+	deny := []string{"* /goform/*", "POST /api/x"}
+	tests := []struct {
+		method, path string
+		want         bool
+	}{
+		{"GET", "/goform/SetIP", true},
+		{"head", "/goform/SetIP", true},
+		{"DELETE", "/goform/a?b=c", true},
+		{"GET", "/goform//SetIP", true},
+		{"GET", "//goform/SetIP/", true},
+		{"GET", "/goform", false},
+		{"GET", "/goform/", false},
+		{"GET", "/goform/a/b", false}, // '*' stays within one segment
+		{"GET", "/GoForm/a", false},   // paths are case-sensitive
+		{"POST", "/api/x", true},
+		{"GET", "/api/x", false},
+		{"GET", "/", false},
+	}
+	for _, tt := range tests {
+		if _, got := RouteDenied(deny, tt.method, tt.path); got != tt.want {
+			t.Errorf("RouteDenied(%s %s) = %v, want %v", tt.method, tt.path, got, tt.want)
+		}
+	}
+	if _, got := RouteDenied(nil, "GET", "/goform/x"); got {
+		t.Error("no deny routes denied a request")
+	}
+}
+
+func TestValidateDenyRoute(t *testing.T) {
+	for _, r := range []string{"* /goform/*", "POST /api/x", "GET /"} {
+		if err := ValidateDenyRoute(r); err != nil {
+			t.Errorf("%q: %v", r, err)
+		}
+	}
+	for _, r := range []string{"* goform", "*  /x", "any /x", "* /a//b", "* /a/**", "* /a?b", "* /%67oform", "get /x"} {
+		if err := ValidateDenyRoute(r); err == nil {
+			t.Errorf("%q: accepted", r)
+		}
+	}
+	// extra_routes and rw filter routes keep refusing a '*' method
+	if ValidateRoute("* /x") == nil {
+		t.Error(`ValidateRoute accepted "* /x"`)
+	}
+}
+
 func TestOverrideHeader(t *testing.T) {
 	for _, h := range []string{"X-HTTP-Method", "X-Http-Method-Override", "x-method-override", "X-Original-URL", "X-REWRITE-URL", "X-Original-Method"} {
 		if got, ok := OverrideHeader(map[string]string{"Accept": "x", h: "DELETE"}); !ok || got != h {

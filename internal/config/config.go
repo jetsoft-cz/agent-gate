@@ -293,7 +293,11 @@ type Access struct {
 	// with the PEM key "key:<credential>" and sent as a bearer token.
 	Auth        string   `toml:"auth"`
 	ExtraRoutes []string `toml:"extra_routes"`
-	Why         string   `toml:"why"`
+	// DenyRoutes (http-get ro only) are refused before GET/HEAD and
+	// extra_routes are allowed: "METHOD /path" like extra_routes, and the
+	// method may be "*" (any method) – policy.RouteDenied.
+	DenyRoutes []string `toml:"deny_routes"`
+	Why        string   `toml:"why"`
 
 	// auth = "entra-client-credentials": a service principal authenticating
 	// with a certificate (the vault resource is the PEM bundle of its private
@@ -858,6 +862,9 @@ func (c *Config) validateTarget(name string, t Target, maxTTL time.Duration) []e
 				if len(t.RO.ExtraRoutes) > 0 {
 					add("ro.extra_routes is only for %s", ModeHTTPGet)
 				}
+				if len(t.RO.DenyRoutes) > 0 {
+					add("ro.deny_routes is only for %s", ModeHTTPGet)
+				}
 			default:
 				add("ro.mode must be %s or %s, got %q", ModeHTTPGet, ModeHTTPTrusted, t.RO.Mode)
 			}
@@ -866,11 +873,16 @@ func (c *Config) validateTarget(name string, t Target, maxTTL time.Duration) []e
 					add("ro.extra_routes: %q must look like \"POST /api/template\"", r)
 				}
 			}
+			for _, r := range t.RO.DenyRoutes {
+				if err := policy.ValidateDenyRoute(r); err != nil {
+					add("ro.deny_routes: %v (e.g. \"* /goform/*\")", err)
+				}
+			}
 			errs = append(errs, httpAccess(where+".ro", t.RO, true)...)
 		}
 		if t.RW != nil {
-			if t.RW.Mode != "" || len(t.RW.ExtraRoutes) > 0 || t.RW.Why != "" {
-				add("rw takes no mode, extra_routes or why (only the credential and its auth)")
+			if t.RW.Mode != "" || len(t.RW.ExtraRoutes) > 0 || len(t.RW.DenyRoutes) > 0 || t.RW.Why != "" {
+				add("rw takes no mode, extra_routes, deny_routes or why (only the credential and its auth)")
 			}
 			errs = append(errs, httpAccess(where+".rw", t.RW, false)...)
 		}
@@ -1047,8 +1059,8 @@ func sshAccess(where string, a *Access) []error {
 	if !reName.MatchString(a.Credential) {
 		errs = append(errs, fmt.Errorf("%s.credential %q is invalid", where, a.Credential))
 	}
-	if a.Auth != "" || len(a.ExtraRoutes) > 0 {
-		errs = append(errs, fmt.Errorf("%s: auth / extra_routes are for http targets", where))
+	if a.Auth != "" || len(a.ExtraRoutes) > 0 || len(a.DenyRoutes) > 0 {
+		errs = append(errs, fmt.Errorf("%s: auth / extra_routes / deny_routes are for http targets", where))
 	}
 	if f := append(a.entraFieldsSet(), a.gitHubFieldsSet()...); len(f) > 0 {
 		errs = append(errs, fmt.Errorf("%s: %s are minted-credential settings of http targets", where, strings.Join(f, " / ")))
