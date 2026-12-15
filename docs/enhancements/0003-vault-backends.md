@@ -1,8 +1,24 @@
 # 0003 – Vault backends: Passbolt behind an interface, Bitwarden as the second one
 
 **Kind:** enhancement – a planned development of the tool, with the choices made along the way
-**Status:** analysis and plan, 2026-12-15 (nothing implemented)
+**Status:** analysis and plan, 2026-12-15 (nothing implemented). **The Bitwarden implementation is postponed** (decided
+2026-12-15) – see §0.
 **Builds on:** [design.md](../design.md), [0001](0001-generalization.md) §3.4, [0002](0002-targets-in-ui.md), [credentials.md](../credentials.md)
+
+## 0. Decision: Bitwarden postponed
+
+Implementing the Bitwarden backend is **complex** and is **postponed for now** (decided 2026-12-15). The reasons:
+
+- there is no official Go library for the Bitwarden Password Manager, so the gate would have to implement Bitwarden's
+  cryptography itself (KDF, EncString, organization keys). That code is security-relevant and needs its own test
+  vectors and a review (§5.4);
+- the login API (`/identity`, `/api/sync`) is not a published contract, and several points can only be settled with a
+  PoC: the captcha and new-device checks, the error shapes for classifying a rejected OTP, and the plan requirements (§5.4);
+- the only official Go SDK covers Secrets Manager, which does not give the same functionality (no server-verified
+  OTP, §5.1).
+
+The analysis and the plan below stay as the basis for when it is picked up again. Phase 1 (the interface, Passbolt
+only, no behaviour change) does not depend on Bitwarden and can be done on its own when it is useful.
 
 ## 1. Why
 
