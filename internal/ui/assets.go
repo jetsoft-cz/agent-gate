@@ -268,6 +268,12 @@ var badgeTable = map[string]map[string]badgeView{
 		"syncable":     {toneNeutral, "cloud", "can be synced, not backed up"},
 		"device":       {toneNeutral, "device", "bound to one device"},
 	},
+	// a passkey in the gate's own secret store (gate.VaultPasskey…; "" = not enrolled)
+	"vault": {
+		"granted": {toneSuccess, "unlock", "unlocks"},
+		"waiting": {toneWarning, "clock", "waiting for a grant"},
+		"":        {toneNeutral, "lock", "not enrolled"},
+	},
 	"flag": {
 		"dangling": {toneWarning, "unlink", "dangling"},
 		"capped":   {toneWarning, "arrow-down", "capped"},
@@ -291,6 +297,7 @@ var badgeTable = map[string]map[string]badgeView{
 		audit.TypeAssignment:        {toneInfo, "users", audit.TypeAssignment},
 		audit.TypePasskeyRegistered: {toneInfo, "key", audit.TypePasskeyRegistered},
 		audit.TypePasskeyRemoved:    {toneNeutral, "key", audit.TypePasskeyRemoved},
+		audit.TypeVault:             {toneInfo, "lock", audit.TypeVault},
 		audit.TypeMint:              {toneNeutral, "key", audit.TypeMint},
 	},
 }

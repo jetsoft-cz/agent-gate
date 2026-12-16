@@ -109,6 +109,7 @@ func (g *Gate) openPasskeys(dir string) (*passkey.Service, error) {
 		return nil, err
 	}
 	svc.SetClock(func() time.Time { return g.now() })
+	svc.SetPRF(g.lv != nil) // a passkey that unlocks the store needs the PRF extension
 	return svc, nil
 }
 
@@ -446,6 +447,7 @@ func (g *Gate) removePasskey(ctx context.Context, p access.Principal, credential
 	}
 	g.record(ctx, p, audit.Event{Type: audit.TypePasskeyRemoved, Message: fmt.Sprintf(
 		"own passkey %q (credential %s) removed by its owner", c.Label, shortID(c.IDString()))})
+	g.vaultForget(ctx, p, p.OID, id)
 	return nil
 }
 
@@ -500,6 +502,8 @@ func (g *Gate) RemovePersonPasskeys(ctx context.Context, p access.Principal, oid
 		return 0, ge
 	}
 	if len(removed) > 0 {
+		g.vaultForget(ctx, p, oid, nil)
+		g.vault.Lock(oid)
 		var parts []string
 		for _, c := range removed {
 			parts = append(parts, fmt.Sprintf("%q (%s)", c.Label, shortID(c.IDString())))

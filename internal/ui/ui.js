@@ -20,6 +20,7 @@
   async function begin(url, form) {
     const body = new URLSearchParams();
     body.set("csrf", form.elements.csrf.value);
+    if (form.elements.oid) { body.set("oid", form.elements.oid.value); } // a grant names the person it is for
     const r = await fetch(url, {
       method: "POST", body: body, credentials: "same-origin",
       headers: { "Accept": "application/json" }
@@ -55,6 +56,42 @@
           btn.disabled = false;
         }
       });
+    });
+  }
+
+  // Vault ceremonies (the gate's own secret store): a button with
+  // data-passkey-unlock works like the buttons above, but the ceremony also
+  // returns the passkey's PRF output, which goes into the form's own "prf"
+  // field next to the response; data-open is the button's choice of what the
+  // activation opens. The listener is delegated: the dashboard's access card
+  // is replaced by the live updates, and its new buttons must work too.
+  function wireUnlock() {
+    document.addEventListener("click", async function (e) {
+      const btn = e.target.closest ? e.target.closest("[data-passkey-unlock]") : null;
+      if (!btn || btn.disabled) { return; }
+      const form = document.getElementById(btn.getAttribute("data-form"));
+      if (!form) { return; }
+      if (!window.PublicKeyCredential || !window.agentGatePasskey) {
+        setStatus(btn, "this browser does not support passkeys");
+        return;
+      }
+      const buttons = form.querySelectorAll("button");
+      buttons.forEach(function (b) { b.disabled = true; });
+      setStatus(btn, "waiting for your passkey…");
+      try {
+        const options = await begin(btn.getAttribute("data-begin"), form);
+        const out = await window.agentGatePasskey.unlock(options);
+        // a live update may have replaced the card (and this form) meanwhile
+        const f = form.isConnected ? form : (document.getElementById(btn.getAttribute("data-form")) || form);
+        if (f !== form && form.elements.ttl && f.elements.ttl) { f.elements.ttl.value = form.elements.ttl.value; }
+        f.elements.response.value = out.response;
+        f.elements.prf.value = out.prf;
+        if (btn.hasAttribute("data-open") && f.elements.open) { f.elements.open.value = btn.getAttribute("data-open"); }
+        f.submit();
+      } catch (err) {
+        setStatus(btn, "not done: " + (err && err.message ? err.message : String(err)));
+        buttons.forEach(function (b) { b.disabled = false; });
+      }
     });
   }
 
@@ -167,6 +204,7 @@
     busyForms();
     wire("[data-passkey-approve]", function (o) { return window.agentGatePasskey.approve(o); });
     wire("[data-passkey-register]", function (o) { return window.agentGatePasskey.register(o); });
+    wireUnlock();
     localize();
     if (window.MutationObserver) { new MutationObserver(localize).observe(document.body, { childList: true, subtree: true }); }
     eventRows();

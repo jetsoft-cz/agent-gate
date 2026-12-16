@@ -71,6 +71,7 @@ func previewHandler(f *fixtureUI) http.Handler {
 		st.Locked = q.Get("locked") == "1"
 		st.Empty = q.Get("empty") == "1"
 		st.NoPending = q.Get("nopending") == "1"
+		st.Vault = q.Get("vault") // the gate's own secret store: granted | waiting | none | first | problem
 		f.gate.set(st)
 		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: f.signIn(p), Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		http.Redirect(w, r, path("/"), http.StatusSeeOther)

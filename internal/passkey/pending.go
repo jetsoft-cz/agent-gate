@@ -23,10 +23,12 @@ const MaxPendingSize = 32 << 10
 const (
 	kindRegister = "register"
 	kindApprove  = "approve"
+	kindVault    = "vault"
 
 	pendingMagic    = "agpk1."
 	pendingMACLabel = "agent-gate passkey pending v1\x00"
 	approvalLabel   = "agent-gate approval v1"
+	vaultLabel      = "agent-gate vault v1"
 )
 
 // pendingData is the content of a pending blob.
@@ -125,8 +127,23 @@ func newCeremonyID() (string, error) {
 // finish, which gives a clear ErrBindingMismatch instead of a generic
 // signature failure.
 func approvalChallenge(nonce []byte, oid string, b Binding) []byte {
+	return labelledChallenge(approvalLabel, nonce, oid, b)
+}
+
+// ceremonyChallenge is the challenge of an assertion ceremony of the given
+// kind: an approval's (approvalChallenge) or, with its own label, a vault
+// ceremony's – so an assertion made for one kind never verifies for the
+// other, whatever the binding says.
+func ceremonyChallenge(kind string, nonce []byte, oid string, b Binding) []byte {
+	if kind == kindVault {
+		return labelledChallenge(vaultLabel, nonce, oid, b)
+	}
+	return approvalChallenge(nonce, oid, b)
+}
+
+func labelledChallenge(label string, nonce []byte, oid string, b Binding) []byte {
 	h := sha256.New()
-	h.Write([]byte(approvalLabel))
+	h.Write([]byte(label))
 	h.Write([]byte{0})
 	for _, part := range [][]byte{nonce, []byte(oid), []byte(b.RequestID), []byte(b.ContentHash)} {
 		var n [4]byte

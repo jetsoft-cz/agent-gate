@@ -35,6 +35,10 @@ const (
 
 	TypePasskeyRegistered = "passkey_registered" // a person registered a passkey (label, short credential id, backup flags)
 	TypePasskeyRemoved    = "passkey_removed"    // a passkey was removed (who removed whose)
+	// TypeVault: the gate's own secret store changed hands (code enrolled |
+	// granted | removed): a passkey was enrolled for unlocking, the store was
+	// granted to a person's passkeys, a person was removed from it.
+	TypeVault = "vault"
 
 	TypeMint    = "mint"    // a new short-lived token was minted (once per token, never the token itself)
 	TypeWarning = "warning" // something needs the operator's attention soon (e.g. a certificate about to expire)

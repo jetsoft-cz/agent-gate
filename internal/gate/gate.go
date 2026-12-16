@@ -194,6 +194,10 @@ type Gate struct {
 	flagMu  sync.Mutex
 	flagged map[string]bool // request IDs audited as secret_in_request
 
+	// lv is the gate's own secret store (localvault.go); nil with the
+	// Passbolt backend.
+	lv *localVault
+
 	// Passkeys at approval (passkeys.go).
 	pk      passkeys
 	namesMu sync.Mutex
@@ -637,7 +641,7 @@ func (l *lease) secretWithMeta(ctx context.Context, kind vault.Kind, name string
 	if err := l.bound(name, meta); err != nil {
 		vault.Wipe(b)
 		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "credential_binding",
-			Message: fmt.Sprintf("Passbolt resource %q may not be used by this target: %v", string(kind)+":"+name, err)})
+			Message: fmt.Sprintf("resource %q of the secret store may not be used by this target: %v", string(kind)+":"+name, err)})
 		return nil, vault.Meta{}, errNoCredential()
 	}
 	return b, meta, nil
@@ -832,22 +836,12 @@ func (g *Gate) Activate(ctx context.Context, p access.Principal, otp string, ttl
 // ActivateWith is Activate that says which targets the activation opens
 // (Opening). The choice changes only when the activation succeeds.
 func (g *Gate) ActivateWith(ctx context.Context, p access.Principal, otp string, ttl time.Duration, opening Opening) (int, error) {
-	if !access.MaySignIn(p) {
-		return 0, errSignIn()
+	if g.lv != nil {
+		return 0, errf(CodeBadRequest, "this gate is unlocked with a passkey, not with an OTP")
 	}
-	maxTTL := g.conf().Unlock.MaxTTL.Duration
-	if ttl != 0 && (ttl < time.Minute || ttl > maxTTL) {
-		return 0, errf(CodeBadRequest, "ttl must be between 1m and %s", maxTTL)
-	}
-	var longest time.Duration
-	for _, name := range g.access.VisibleTargets(p) {
-		longest = max(longest, g.conf().TargetTTL(name))
-	}
-	if longest == 0 {
-		return 0, errf(CodeForbidden, "no targets are assigned to you – ask an administrator")
-	}
-	if ttl == 0 || ttl > longest {
-		ttl = longest
+	ttl, err := g.activationTTL(p, ttl)
+	if err != nil {
+		return 0, err
 	}
 	// A malformed OTP is refused before anything is counted: it is not a guess.
 	if vault.CheckOTP(otp) != nil {
@@ -878,6 +872,48 @@ func (g *Gate) ActivateWith(ctx context.Context, p access.Principal, otp string,
 	n, err := g.vault.Activate(ctx, p.OID, otp, ttl)
 	took := time.Since(start)
 	rejected = errors.Is(err, vault.ErrOTP)
+	g.activated(ctx, p, opening, wasActive, n, ttl, took, err, "")
+	switch {
+	case err == nil:
+	case rejected:
+		err = &Error{Code: CodeOTPRejected, Msg: "the OTP was rejected by Passbolt", err: err}
+	case errors.Is(err, vault.ErrUnavailable):
+		err = &Error{Code: CodeUnavailable, Msg: "Passbolt is unavailable – try again later", err: err}
+	case errors.Is(err, vault.ErrOTPFormat):
+		err = &Error{Code: CodeBadRequest, Msg: "the OTP must be 6 to 8 digits", err: err}
+	}
+	return n, err
+}
+
+// activationTTL is the time an activation of p lasts: the ttl asked for (0:
+// every target for its own time; otherwise between 1m and max_ttl), never
+// longer than the longest target time among p's visible targets.
+func (g *Gate) activationTTL(p access.Principal, ttl time.Duration) (time.Duration, error) {
+	if !access.MaySignIn(p) {
+		return 0, errSignIn()
+	}
+	maxTTL := g.conf().Unlock.MaxTTL.Duration
+	if ttl != 0 && (ttl < time.Minute || ttl > maxTTL) {
+		return 0, errf(CodeBadRequest, "ttl must be between 1m and %s", maxTTL)
+	}
+	var longest time.Duration
+	for _, name := range g.access.VisibleTargets(p) {
+		longest = max(longest, g.conf().TargetTTL(name))
+	}
+	if longest == 0 {
+		return 0, errf(CodeForbidden, "no targets are assigned to you – ask an administrator")
+	}
+	if ttl == 0 || ttl > longest {
+		ttl = longest
+	}
+	return ttl, nil
+}
+
+// activated finishes an activation attempt, however the secrets were
+// obtained: on success the person's choice of open targets is set as opening
+// says, and the attempt is audited (detail is appended to a success record,
+// e.g. which passkey was used).
+func (g *Gate) activated(ctx context.Context, p access.Principal, opening Opening, wasActive bool, n int, ttl, took time.Duration, err error, detail string) {
 	e := audit.Event{Type: audit.TypeActivate, DurationMS: took.Milliseconds(),
 		Message: fmt.Sprintf("ttl %s, %d credentials, took %.1fs", ttl, n, took.Seconds())}
 	if err == nil {
@@ -890,21 +926,12 @@ func (g *Gate) ActivateWith(ctx context.Context, p access.Principal, otp string,
 		default:
 			g.sel.reset(p.OID, false)
 		}
+		e.Message += detail
 	}
 	if err != nil {
 		e.Type, e.Code, e.Message = audit.TypeError, "activate_failed", err.Error()
 	}
 	g.record(ctx, p, e)
-	switch {
-	case err == nil:
-	case rejected:
-		err = &Error{Code: CodeOTPRejected, Msg: "the OTP was rejected by Passbolt", err: err}
-	case errors.Is(err, vault.ErrUnavailable):
-		err = &Error{Code: CodeUnavailable, Msg: "Passbolt is unavailable – try again later", err: err}
-	case errors.Is(err, vault.ErrOTPFormat):
-		err = &Error{Code: CodeBadRequest, Msg: "the OTP must be 6 to 8 digits", err: err}
-	}
-	return n, err
 }
 
 // Lock ends p's own activation; other people's activations stay.

@@ -1,8 +1,10 @@
 # Credential records
 
 How a credential the gate uses is stored in the vault: the record's name, which field holds what, and the metadata
-the gate reads. Written for Passbolt (the only vault backend today), but the layout is the gate's contract: a future
-backend maps the same fields (secret, username, URI, description).
+the gate reads. Written for Passbolt, but the layout is the gate's contract: the gate's own secret store
+(`[vault] backend = "local"`, [deploy.md](deploy.md) §3a) has the same names and fields – `agent-gate secrets add
+--name <kind>:<name> [--username …] [--uri …] [--description …]`, where "the gate's folder" below is the store and
+the secret field is the secret asked for.
 
 The config refers to a record by `credential = "<name>"` only; the record's kind prefix comes from how it is used.
 

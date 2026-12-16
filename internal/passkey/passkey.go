@@ -62,6 +62,7 @@ type Service struct {
 	wa    *webauthn.WebAuthn
 	key   []byte           // MAC key of pending blobs, random per Service
 	now   func() time.Time // Begin* clock; tests replace it
+	prf   bool             // registration asks for the PRF extension (SetPRF)
 }
 
 // New validates cfg and returns a Service using store.
@@ -103,6 +104,13 @@ func (s *Service) SetClock(now func() time.Time) {
 		s.now = now
 	}
 }
+
+// SetPRF makes registrations ask the authenticator for the PRF extension
+// (WebAuthn Level 3 §10.1.4; CTAP hmac-secret), which a hardware security
+// key enables only when the credential is created. A gate whose secret store
+// is opened with a passkey (BeginVault) sets it; the stored credentials are
+// the same either way. Call it before the Service is used concurrently.
+func (s *Service) SetPRF(on bool) { s.prf = on }
 
 // Store returns the credential store.
 func (s *Service) Store() *Store { return s.store }
@@ -182,7 +190,7 @@ func (s *Service) BeginRegistration(oid, displayName string) (optionsJSON, pendi
 		excl[i] = u.creds[i].Descriptor()
 	}
 	notRequired := false
-	creation, session, err := s.wa.BeginRegistration(u,
+	opts := []webauthn.RegistrationOption{
 		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
 			RequireResidentKey: &notRequired,
 			ResidentKey:        protocol.ResidentKeyRequirementPreferred,
@@ -191,7 +199,11 @@ func (s *Service) BeginRegistration(oid, displayName string) (optionsJSON, pendi
 		webauthn.WithConveyancePreference(protocol.PreferNoAttestation),
 		webauthn.WithExclusions(excl),
 		webauthn.WithCredentialParameters(credentialParameters()),
-	)
+	}
+	if s.prf {
+		opts = append(opts, webauthn.WithExtensions(webauthn.WithExtensionPRFSupport()))
+	}
+	creation, session, err := s.wa.BeginRegistration(u, opts...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: begin registration: %v", ErrVerification, err)
 	}
@@ -327,6 +339,34 @@ func (s *Service) FinishRegistration(oid string, pending, responseJSON []byte, l
 // the caller decides whether that blocks the approval (passkey required) and
 // tells the user to register one.
 func (s *Service) BeginApproval(oid string, binding Binding) (optionsJSON, pending []byte, err error) {
+	return s.beginAssertion(kindApprove, oid, binding, nil, nil)
+}
+
+// BeginVault starts a ceremony that opens the gate's own secret store
+// (internal/vault/local) with one of the person's passkeys: an assertion like
+// an approval's – user verification required, the challenge derived from a
+// fresh nonce, the person and the binding – that also asks the authenticator
+// to evaluate its PRF for prfSalt (32 bytes, the store's). The PRF output
+// reaches the caller from the browser next to the response (Script's unlock
+// function); it is not part of what the authenticator signs, so the caller
+// must use it only after FinishVault succeeded, and only as key material
+// that proves itself by opening the passkey's entry.
+//
+// binding says what the ceremony is for (unlocking, enrolling a passkey,
+// granting the store to a person) in the caller's own terms; a ceremony begun
+// for one purpose does not finish for another, and never as an approval.
+// only, if not nil, restricts the passkeys offered to these credential ids
+// (e.g. those that can open the store); ErrNoCredentials if none is left.
+func (s *Service) BeginVault(oid string, binding Binding, prfSalt []byte, only [][]byte) (optionsJSON, pending []byte, err error) {
+	if len(prfSalt) != 32 {
+		return nil, nil, fmt.Errorf("%w: the PRF salt must be 32 bytes", ErrInvalid)
+	}
+	return s.beginAssertion(kindVault, oid, binding, prfSalt, only)
+}
+
+// beginAssertion starts an assertion ceremony of the given kind. prfSalt nil:
+// no PRF. only nil: every passkey of the person.
+func (s *Service) beginAssertion(kind, oid string, binding Binding, prfSalt []byte, only [][]byte) (optionsJSON, pending []byte, err error) {
 	if err := validateOID(oid); err != nil {
 		return nil, nil, err
 	}
@@ -337,6 +377,11 @@ func (s *Service) BeginApproval(oid string, binding Binding) (optionsJSON, pendi
 	if err != nil {
 		return nil, nil, err
 	}
+	if only != nil {
+		creds = slices.DeleteFunc(creds, func(c Credential) bool {
+			return !slices.ContainsFunc(only, func(id []byte) bool { return bytes.Equal(id, c.ID) })
+		})
+	}
 	if len(creds) == 0 {
 		return nil, nil, fmt.Errorf("%w: person %s", ErrNoCredentials, oid)
 	}
@@ -345,15 +390,19 @@ func (s *Service) BeginApproval(oid string, binding Binding) (optionsJSON, pendi
 		return nil, nil, err
 	}
 	u := newUser(oid, oid, creds)
-	assertion, session, err := s.wa.BeginLogin(u,
-		webauthn.WithChallenge(approvalChallenge(nonce, oid, binding)),
+	opts := []webauthn.LoginOption{
+		webauthn.WithChallenge(ceremonyChallenge(kind, nonce, oid, binding)),
 		webauthn.WithUserVerification(protocol.VerificationRequired),
-	)
+	}
+	if prfSalt != nil {
+		opts = append(opts, webauthn.WithAssertionExtensions(webauthn.WithExtensionPRF(protocol.PRFValues{First: slices.Clone(prfSalt)})))
+	}
+	assertion, session, err := s.wa.BeginLogin(u, opts...)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: begin approval: %v", ErrVerification, err)
+		return nil, nil, fmt.Errorf("%w: begin %s: %v", ErrVerification, kind, err)
 	}
 	return s.finishBegin(assertion, &pendingData{
-		Kind: kindApprove, OID: oid,
+		Kind: kind, OID: oid,
 		RequestID: binding.RequestID, ContentHash: binding.ContentHash,
 		Nonce: nonce, Session: *session,
 	})
@@ -378,13 +427,28 @@ func (s *Service) BeginApproval(oid string, binding Binding) (optionsJSON, pendi
 // before or right after calling (success or failure); CredentialUse.CeremonyID
 // (or CeremonyID before the call) can feed a used-set as a second line.
 func (s *Service) FinishApproval(oid string, binding Binding, pending, responseJSON []byte, now time.Time) (CredentialUse, error) {
+	return s.finishAssertion(kindApprove, oid, binding, pending, responseJSON, now)
+}
+
+// FinishVault verifies the browser's response to BeginVault exactly as
+// FinishApproval verifies an approval's (person, binding, challenge,
+// signature, origin, user presence and verification, counter), for the same
+// person and binding the ceremony was begun with. CredentialUse.CredentialID
+// names the passkey that answered: the PRF output that came with the response
+// belongs to that credential. One-time use is the caller's job, as for an
+// approval.
+func (s *Service) FinishVault(oid string, binding Binding, pending, responseJSON []byte, now time.Time) (CredentialUse, error) {
+	return s.finishAssertion(kindVault, oid, binding, pending, responseJSON, now)
+}
+
+func (s *Service) finishAssertion(kind, oid string, binding Binding, pending, responseJSON []byte, now time.Time) (CredentialUse, error) {
 	if err := validateOID(oid); err != nil {
 		return CredentialUse{}, err
 	}
 	if err := binding.validate(); err != nil {
 		return CredentialUse{}, err
 	}
-	p, err := s.checkPending(pending, kindApprove, oid, now)
+	p, err := s.checkPending(pending, kind, oid, now)
 	if err != nil {
 		return CredentialUse{}, err
 	}
@@ -394,7 +458,7 @@ func (s *Service) FinishApproval(oid string, binding Binding, pending, responseJ
 	if !idOK || !hashOK {
 		return CredentialUse{}, fmt.Errorf("%w: ceremony %s was started for another request", ErrBindingMismatch, p.ID)
 	}
-	want := base64.RawURLEncoding.EncodeToString(approvalChallenge(p.Nonce, oid, binding))
+	want := base64.RawURLEncoding.EncodeToString(ceremonyChallenge(kind, p.Nonce, oid, binding))
 	if len(p.Nonce) != 32 || !equalString(p.Session.Challenge, want) {
 		return CredentialUse{}, fmt.Errorf("%w: ceremony %s: challenge does not match the binding", ErrBindingMismatch, p.ID)
 	}
@@ -446,7 +510,7 @@ func (s *Service) FinishApproval(oid string, binding Binding, pending, responseJ
 // (verifying its MAC), for a caller that keeps a used-set of finished
 // ceremonies.
 func (s *Service) CeremonyID(pending []byte) (string, error) {
-	for _, kind := range []string{kindApprove, kindRegister} {
+	for _, kind := range []string{kindApprove, kindRegister, kindVault} {
 		if p, err := openPending(s.key, pending, kind); err == nil {
 			return p.ID, nil
 		}

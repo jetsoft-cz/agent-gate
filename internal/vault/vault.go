@@ -48,6 +48,13 @@ const (
 // known reports whether k is a kind the gate uses.
 func (k Kind) known() bool { return k == KindSSH || k == KindToken || k == KindKey }
 
+// ValidName reports whether name is a record name the gate uses:
+// "<kind>:<name>" with a known kind and a non-empty name.
+func ValidName(name string) bool {
+	kind, key, ok := strings.Cut(name, ":")
+	return ok && key != "" && Kind(kind).known()
+}
+
 var (
 	// ErrLocked: the person has no live activation for the target.
 	ErrLocked   = errors.New("no live activation")
@@ -197,6 +204,16 @@ func (v *Vault) SetClock(now func() time.Time) {
 // another login or its own Passbolt login is in flight, the fetched secrets are
 // wiped and ErrLockedWhileActivating returned.
 func (v *Vault) Activate(ctx context.Context, oid, otp string, ttl time.Duration) (int, error) {
+	return v.ActivateWith(ctx, oid, ttl, func(ctx context.Context) (map[string]Resource, error) { return v.fetch(ctx, otp) })
+}
+
+// ActivateWith is Activate with the secrets obtained by fetch instead of the
+// Source's OTP login: a backend whose activation factor is not an OTP (the
+// local store, opened by the person's passkey) passes its own fetch. fetch
+// must have proven the person's factor before it returns secrets; everything
+// else – one fetch at a time, a lock winning over an activation in flight,
+// nothing changed on an error – is as for Activate.
+func (v *Vault) ActivateWith(ctx context.Context, oid string, ttl time.Duration, fetch func(context.Context) (map[string]Resource, error)) (int, error) {
 	if oid == "" {
 		return 0, errors.New("activation without a person")
 	}
@@ -214,7 +231,7 @@ func (v *Vault) Activate(ctx context.Context, oid, otp string, ttl time.Duration
 	}
 	defer v.fetchMu.Unlock()
 	Report(ctx, StageLogin, 0, 0)
-	raw, err := v.fetch(ctx, otp)
+	raw, err := fetch(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -334,7 +351,7 @@ func (v *Vault) GetWithMeta(oid string, targetTTL time.Duration, kind Kind, name
 	}
 	s, ok := v.secrets[string(kind)+":"+name]
 	if !ok {
-		return nil, Meta{}, fmt.Errorf("%w: Passbolt resource %q missing in the gate's folder", ErrNotFound, string(kind)+":"+name)
+		return nil, Meta{}, fmt.Errorf("%w: resource %q missing in the gate's secret store", ErrNotFound, string(kind)+":"+name)
 	}
 	return append([]byte(nil), s...), v.meta[string(kind)+":"+name], nil
 }

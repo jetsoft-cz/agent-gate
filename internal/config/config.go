@@ -62,6 +62,7 @@ type Config struct {
 	Server     Server                     `toml:"server"`
 	Entra      Entra                      `toml:"entra"`
 	Passbolt   Passbolt                   `toml:"passbolt"`
+	Vault      Vault                      `toml:"vault"`
 	Unlock     Unlock                     `toml:"unlock"`
 	Approval   Approval                   `toml:"approval"`
 	Audit      Audit                      `toml:"audit"`
@@ -134,6 +135,26 @@ type Passbolt struct {
 	Credential string `toml:"credential"` // systemd-creds name of the sealed key of the gate's account
 	FolderID   string `toml:"folder_id"`
 }
+
+// Vault chooses where the gate's secrets are kept.
+type Vault struct {
+	// Backend is "passbolt" (default: the gate's Passbolt account, [passbolt],
+	// activation with an OTP) or "local" (the gate's own encrypted store in
+	// state_dir, activation with a passkey – internal/vault/local).
+	Backend string `toml:"backend"`
+	// Credential is the systemd-creds name of the sealed gate key of the
+	// local store (backend "local" only).
+	Credential string `toml:"credential"`
+}
+
+// Vault backends.
+const (
+	VaultPassbolt = "passbolt"
+	VaultLocal    = "local"
+)
+
+// LocalVault reports whether the gate keeps its secrets in its own store.
+func (c *Config) LocalVault() bool { return c.Vault.Backend == VaultLocal }
 
 type Unlock struct {
 	DefaultTTL Duration `toml:"default_ttl"`
@@ -656,15 +677,41 @@ func (c *Config) Validate() error {
 		add("entra.mcp_client_ids is required: the client ID(s) of the MCP client application(s) allowed to call the gate (e.g. the Claude client registration)")
 	}
 
-	// passbolt
-	if u, err := url.Parse(c.Passbolt.URL); err != nil || u.Scheme != "https" || u.Host == "" {
-		add("passbolt.url must be an https URL, got %q", c.Passbolt.URL)
+	// vault: where the secrets are kept. Passbolt unless said otherwise, so
+	// a configuration from before [vault] existed means what it meant.
+	if c.Vault.Backend == "" {
+		c.Vault.Backend = VaultPassbolt
 	}
-	if !reName.MatchString(c.Passbolt.Credential) {
-		add("passbolt.credential: invalid name %q", c.Passbolt.Credential)
-	}
-	if !reFolder.MatchString(c.Passbolt.FolderID) {
-		add("passbolt.folder_id is required (the folder's ID)")
+	switch c.Vault.Backend {
+	case VaultPassbolt:
+		if c.Vault.Credential != "" {
+			add("vault.credential is the gate key of backend \"local\"; the Passbolt key is passbolt.credential")
+		}
+		if u, err := url.Parse(c.Passbolt.URL); err != nil || u.Scheme != "https" || u.Host == "" {
+			add("passbolt.url must be an https URL, got %q", c.Passbolt.URL)
+		}
+		if !reName.MatchString(c.Passbolt.Credential) {
+			add("passbolt.credential: invalid name %q", c.Passbolt.Credential)
+		}
+		if !reFolder.MatchString(c.Passbolt.FolderID) {
+			add("passbolt.folder_id is required (the folder's ID)")
+		}
+	case VaultLocal:
+		if !reName.MatchString(c.Vault.Credential) {
+			add("vault.credential: the systemd-creds name of the sealed gate key is required for backend \"local\", got %q", c.Vault.Credential)
+		}
+		if c.Passbolt != (Passbolt{}) {
+			add("[passbolt] is set but vault.backend is \"local\": remove the section (the gate would not use it)")
+		}
+		// The store is opened with a passkey, so the gate must be a valid
+		// WebAuthn relying party.
+		if urlOK == nil {
+			if err := c.PasskeyConfig().Validate(); err != nil {
+				add("vault.backend \"local\" unlocks with a passkey: %v", err)
+			}
+		}
+	default:
+		add("vault.backend must be %q or %q, got %q", VaultPassbolt, VaultLocal, c.Vault.Backend)
 	}
 
 	// unlock

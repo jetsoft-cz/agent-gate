@@ -22,7 +22,8 @@ const usage = `usage:
   agent-gate serve [--config /etc/agent-gate/agent-gate.toml]
       serve MCP at <url>/mcp (Entra access tokens) and the UI at <url>/admin (Entra sign-in)
       on one address;
-      needs CREDENTIALS_DIRECTORY (systemd) with the sealed Passbolt key
+      needs CREDENTIALS_DIRECTORY (systemd) with the sealed Passbolt key, or with
+      [vault] backend = "local" the sealed gate key
 
   agent-gate check-config <file>
       validate a configuration file
@@ -39,6 +40,10 @@ const usage = `usage:
       systemd-creds encrypt --with-key=tpm2 --name=<cred> - /etc/credstore.encrypted/<cred>
       verify the gate's Passbolt account (asks for the key passphrase and an OTP) and
       write the sealed-key JSON to stdout – only into a pipe, never a terminal
+
+  agent-gate secrets …
+      the gate's own secret store ([vault] backend = "local", no Passbolt): gate key,
+      init, add / seal / import / remove / list, grant, revoke – "agent-gate secrets" lists them
 `
 
 func main() {
@@ -59,6 +64,8 @@ func main() {
 		assignmentsCmd(os.Args[2:])
 	case "enroll":
 		enroll(os.Args[2:])
+	case "secrets":
+		secretsCmd(os.Args[2:])
 	case "serve":
 		serve(os.Args[2:])
 	default:

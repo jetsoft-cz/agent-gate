@@ -42,6 +42,62 @@ type fixtureState struct {
 	Locked         bool // the person's activation is not live
 	Empty          bool // no requests, no events, no targets
 	NoPending      bool // none of the fixture requests is pending (requests added later are shown)
+	// Vault: the gate's own secret store ("" = Passbolt and the OTP form):
+	// granted | waiting | none (no passkey enrolled) | first (nobody holds
+	// the store yet) | problem.
+	Vault string
+}
+
+func (f *fakeGate) VaultAccess(p access.Principal) gate.VaultAccess {
+	va := gate.VaultAccess{Local: true, Passkeys: map[string]string{}}
+	switch f.state().Vault {
+	case "":
+		return gate.VaultAccess{}
+	case "granted":
+		va.CanUnlock = true
+		va.Passkeys[fixCred1] = gate.VaultPasskeyGranted
+		va.Passkeys[fixCred2], va.Waiting = gate.VaultPasskeyWaiting, true
+	case "waiting":
+		va.Passkeys[fixCred1], va.Waiting = gate.VaultPasskeyWaiting, true
+	case "first":
+		va.Unclaimed, va.First = true, access.IsAdmin(p)
+	case "problem":
+		va.Problem = "the secret store is not initialised – the operator runs `agent-gate secrets init` on the gate"
+	}
+	return va
+}
+
+var errPreviewVault = &gate.Error{Code: gate.CodeForbidden, Msg: "preview: no passkey ceremony here"}
+
+func (f *fakeGate) BeginVaultUnlock(context.Context, access.Principal) ([]byte, []byte, error) {
+	return nil, nil, errPreviewVault
+}
+func (f *fakeGate) ActivateWithPasskey(context.Context, access.Principal, *gate.VaultProof, time.Duration, gate.Opening) (int, error) {
+	return 0, errPreviewVault
+}
+func (f *fakeGate) BeginVaultEnroll(context.Context, access.Principal) ([]byte, []byte, error) {
+	return nil, nil, errPreviewVault
+}
+func (f *fakeGate) FinishVaultEnroll(context.Context, access.Principal, *gate.VaultProof) (gate.VaultEnrolled, error) {
+	return gate.VaultEnrolled{}, errPreviewVault
+}
+func (f *fakeGate) BeginVaultGrant(context.Context, access.Principal, string) ([]byte, []byte, error) {
+	return nil, nil, errPreviewVault
+}
+func (f *fakeGate) FinishVaultGrant(context.Context, access.Principal, string, *gate.VaultProof) (int, error) {
+	return 0, errPreviewVault
+}
+func (f *fakeGate) VaultPeople(p access.Principal) ([]gate.VaultPerson, error) {
+	if !access.IsAdmin(p) {
+		return nil, &gate.Error{Code: gate.CodeForbidden, Msg: "administrators only"}
+	}
+	if f.state().Vault == "first" {
+		return nil, nil
+	}
+	return []gate.VaultPerson{{OID: fixAdmin.OID, Name: fixAdmin.Name, Granted: 2}, {OID: fixMember.OID, Name: fixMember.Name, Granted: 1, Waiting: 1}, {OID: fixOther.OID, Waiting: 1}}, nil
+}
+func (f *fakeGate) RemoveVaultPerson(context.Context, access.Principal, string) (int, error) {
+	return 0, errPreviewVault
 }
 
 type fakeGate struct {
@@ -589,3 +645,9 @@ func (f *fakeGate) BeginTargetChange(context.Context, access.Principal, string) 
 func (f *fakeGate) ApplyTargetChange(context.Context, access.Principal, string, string, *gate.PasskeyProof) error {
 	return &gate.Error{Code: gate.CodeNotFound, Msg: "no such target change"}
 }
+
+// IDString of the first two fixture passkeys (Passkeys below).
+var (
+	fixCred1 = passkey.Credential{ID: []byte("credential-one")}.IDString()
+	fixCred2 = passkey.Credential{ID: []byte("credential-two")}.IDString()
+)

@@ -2,7 +2,7 @@
 
 **Kind:** enhancement – a proposal, with the choices to make
 **Status:** agreed 2026-12-16 as an **alternative to Passbolt** chosen in the configuration (default: Passbolt);
-PRF verified by the PoC (§7); implementation in progress
+PRF verified by the PoC (§7); **implemented** as described in §9 (what was built, and what of this proposal was not)
 **Builds on:** [design.md](../design.md), [0001](0001-generalization.md) §3.4, [0003](0003-vault-backends.md) (the backend interface), `internal/passkey`
 
 ## 1. Why
@@ -57,9 +57,10 @@ S       opens   every record
   nothing without a passkey (S1).
 - **Why two levels of key pairs**: with `S_pub` in clear anybody can add a record without any secret (§4.3). With
   `P_i_pub` in clear the store key can be rotated and re-wrapped for all remaining people without them being present.
-- Formats: [age](https://age-encryption.org) (`filippo.io/age`, X25519 + ChaCha20-Poly1305) for everything that is
-  encrypted to a public key – reviewed, small, and its CLI can produce import files. AES-256-GCM / HKDF-SHA256 from
-  the standard library for `KEK_i`.
+- Formats (as built, §9): **HPKE** (RFC 9180: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305) from the Go
+  standard library (`crypto/hpke`) for everything that is encrypted to a public key; AES-256-GCM / HKDF-SHA256 from
+  the standard library for `KEK_i`. No new dependency. (The proposal named [age](https://age-encryption.org); the
+  standard library's HPKE does the same job without adding a module to a binary that holds secrets.)
 
 ### 4.2 The file
 
@@ -199,5 +200,66 @@ Chromium; nothing follows from them for the other engines.
    `passbolt` – an existing configuration keeps working unchanged (decided 2026-12-16).
 2. **Passkey with PRF only** (option A); no passphrase fallback. **Synced passkeys are allowed** (§7).
 3. `S` is opened only for the moment of decryption, not kept for the time of an activation (proposed, taken).
-4. Import by **CLI and upload**; no "new secret" form in the UI for now (proposed, taken).
+4. Import by **CLI** (`secrets add | seal | import`); upload in the UI and a "new secret" form are not built (§9).
 5. Metadata (username, URI, description) in clear in `secrets.json` (proposed, taken).
+
+## 9. As built (2026-12-16)
+
+`[vault] backend = "local"` + `credential = "<name of the sealed gate key>"`; without `[vault]` the gate is a Passbolt
+gate exactly as before. Operations: [deploy.md](../deploy.md) §3a.
+
+**Code**
+
+| Where | What |
+|---|---|
+| `internal/vault/local` | `secrets.json`: format, key hierarchy, strict parsing, atomic writes under a lock file; `Unlock`, `Enroll`, `Claim` (first access), `Grant`, `GrantWithRecovery`, `Seal` / `Import`; the gate key file |
+| `internal/passkey` | PRF asked for at registration (`SetPRF`); a third ceremony kind, *vault* (`BeginVault` / `FinishVault`), with its own challenge label – an approval ceremony cannot be replayed as an unlock, nor the other way round |
+| `internal/gate/localvault.go` | `ActivateWithPasskey`, enrol, grant, people, removal; the OTP path is refused on such a gate |
+| `internal/vault` | `Vault.ActivateWith(fetch)` – the activation core (TTL, wipe, lock generations) is shared by both backends |
+| `internal/ui/vault.go` | UNLOCK with a passkey on the dashboard; enrol / grant / who-can-unlock on *My passkeys* |
+| `cmd/agent-gate/secrets.go` | `agent-gate secrets gate-key | recovery-key | init | add | seal | import | list | remove | grant | revoke` |
+
+**Differences from the proposal above**
+
+- **HPKE from the standard library instead of age** (§4.1).
+- **One PRF salt per store**, not per passkey (`store.prf_salt`): the PRF output differs per credential anyway, and
+  one salt lets the browser be asked before the gate knows which passkey will answer. `KEK` = HKDF-SHA256 over
+  `PRF output || gate key`, salt = the credential id, info = a label and the person's oid; the wrapped `P_priv` is
+  bound (AES-GCM additional data) to the person and the credential.
+- **Enrolment and grant are two steps** (§4.5 had the passkey registration create `P_i`): a registered passkey is
+  *enrolled* for unlocking by a ceremony of its own (the gate needs its PRF output once to create `P_i`); it then
+  *waits* until it is granted the store. The grant is given by an administrator with a passkey that already opens the
+  store, or by the person themselves with another passkey of theirs that does.
+- **The first access is taken in the UI by the first administrator** (§4.5 had the first administrator create `S`).
+  `secrets init` creates `S`, the recovery entry and a third copy of `S_priv`, `store.first_access`, encrypted to a
+  public key derived from the gate key (HKDF; the gate writes the public half to `<state_dir>/gate-key.pub` when it
+  starts, so `init` needs no secret). While nobody holds the store, the enrolment ceremony of an **administrator**
+  ends with the gate opening that entry with its gate key and giving `S` to the passkey that just answered
+  (`Store.Claim`); the entry is then removed – also by any other first grant – and never comes back. Everybody else
+  is granted by a person. Consequences: no recovery key is needed to start; until the first administrator enrols,
+  the gate VM alone can open the store (root on the VM in that window – the operator who has just seen the recovery
+  key anyway); "first" means the first person with the administrator role who enrols, so the role's membership is
+  what decides. `secrets init --no-first-access` keeps the stricter variant: first grant with the recovery key.
+- The recovery key is the way back (no passkey opens the store, new VM): `agent-gate secrets grant <oid>` on the VM.
+- The recovery key is an X25519 key in a text form (`AGENT-GATE-RECOVERY-1-…`); `secrets init` prints it once, or
+  takes the public half of one made elsewhere (`secrets recovery-key`), so that the private half never is on the gate.
+
+**Not built (yet)**
+
+- Upload of an import file in the UI, and listing the records in the UI (the CLI does both).
+- `secrets rotate` (new `S` after removing a person). Removal is effective on the gate at once, and an old copy of
+  `secrets.json` is useless without the gate key; rotation matters only if the gate key leaked too.
+- Migration from Passbolt (§6 step 7): records are entered again with `secrets add` / `seal`.
+- A rate limit of failed unlock ceremonies beyond one use per ceremony and the audit record (there is nothing to
+  guess: the key is 32 random bytes from the authenticator).
+- The interface of 0003 (`Backend.Fetch(ctx, factor)`): the local store is wired next to the Passbolt source, not
+  behind a common backend interface. 0003 stays the plan for a third backend.
+
+**Verified / not verified**
+
+- Verified by tests: no plaintext on disk; wrong PRF output, wrong gate key, a tampered file open nothing; ceremonies
+  are single-use, bound to the person and the purpose; members cannot grant to others; the first access goes to an
+  administrator only, to one passkey, once, and not with another gate key; removal locks the person; the CLI; the UI
+  flow with a software authenticator.
+- Verified by hand only in the PoC (§7), **not yet with the gate's own pages**: the browser side (`passkey.js`
+  `unlock`, the UNLOCK button) against a real authenticator. Do this on the first deployment before relying on it.

@@ -232,6 +232,7 @@ func (s *Server) passkeyRemove(w http.ResponseWriter, r *http.Request, ss *sessi
 type credView struct {
 	ID, Label, Created, LastUsed string
 	Synced                       string // badge: synced, syncable or device
+	Vault                        string // the gate's own secret store: gate.VaultPasskey… or "" (not enrolled)
 }
 
 func credViews(cs []passkey.Credential) []credView {
@@ -269,13 +270,33 @@ func (s *Server) passkeysPage(w http.ResponseWriter, r *http.Request, ss *sessio
 		People            []holderView
 		PeopleShown       bool
 		PeopleUnavailable string
-	}{header: s.header(ss, "My passkeys", "passkeys"), Max: passkey.MaxPerPerson, MayRegister: s.mayRegister(ss)}
+		// the gate's own secret store (vault.go)
+		OID              string
+		Vault            gate.VaultAccess
+		VaultShown       bool // administrators: who can unlock
+		VaultPeople      []gate.VaultPerson
+		VaultUnavailable string
+	}{header: s.header(ss, "My passkeys", "passkeys"), Max: passkey.MaxPerPerson, MayRegister: s.mayRegister(ss),
+		OID: ss.p.OID, Vault: s.gate.VaultAccess(ss.p)}
 	if err := s.gate.PasskeysAvailable(); err != nil {
 		d.Unavailable = errMsg(err)
 	} else if cs, err := s.gate.Passkeys(ss.p); err != nil {
 		d.Unavailable = errMsg(err)
 	} else {
 		d.Creds = credViews(cs)
+		for i := range d.Creds {
+			d.Creds[i].Vault = d.Vault.Passkeys[d.Creds[i].ID]
+		}
+	}
+	if d.Admin && d.Vault.Local {
+		vp, err := s.gate.VaultPeople(ss.p)
+		var ge *gate.Error
+		if !(errors.As(err, &ge) && ge.Code == gate.CodeForbidden) {
+			d.VaultShown, d.VaultPeople = true, vp
+			if err != nil {
+				d.VaultUnavailable = errMsg(err)
+			}
+		}
 	}
 	if d.Admin {
 		hs, err := s.gate.PasskeyHolders(ss.p)

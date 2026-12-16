@@ -270,7 +270,7 @@ agent-gate is a credential broker between you, an AI agent, and infrastructure t
 
 ## Activation and "locked"
 
-Your human activates their access in the agent-gate UI with a one-time code from their own Passbolt. The activation is personal and opens each target for a limited time (the target sheet says how long). Until then reads fail with ` + "`locked`" + `; writes can be submitted but not approved. Your human may also keep single targets closed while their access is active (list_targets shows ` + "`closed: true`" + `; the error says the target was closed): then do not ask them to activate again – tell them which target you need and why, and ask them to unlock it. When you get ` + "`locked`" + `, tell your human: "Please activate your access in the agent-gate UI and tell me when it is done." Never ask for the code itself. gate_help works while locked.
+Your human activates their access in the agent-gate UI themselves (with a one-time code from their own Passbolt or with their passkey, as the gate is set up). The activation is personal and opens each target for a limited time (the target sheet says how long). Until then reads fail with ` + "`locked`" + `; writes can be submitted but not approved. Your human may also keep single targets closed while their access is active (list_targets shows ` + "`closed: true`" + `; the error says the target was closed): then do not ask them to activate again – tell them which target you need and why, and ask them to unlock it. When you get ` + "`locked`" + `, tell your human: "Please activate your access in the agent-gate UI and tell me when it is done." Never ask for the code itself. gate_help works while locked.
 
 ## Refusals
 

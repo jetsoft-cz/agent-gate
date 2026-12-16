@@ -11,6 +11,7 @@ package passkeytest
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -42,6 +43,41 @@ type Authenticator struct {
 	// Origin is the origin the "browser" reports in clientDataJSON
 	// (default: "https://" + the RP ID from the options).
 	Origin string
+	// PRFKey is the credential's secret of the PRF extension (hmac-secret).
+	PRFKey []byte
+}
+
+// PRF evaluates the PRF extension the way an authenticator does for the
+// options of a vault ceremony: HMAC-SHA256 over the salt in
+// extensions.prf.eval.first with the credential's own secret. It returns the
+// output as the browser hands it on (base64url), "" if the options ask for no
+// PRF.
+func (a *Authenticator) PRF(t testing.TB, optionsJSON []byte) string {
+	t.Helper()
+	var o struct {
+		PublicKey struct {
+			Extensions struct {
+				PRF struct {
+					Eval struct {
+						First string `json:"first"`
+					} `json:"eval"`
+				} `json:"prf"`
+			} `json:"extensions"`
+		} `json:"publicKey"`
+	}
+	if err := json.Unmarshal(optionsJSON, &o); err != nil {
+		t.Fatalf("options: %v\n%s", err, optionsJSON)
+	}
+	if o.PublicKey.Extensions.PRF.Eval.First == "" {
+		return ""
+	}
+	salt, err := base64.RawURLEncoding.DecodeString(o.PublicKey.Extensions.PRF.Eval.First)
+	if err != nil {
+		t.Fatalf("prf salt: %v", err)
+	}
+	m := hmac.New(sha256.New, a.PRFKey)
+	m.Write(salt)
+	return B64(m.Sum(nil))
 }
 
 // New returns a fresh authenticator with a random key and credential id.
@@ -55,7 +91,9 @@ func New(t testing.TB, counting bool) *Authenticator {
 	rand.Read(id)
 	aaguid := make([]byte, 16)
 	rand.Read(aaguid)
-	return &Authenticator{Key: key, CredID: id, AAGUID: aaguid, Counting: counting}
+	prf := make([]byte, 32)
+	rand.Read(prf)
+	return &Authenticator{Key: key, CredID: id, AAGUID: aaguid, Counting: counting, PRFKey: prf}
 }
 
 // Tweak changes one aspect of a generated response; the zero value changes

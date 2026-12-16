@@ -127,6 +127,17 @@ type Gate interface {
 	BeginPasskeyRegistration(ctx context.Context, p access.Principal) (options, pending []byte, err error)
 	FinishPasskeyRegistration(ctx context.Context, p access.Principal, pending, response []byte, label string) (passkey.Credential, error)
 	RemovePasskey(ctx context.Context, p access.Principal, credentialID string) error
+	// The gate's own secret store ([vault] backend = "local"; vault.go).
+	VaultAccess(p access.Principal) gate.VaultAccess
+	BeginVaultUnlock(ctx context.Context, p access.Principal) (options, pending []byte, err error)
+	ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, ttl time.Duration, opening gate.Opening) (int, error)
+	BeginVaultEnroll(ctx context.Context, p access.Principal) (options, pending []byte, err error)
+	FinishVaultEnroll(ctx context.Context, p access.Principal, proof *gate.VaultProof) (gate.VaultEnrolled, error)
+	BeginVaultGrant(ctx context.Context, p access.Principal, toOID string) (options, pending []byte, err error)
+	FinishVaultGrant(ctx context.Context, p access.Principal, toOID string, proof *gate.VaultProof) (int, error)
+	VaultPeople(p access.Principal) ([]gate.VaultPerson, error)
+	RemoveVaultPerson(ctx context.Context, p access.Principal, oid string) (int, error)
+
 	PasskeyHolders(p access.Principal) ([]gate.PasskeyHolder, error)
 	RemovePersonPasskeys(ctx context.Context, p access.Principal, oid string) (int, error)
 
@@ -187,9 +198,10 @@ type session struct {
 
 	// Passkey ceremony state – only here, in the server-side session, never
 	// in anything sent to the browser (passkeys.go).
-	approval      *ceremony // the one approval ceremony in flight (a new begin replaces it)
-	registration  []byte    // pending blob of the registration ceremony in flight
-	stepUp        string    // token of a started step-up sign-in (in the sealed login cookie)
+	approval      *ceremony      // the one approval ceremony in flight (a new begin replaces it)
+	vault         *vaultCeremony // the one vault ceremony in flight (vault.go)
+	registration  []byte         // pending blob of the registration ceremony in flight
+	stepUp        string         // token of a started step-up sign-in (in the sealed login cookie)
 	stepUpExpires time.Time
 	mayRegister   time.Time // until when one registration may begin (after a fresh sign-in)
 }
@@ -297,6 +309,7 @@ func (s *Server) routes() []route {
 		{"POST " + path("/passkeys/remove"), s.withSession(s.passkeyRemove)},
 		{"POST " + path("/passkeys/people/remove"), s.withSession(s.passkeyPeopleRemove)},
 	}
+	rs = append(rs, s.vaultRoutes()...)
 	for _, f := range staticFiles {
 		rs = append(rs, route{"GET " + f.path, serveStatic(f.contentType, f.content)})
 	}

@@ -14,6 +14,7 @@ import (
 //
 //	register(optionsJSON) -> responseJSON  // navigator.credentials.create
 //	approve(optionsJSON)  -> responseJSON  // navigator.credentials.get
+//	unlock(optionsJSON)   -> {response, prf}  // the same with the PRF extension: the response JSON and, apart from it, the PRF output (a key – local secret store)
 //
 // The options JSON can be embedded in the page as a data attribute or a
 // <script type="application/json"> element (not executable, CSP-safe), and

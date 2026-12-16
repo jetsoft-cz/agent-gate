@@ -75,7 +75,7 @@ var adminTargetEditPage = parse("admintargetedit", `{{template "start" .}}
 <div class="alert alert-info">{{icon "info"}}<div class="alert-body">
 <p>Write the target like a <code>[targets.&lt;name&gt;]</code> table of the configuration file, without the header: the same keys and rules.
 Allowlists, rw filters and sources come from the configuration file and are named here. Minted credentials stay in the file.</p>
-<p><strong>Credentials are used only where Passbolt allows it.</strong> The resource of each credential in the gate's Passbolt folder needs its
+<p><strong>Credentials are used only where the secret store allows it.</strong> The resource of each credential in the gate's secret store (its Passbolt folder, or the gate's own store) needs its
 <em>URI</em> set to the target's address (<code>ssh://host[:port]</code>, or the scheme, host and port of <code>base_url</code>) and, for ssh, its
 <em>username</em> set to the access's user. A trusted read (<code>ssh-trusted</code>, <code>http-trusted</code>) and a read with
 <code>extra_routes</code> also need a line <code>agent-gate:read-only</code> in the resource's description. With

@@ -11,7 +11,7 @@ var adminSettingsPage = parse("adminsettings", `{{template "start" .}}
 <section class="settings-section" aria-labelledby="targets">
 <h2 id="targets" class="section-h">{{icon "server"}}Targets</h2>
 {{if .UIEnabled}}<p class="help">Targets come from the configuration file (changed only there) or are defined here; allowlists and rw filters are always from the file.
-A target defined here can use a secret from Passbolt only where the secret's resource allows it (URI, username, read-only mark).</p>
+A target defined here can use a secret of the gate's secret store only where the secret's resource allows it (URI, username, read-only mark).</p>
 {{else}}<p class="help">Targets come only from the configuration file and are changed there. Defining targets here is off on this gate
 (<code>[server] ui_targets = false</code>, the default).</p>{{end}}
 <section class="card" aria-label="Targets">

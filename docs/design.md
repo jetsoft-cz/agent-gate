@@ -11,6 +11,10 @@ This document describes the tool as built. Where it is heading is described in [
 2. Full read access (SSH and HTTPS) for diagnostics without prompts; the guarantee that a read is only a read comes **from the target or the gate**, never from the agent.
 3. Generic writes (no catalogue of operations); every write is held, approved by a human over its verbatim content, and executed exactly as approved.
 4. Secrets live only in Passbolt; a person activates their own, time-limited access by entering an OTP in the UI.
+   (Alternative chosen in the configuration, `[vault] backend = "local"`: the secrets live encrypted in the gate's
+   own store and the person unlocks with a passkey – [enhancements/0004](enhancements/0004-local-secret-store.md),
+   [deploy.md](deploy.md) §3a. Everything after the activation is the same; the rest of this document describes the
+   default, Passbolt.)
 5. People sign in with Microsoft Entra ID – in the UI and from MCP clients – and reach exactly the targets their Entra app roles allow.
 6. A general-purpose tool – nothing specific to one infrastructure in the code.
 

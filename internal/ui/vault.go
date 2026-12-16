@@ -1,0 +1,174 @@
+package ui
+
+import (
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/jetsoft-cz/agent-gate/internal/gate"
+)
+
+// The gate's own secret store in the UI ([vault] backend = "local").
+//
+// With this backend the person does not type an OTP: UNLOCK is a passkey
+// ceremony. Every ceremony here has the shape of an approval with a passkey
+// (passkeys.go): a begin route (session, CSRF, Origin) asks the gate for the
+// WebAuthn options and a pending blob, the blob stays ONLY in this
+// server-side session (one vault ceremony per session, a new begin replaces
+// the old), the browser runs the ceremony, and the finish route takes the
+// blob out of the session whatever happens next. The gate decides and
+// verifies everything; the UI only carries the material.
+//
+// What is different from an approval: next to the authenticator's response
+// the form carries the passkey's PRF output (field "prf"), which is key
+// material. The UI passes it to the gate and nowhere else – never into a
+// flash message, a log or an error page.
+//
+//	UNLOCK        POST /activate/begin                → POST /activate/passkey
+//	enrol         POST /passkeys/vault/enroll/begin   → POST /passkeys/vault/enroll    (the first administrator gets the store with it)
+//	grant         POST /passkeys/vault/grant/begin    → POST /passkeys/vault/grant     (field oid)
+//	remove person POST /passkeys/vault/remove                                        (administrators)
+
+// vaultCeremony is a vault ceremony in flight: what it was begun for and the
+// pending blob.
+type vaultCeremony struct {
+	purpose string // "unlock" | "enroll" | "grant"
+	subject string // grant: the oid the store is granted to
+	pending []byte
+}
+
+func (s *Server) vaultRoutes() []route {
+	return []route{
+		{"POST " + path("/activate/begin"), s.withSession(s.activateBegin)},
+		{"POST " + path("/activate/passkey"), s.withSession(s.activatePasskey)},
+		{"POST " + path("/passkeys/vault/enroll/begin"), s.withSession(s.vaultEnrollBegin)},
+		{"POST " + path("/passkeys/vault/enroll"), s.withSession(s.vaultEnroll)},
+		{"POST " + path("/passkeys/vault/grant/begin"), s.withSession(s.vaultGrantBegin)},
+		{"POST " + path("/passkeys/vault/grant"), s.withSession(s.vaultGrant)},
+		{"POST " + path("/passkeys/vault/remove"), s.withSession(s.vaultRemove)},
+	}
+}
+
+// beginVault keeps the ceremony in the session and answers with the options.
+func (s *Server) beginVault(w http.ResponseWriter, ss *session, purpose, subject string, options, pending []byte, err error) {
+	if err != nil {
+		jsonError(w, http.StatusForbidden, errMsg(err))
+		return
+	}
+	s.mu.Lock()
+	ss.vault = &vaultCeremony{purpose: purpose, subject: subject, pending: pending} // replaces any earlier one
+	s.mu.Unlock()
+	jsonOptions(w, options)
+}
+
+// takeVault removes the session's vault ceremony and returns the proof for
+// the gate, if the ceremony was begun for this purpose and subject.
+func (s *Server) takeVault(r *http.Request, ss *session, purpose, subject string) *gate.VaultProof {
+	s.mu.Lock()
+	c := ss.vault
+	ss.vault = nil // one finish attempt per ceremony
+	s.mu.Unlock()
+	if c == nil || c.purpose != purpose || c.subject != subject {
+		return nil
+	}
+	return &gate.VaultProof{Pending: c.pending, Response: []byte(r.PostFormValue("response")), PRF: r.PostFormValue("prf")}
+}
+
+// ── UNLOCK ──────────────────────────────────────────────────────────────────
+
+func (s *Server) activateBegin(w http.ResponseWriter, r *http.Request, ss *session) {
+	options, pending, err := s.gate.BeginVaultUnlock(r.Context(), ss.p)
+	s.beginVault(w, ss, "unlock", "", options, pending, err)
+}
+
+func (s *Server) activatePasskey(w http.ResponseWriter, r *http.Request, ss *session) {
+	var ttl time.Duration
+	if v := r.PostFormValue("ttl"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			s.setFlash(ss, toneDanger, "invalid TTL")
+			s.back(w, r)
+			return
+		}
+		ttl = d
+	}
+	opening := gate.OpenAll
+	switch r.PostFormValue("open") {
+	case "none":
+		opening = gate.OpenNone
+	case "keep":
+		opening = gate.OpenKeep
+	}
+	proof := s.takeVault(r, ss, "unlock", "")
+	if proof == nil {
+		s.setFlash(ss, toneDanger, "no unlock in progress – use UNLOCK again")
+		s.back(w, r)
+		return
+	}
+	n, err := s.gate.ActivateWithPasskey(r.Context(), ss.p, proof, ttl, opening)
+	switch {
+	case err != nil:
+		s.setFlash(ss, toneDanger, "not unlocked: "+errMsg(err))
+	case opening == gate.OpenNone:
+		s.setFlash(ss, toneSuccess, "unlocked ("+strconv.Itoa(n)+" credentials loaded) – every target is closed: open the ones the agent may use")
+	default:
+		s.setFlash(ss, toneSuccess, "activated ("+strconv.Itoa(n)+" credentials loaded)")
+	}
+	s.back(w, r)
+}
+
+// ── enrolling and granting (the passkeys page) ──────────────────────────────
+
+func (s *Server) vaultEnrollBegin(w http.ResponseWriter, r *http.Request, ss *session) {
+	options, pending, err := s.gate.BeginVaultEnroll(r.Context(), ss.p)
+	s.beginVault(w, ss, "enroll", "", options, pending, err)
+}
+
+func (s *Server) vaultEnroll(w http.ResponseWriter, r *http.Request, ss *session) {
+	if proof := s.takeVault(r, ss, "enroll", ""); proof == nil {
+		s.setFlash(ss, toneDanger, "no enrolment in progress – start again")
+	} else if res, err := s.gate.FinishVaultEnroll(r.Context(), ss.p, proof); err != nil {
+		s.setFlash(ss, toneDanger, "passkey not enrolled: "+errMsg(err))
+	} else if res.First {
+		s.setFlash(ss, toneSuccess, "passkey enrolled and given the secret store – you are its first administrator: you can UNLOCK now and grant the store to other people here")
+	} else if res.Already {
+		s.setFlash(ss, toneSuccess, "this passkey is already enrolled for unlocking")
+	} else {
+		s.setFlash(ss, toneSuccess, "passkey enrolled for unlocking – it opens the secret store once it is granted")
+	}
+	http.Redirect(w, r, path("/passkeys"), http.StatusSeeOther)
+}
+
+func (s *Server) vaultGrantBegin(w http.ResponseWriter, r *http.Request, ss *session) {
+	oid := r.PostFormValue("oid")
+	options, pending, err := s.gate.BeginVaultGrant(r.Context(), ss.p, oid)
+	s.beginVault(w, ss, "grant", oid, options, pending, err)
+}
+
+func (s *Server) vaultGrant(w http.ResponseWriter, r *http.Request, ss *session) {
+	oid := r.PostFormValue("oid")
+	if proof := s.takeVault(r, ss, "grant", oid); proof == nil {
+		s.setFlash(ss, toneDanger, "no grant in progress – start again")
+	} else if n, err := s.gate.FinishVaultGrant(r.Context(), ss.p, oid, proof); err != nil {
+		s.setFlash(ss, toneDanger, "not granted: "+errMsg(err))
+	} else {
+		s.setFlash(ss, toneSuccess, "secret store granted to "+strconv.Itoa(n)+" passkey(s)")
+	}
+	http.Redirect(w, r, path("/passkeys"), http.StatusSeeOther)
+}
+
+func (s *Server) vaultRemove(w http.ResponseWriter, r *http.Request, ss *session) {
+	n, err := s.gate.RemoveVaultPerson(r.Context(), ss.p, r.PostFormValue("oid"))
+	var ge *gate.Error
+	switch {
+	case errors.As(err, &ge) && ge.Code == gate.CodeForbidden:
+		errorPage(w, http.StatusForbidden, "administrators only")
+		return
+	case err != nil:
+		s.setFlash(ss, toneDanger, "not removed: "+errMsg(err))
+	default:
+		s.setFlash(ss, toneSuccess, strconv.Itoa(n)+" passkey(s) removed from the secret store; that person's access is locked")
+	}
+	http.Redirect(w, r, path("/passkeys"), http.StatusSeeOther)
+}
