@@ -1,7 +1,8 @@
 # 0004 – Local secret store: no password manager, unlocked with a passkey
 
 **Kind:** enhancement – a proposal, with the choices to make
-**Status:** proposal, 2026-12-16 (nothing implemented, nothing decided)
+**Status:** agreed 2026-12-16 as an **alternative to Passbolt** chosen in the configuration (default: Passbolt);
+PRF verified by the PoC (§7); implementation in progress
 **Builds on:** [design.md](../design.md), [0001](0001-generalization.md) §3.4, [0003](0003-vault-backends.md) (the backend interface), `internal/passkey`
 
 ## 1. Why
@@ -168,20 +169,35 @@ own crypto code (kept small by using age and go-webauthn).
 
 Rough size: PoC 1 day, steps 2–6 about 6–8 days, migration and docs 1–2 days.
 
-## 7. To verify first (PoC)
+## 7. PoC results (2026-12-16)
 
-- **PRF support** on what the people actually use: Windows Hello, YubiKey / security keys (CTAP2 `hmac-secret`),
-  iCloud Keychain, Google Password Manager, passkeys kept in a password manager; Chrome, Edge, Firefox, Safari.
-  Support differs by platform and version – this decides whether A alone is enough or B is needed as a fallback.
-- Whether a passkey already registered for approvals can evaluate PRF, or must be registered again.
-- go-webauthn: passing `prf` in the extensions of registration and assertion, reading the client extension output.
+`poc/prf` – a page on `http://localhost:8787` with a go-webauthn server that derives a key from the PRF output and a
+"gate key", seals a demo secret at the first unlock and opens it at the second.
 
-## 8. Open decisions
+| Browser | Authenticator | PRF enabled at registration | PRF output at registration | PRF at unlock, stable, store opened | Assertion without PRF |
+|---|---|---|---|---|---|
+| Chrome 159, Windows | platform, synced passkey (backup eligible; transports hybrid, internal) | yes | yes | yes | valid |
+| Edge 159, Windows | phone over QR (cross-platform, hybrid), passkey in Google Password Manager, synced | yes | yes | yes | valid |
 
-1. Option **A only**, or **A with the passphrase (B) as a fallback** for people without a PRF-capable authenticator?
-2. Keep `S` in memory during an activation (imports usable at once, grant without a second gesture) or open it only
-   for the moment of decryption (smaller window; proposed)?
-3. Import: **CLI + upload** only (proposed), or also a "new secret" form in the UI?
-4. Is the local store **the** backend from now on (Passbolt kept for existing deployments), or an alternative?
-5. Metadata (username, URI, description) in clear – accepted? (They are not secret today either, but today they are
-   not on the gate's disk.)
+Findings:
+
+- **go-webauthn v0.18.2** (already used by the gate) models PRF: `WithExtensionPRF`, `Credential.Extensions.PRFEnabled`.
+  No new WebAuthn library; the approval ceremony without PRF keeps working with the same credential.
+- The PRF output comes **already at registration** with both authenticators, so enrolling a person needs no second
+  gesture there. The implementation still handles an authenticator that answers only at an assertion.
+- A phone as the authenticator works over the hybrid transport, also for `localhost`.
+- Both passkeys are **synced** (backup eligible): the PRF secret is synced with them, so the factor is as strong as
+  the account that holds the passkey. **Accepted** (2026-12-16): a passkey in Google Password Manager is good enough;
+  the gate key sealed to the vTPM still means a PRF output alone opens nothing.
+
+Not tested: Firefox, Safari / iCloud Keychain, Windows Hello, hardware security keys. Both tested combinations are
+Chromium; nothing follows from them for the other engines.
+
+## 8. Decisions
+
+1. **Alternative to Passbolt, chosen in the configuration**: `[vault] backend = "passbolt" | "local"`, default
+   `passbolt` – an existing configuration keeps working unchanged (decided 2026-12-16).
+2. **Passkey with PRF only** (option A); no passphrase fallback. **Synced passkeys are allowed** (§7).
+3. `S` is opened only for the moment of decryption, not kept for the time of an activation (proposed, taken).
+4. Import by **CLI and upload**; no "new secret" form in the UI for now (proposed, taken).
+5. Metadata (username, URI, description) in clear in `secrets.json` (proposed, taken).
