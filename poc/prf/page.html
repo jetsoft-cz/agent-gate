@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-gate – passkey PRF PoC</title>
+<style>
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #1d2433; }
+  h1 { font-size: 1.3rem; } h2 { font-size: 1.05rem; margin-top: 1.6rem; }
+  button { font: inherit; padding: .45rem .9rem; margin: .2rem .4rem .2rem 0; border: 1px solid #8a93a6; border-radius: 6px; background: #f4f6fa; cursor: pointer; }
+  button.main { background: #1f5fd0; border-color: #1f5fd0; color: #fff; }
+  table { border-collapse: collapse; width: 100%; } td, th { border: 1px solid #cfd5e1; padding: .3rem .5rem; text-align: left; vertical-align: top; }
+  th { width: 15rem; background: #f4f6fa; font-weight: 600; }
+  .yes { color: #0a7a3d; font-weight: 600; } .no { color: #b3261e; font-weight: 600; } .na { color: #6b7385; }
+  pre { background: #10151f; color: #d7deea; padding: .8rem; border-radius: 6px; overflow: auto; max-height: 20rem; font-size: 12.5px; }
+  p.help { color: #4a5368; }
+</style>
+<h1>Passkey PRF – proof of concept (0004)</h1>
+<p class="help">Checks whether this browser and authenticator can give the gate a key through the WebAuthn PRF extension.
+Everything stays on this machine and in memory. Do the steps in order; repeat with every authenticator and browser you use.</p>
+
+<p>
+  <button class="main" id="b-reg">1. Register a passkey</button>
+  <button class="main" id="b-unlock">2. Unlock (assertion with PRF)</button>
+  <button class="main" id="b-unlock2">3. Unlock again</button>
+  <button id="b-plain">4. Approval-style assertion (no PRF)</button>
+</p>
+
+<h2>Result</h2>
+<table id="result"></table>
+<p><button id="b-copy">Copy result as text</button></p>
+
+<h2>Log</h2>
+<pre id="log"></pre>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const res = {};          // label → value, in order
+const order = [
+  "Browser", "Platform", "Capability: PRF (client)", "Capability: platform authenticator",
+  "Authenticator attachment", "Transports", "Backup eligible (synced passkey)",
+  "PRF enabled at registration", "PRF output already at registration", "go-webauthn saw PRF enabled",
+  "PRF output at unlock", "PRF output stable (unlock 2 = unlock 1)", "Store opened with the derived key",
+  "Assertion without PRF still valid", "Verdict"];
+
+function log(...a) { $("log").textContent += a.map(x => typeof x === "string" ? x : JSON.stringify(x, null, 1)).join(" ") + "\n"; $("log").scrollTop = 1e9; }
+function set(k, v) { res[k] = v; render(); }
+function cell(v) {
+  if (v === true) return '<span class="yes">yes</span>';
+  if (v === false) return '<span class="no">no</span>';
+  if (v === undefined || v === null || v === "") return '<span class="na">–</span>';
+  return String(v).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+}
+function render() {
+  verdict();
+  $("result").innerHTML = order.map(k => `<tr><th>${k}</th><td>${cell(res[k])}</td></tr>`).join("");
+}
+function verdict() {
+  const out = res["PRF output at unlock"], stable = res["PRF output stable (unlock 2 = unlock 1)"], opened = res["Store opened with the derived key"];
+  if (out === false) res["Verdict"] = "NOT usable for unlocking: no PRF output from this authenticator/browser";
+  else if (out === true && stable === true && opened === true) res["Verdict"] = "USABLE: this passkey can unlock the store";
+  else if (out === true && (stable === false || opened === false)) res["Verdict"] = "NOT usable: the PRF output changed between unlocks";
+  else if (out === true) res["Verdict"] = "PRF works – run step 3 to confirm it is stable";
+  else delete res["Verdict"];
+}
+
+const b64 = {
+  dec(s) { s = s.replace(/-/g, "+").replace(/_/g, "/"); s += "=".repeat((4 - s.length % 4) % 4); return Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer; },
+  enc(buf) { return btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); },
+};
+// The server's options carry binary values as base64url; turn them into buffers.
+function prfIn(ext) {
+  if (!ext || !ext.prf) return;
+  const conv = v => { if (!v) return; if (v.first) v.first = b64.dec(v.first); if (v.second) v.second = b64.dec(v.second); };
+  conv(ext.prf.eval);
+  for (const k in (ext.prf.evalByCredential || {})) conv(ext.prf.evalByCredential[k]);
+}
+function creationOptions(o) {
+  const pk = o.publicKey;
+  pk.challenge = b64.dec(pk.challenge);
+  pk.user.id = b64.dec(pk.user.id);
+  (pk.excludeCredentials || []).forEach(c => c.id = b64.dec(c.id));
+  prfIn(pk.extensions);
+  return { publicKey: pk };
+}
+function requestOptions(o) {
+  const pk = o.publicKey;
+  pk.challenge = b64.dec(pk.challenge);
+  (pk.allowCredentials || []).forEach(c => c.id = b64.dec(c.id));
+  prfIn(pk.extensions);
+  return { publicKey: pk };
+}
+async function post(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+async function step(name, f) {
+  log("── " + name);
+  try { await f(); } catch (e) { log("FAILED: " + (e.name ? e.name + ": " : "") + e.message); }
+}
+
+async function register() {
+  const opts = await post("/register/begin");
+  log("options.extensions:", opts.publicKey.extensions || {});
+  const cred = await navigator.credentials.create(creationOptions(opts));
+  const ext = cred.getClientExtensionResults();
+  const prf = ext.prf || {};
+  log("clientExtensionResults.prf:", { enabled: prf.enabled, results: prf.results ? "present" : "absent" });
+  set("Authenticator attachment", cred.authenticatorAttachment || "(not reported)");
+  set("PRF enabled at registration", prf.enabled === true);
+  set("PRF output already at registration", !!(prf.results && prf.results.first));
+  const out = await post("/register/finish", { credential: {
+    id: cred.id, rawId: b64.enc(cred.rawId), type: cred.type,
+    authenticatorAttachment: cred.authenticatorAttachment || undefined,
+    response: {
+      clientDataJSON: b64.enc(cred.response.clientDataJSON),
+      attestationObject: b64.enc(cred.response.attestationObject),
+      transports: cred.response.getTransports ? cred.response.getTransports() : [],
+    },
+    clientExtensionResults: prf.enabled === undefined ? {} : { prf: { enabled: prf.enabled } },
+  } });
+  log("server:", out);
+  set("Transports", (out.transports || []).join(", ") || "(none reported)");
+  set("Backup eligible (synced passkey)", out.backupEligible);
+  set("go-webauthn saw PRF enabled", out.libraryPRFKnown ? out.libraryPRFEnabled : "(not reported to the library)");
+}
+
+async function assert(withPRF, nth) {
+  const opts = await post("/assert/begin?prf=" + (withPRF ? "1" : "0"));
+  log("options.extensions:", opts.publicKey.extensions || {});
+  const cred = await navigator.credentials.get(requestOptions(opts));
+  const prf = (cred.getClientExtensionResults().prf || {}).results;
+  const first = prf && prf.first ? b64.enc(prf.first) : "";
+  if (withPRF) log("PRF output: " + (first ? "present, " + new Uint8Array(prf.first).length + " bytes" : "ABSENT"));
+  const out = await post("/assert/finish", { prf: first, credential: {
+    id: cred.id, rawId: b64.enc(cred.rawId), type: cred.type,
+    authenticatorAttachment: cred.authenticatorAttachment || undefined,
+    response: {
+      clientDataJSON: b64.enc(cred.response.clientDataJSON),
+      authenticatorData: b64.enc(cred.response.authenticatorData),
+      signature: b64.enc(cred.response.signature),
+      userHandle: cred.response.userHandle ? b64.enc(cred.response.userHandle) : undefined,
+    },
+    clientExtensionResults: {},
+  } });
+  log("server:", out);
+  if (!withPRF) { set("Assertion without PRF still valid", out.assertionValid === true); return; }
+  set("PRF output at unlock", out.prf === true);
+  if (nth > 1 || out.prfStable !== undefined) {
+    if (out.prfStable !== undefined) set("PRF output stable (unlock 2 = unlock 1)", out.prfStable);
+    if (out.storeOpened !== undefined) set("Store opened with the derived key", out.storeOpened);
+  }
+}
+
+$("b-reg").onclick = () => step("register", register);
+$("b-unlock").onclick = () => step("unlock 1", () => assert(true, 1));
+$("b-unlock2").onclick = () => step("unlock 2", () => assert(true, 2));
+$("b-plain").onclick = () => step("assertion without PRF", () => assert(false));
+$("b-copy").onclick = () => navigator.clipboard.writeText(order.map(k => k + ": " + (res[k] === undefined ? "-" : res[k])).join("\n"));
+
+(async () => {
+  set("Browser", navigator.userAgent);
+  set("Platform", (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform);
+  if (!window.PublicKeyCredential) { set("Verdict", "WebAuthn is not available in this browser"); return; }
+  try {
+    if (PublicKeyCredential.getClientCapabilities) {
+      const caps = await PublicKeyCredential.getClientCapabilities();
+      log("client capabilities:", caps);
+      set("Capability: PRF (client)", caps["extension:prf"]);
+      set("Capability: platform authenticator", caps.userVerifyingPlatformAuthenticator);
+    } else {
+      set("Capability: PRF (client)", "(getClientCapabilities not available)");
+      set("Capability: platform authenticator", await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable());
+    }
+  } catch (e) { log("capabilities: " + e.message); }
+})();
+</script>
+</html>
