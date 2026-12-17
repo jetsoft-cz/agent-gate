@@ -145,4 +145,4 @@ Restrict what the runner's machine may reach to the listed destinations if the n
 file is the runner's own check, a firewall is a second one. Updates are installed by the site's people; the gate
 cannot update a runner.
 
-The gate side needs WebSockets passed through by whatever terminates TLS in front of it ([hosting.md](hosting.md) §6).
+The gate side needs WebSockets passed through by whatever terminates TLS in front of it ([deploy.md](deploy.md) §4).

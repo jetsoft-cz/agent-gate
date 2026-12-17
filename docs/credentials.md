@@ -1,7 +1,7 @@
 # Credential records
 
-How the credentials the gate uses are entered and what a record holds. The gate keeps them in its own secret
-store, unlocked with a passkey; with `[passbolt]` it also loads the resources of one Passbolt folder in the same
+How the credentials the gate uses are entered and what a record holds (the deployment side: [deploy.md](deploy.md) §7). The gate keeps them in its own secret
+store, unlocked with a passkey; with a Passbolt connection configured (Settings → Passbolt connection) it also loads the resources of one Passbolt folder in the same
 unlock (0006 §5.5). Both sources use the same names and fields.
 
 ## Entering a record
@@ -23,7 +23,7 @@ store, and audited – name, binding and public fingerprints, never the secret.
 - **Remove** is refused while a target (or the Passbolt connection) uses the record; the list says which.
 - **Passbolt account key** – the armored OpenPGP private key of the gate's Passbolt account and its passphrase; the
   gate checks that the passphrase opens the key and seals both as the record `passbolt:account`. Without it a gate
-  with `[passbolt]` cannot be unlocked. Records from the Passbolt folder are listed read-only.
+  with a Passbolt connection cannot be unlocked. Records from the Passbolt folder are listed read-only.
 
 A record is used from the next unlock; open activations keep what they loaded.
 
@@ -33,7 +33,9 @@ A record whose binding was changed in `secrets.json` does not open: it is left o
 
 ## Name
 
-`<kind>:<name>`. The target's `credential = "<name>"` names it; the kind comes from how it is used.
+`<kind>:<name>`. The target's `credential = "<name>"` names it; the kind comes from how it is used. Two names are reserved for
+the gate itself and cannot be used for credentials: `passbolt:account` (above) and `gate:identity` (the key it proves itself to
+runners with, [runner.md](runner.md) §5).
 
 | Kind | Used by | Secret |
 |---|---|---|

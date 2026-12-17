@@ -4,6 +4,8 @@
 **Status:** agreed 2026-12-05, G1 implemented, G2 implemented (2026-12-06; passkeys tested with a software authenticator only), G3 implemented · first draft 2026-11-23
 **Builds on:** [design.md](../design.md) (v0.3, M1 + M2 implemented, never deployed)
 
+> **Note (2026-12-17):** historical. The VM, Passbolt-only and file-deployed parts of this document are superseded by [0006](0006-hosted-gate-and-runners.md): the gate is one container configured in the browser, secrets live in its own store opened by a passkey (Passbolt optional), and policy is changed with an administrator's passkey (I4 became I4′). Section numbers cited from `deploy.md` or `docs/installation` here refer to the VM-era versions (see git history); [design.md](../design.md) describes the tool as built.
+
 ## 1. Why
 
 agent-gate was built for one shape of deployment: an agent on a dedicated VM, identified by a static token per *profile*, each profile with its own Passbolt account and a fixed list of targets; humans were a flat list of Google e-mail addresses who could all unlock and approve everything.

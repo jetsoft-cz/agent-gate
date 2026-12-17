@@ -9,7 +9,6 @@
 *.asc
 *.cred
 .env*
-/scripts/install/install.env
 
 # editors / OS
 .idea/

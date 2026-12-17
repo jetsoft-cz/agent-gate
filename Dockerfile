@@ -1,4 +1,4 @@
-# agent-gate as a container (docs/hosting.md): plain HTTP on 8080 behind a
+# agent-gate as a container (docs/deploy.md): plain HTTP on 8080 behind a
 # TLS-terminating platform or reverse proxy, state and audit in /data.
 # Not verified on a real registry or platform from this repository's CI.
 

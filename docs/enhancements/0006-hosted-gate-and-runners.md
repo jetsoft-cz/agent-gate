@@ -1,7 +1,7 @@
 # 0006 – The gate as a hosted service: no VM, no TPM, everything in the UI, runners for private networks
 
 **Kind:** enhancement – a planned development of the tool, with the choices made along the way
-**Status:** agreed 2026-12-17 (decisions in §11); steps 1–3 of §10 implemented (step 3 without secret entry: §12), nothing verified on a real App Service (§11)
+**Status:** implemented on the branch `feature/0006-hosted-gate-and-runners` (not deployed, not verified on App Service); agreed 2026-12-17 (decisions in §11); what was built is in §12–§14
 **Builds on:** [design.md](../design.md) §2, §4, §12; [0001](0001-generalization.md) (invariants I1–I4, **amends I4**);
 [0002](0002-targets-in-ui.md) (UI targets, credential binding); [0004](0004-local-secret-store.md) (passkey store, **amends** its key hierarchy)
 **Decided by the owner (2026-12-17):** a runner is a tunnel only; a runner keeps its own list of allowed destinations;
@@ -39,13 +39,13 @@ connections to destinations on its own local list. SSH and TLS still end in the 
 |---|---|
 | VM with vTPM, `systemd-creds` | a container; no sealed credential of any kind |
 | gate key sealed to the TPM, mixed into every KEK (0004 §3) | removed; `KEK = HKDF(PRF output)` |
-| `agent-gate.toml` on the VM | four environment variables; the rest in the UI |
-| CLI on the VM (`secrets`, `assignments`, `enroll`) | UI pages; the CLI keeps `serve`, `runner` and an offline `recover` |
+| `agent-gate.toml` on the VM | four required environment variables (URL, tenant, client id, MCP client ids) and a few optional ones; the rest in the UI (a bootstrap file is still possible, and a whole policy file can be imported) |
+| CLI on the VM (`secrets`, `assignments`, `enroll`) | UI pages; the CLI keeps `serve`, `runner`, an offline `recover` and `check-config` (validates a file as an import); the removed commands only print that they are gone |
 | first access through `gate-key.pub` (0004 §9) | the store is created when the first administrator enrols a passkey (§5.2) |
 | Passbolt account key sealed to the TPM | an ordinary record in the store, opened by the passkey (§5.5) |
 | gate inside the network, VPN to sites | gate on the internet, runners connect out (§7) |
 | TLS certificate files, own listener | plain HTTP behind the platform's TLS; own TLS stays possible for plain Docker |
-| `mlock`, no swap | not controllable on a platform service – dropped, stated in the threat model |
+| `mlock`, no swap | kept, best effort (Linux: where the host allows it); on a platform service it is not guaranteed – stated in the threat model |
 
 Entra stays as it is: sign-in to the UI, bearer tokens for MCP, roles. Who is an administrator and who holds which
 scope role is still decided in Entra, outside the UI (P1 of 0005).
@@ -58,8 +58,8 @@ scope role is still decided in Entra, outside the UI (P1 of 0005).
 - **Restarts are more frequent than on a VM.** The platform restarts containers for its own maintenance. Every
   restart ends every activation; people unlock again with a passkey. Pending, not yet approved writes are lost (§11).
 - **One persistent directory.** App Service `/home` (Azure Files) or a Docker volume. Today's files (JSON, written
-  by atomic rename) work on it; no database is needed. The audit log goes to that directory, to stdout (the
-  platform's log stream) and, as today, to a syslog receiver.
+  by atomic rename) work on it; no database is needed. The audit log goes to that directory (daily
+  JSONL files; as built, **not** to stdout) and, as today, to a syslog receiver.
 - **Behind a proxy.** The platform ends TLS and forwards plain HTTP. Today the gate trusts no forwarded header
   (design §2). It needs one new setting: trust `X-Forwarded-For` from the platform, and only then. Without it the
   per-source limiter and `*_allowed_sources` see one address for everybody.
@@ -296,10 +296,10 @@ nothing without its owner's activation, never sees a secret, an address or a run
    passkey always required; secret entry and "generate key" in the UI; binding as associated data.
    *(As built 2026-12-17: the policy in §12; secret entry, "generate key" and binding as associated data in §13, with the
    `secrets` CLI removed.)*
-4. **Runners.** Dialer interface in the executors, tunnel protocol, registration and approval, gate identity key, `via`, runner page,
+4. **Runners** *(as built: §14)*. Dialer interface in the executors, tunnel protocol, registration and approval, gate identity key, `via`, runner page,
    local destination list and log.
-5. **Passbolt behind the passkey** (§5.5).
-6. **Remove the VM variant**: TPM code, the file configuration, `deploy.md` rewritten; migrate the running gate.
+5. **Passbolt behind the passkey** (§5.5) *(built with step 3: `passbolt:account` is a record of the store; see credentials.md)*.
+6. **Remove the VM variant**: TPM code, the file configuration, `deploy.md` rewritten *(done in the clean-up: `docs/installation/` and `scripts/install/` removed, `deploy.md` is the one guide, `hosting.md` absorbed into it; migrating the running gate is not done – nothing migrates by itself)*.
 
 Steps 1–2 give "runs anywhere" quickly; 3 gives "nothing from a file"; 4 gives "no VPN".
 
@@ -547,7 +547,7 @@ most 10 per person, only for the person who prepared it.
 
 ## 14. As built: runners (step 6, 2026-12-17)
 
-Operator documentation: [docs/runner.md](../runner.md); the gate side behind a proxy: [hosting.md](../hosting.md) §6.
+Operator documentation: [docs/runner.md](../runner.md); the gate side behind a proxy: [deploy.md](../deploy.md) §3.1.
 
 ### 14.1 Packages
 

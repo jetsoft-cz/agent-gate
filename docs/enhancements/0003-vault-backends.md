@@ -5,6 +5,8 @@
 2026-12-15) – see §0.
 **Builds on:** [design.md](../design.md), [0001](0001-generalization.md) §3.4, [0002](0002-targets-in-ui.md), [credentials.md](../credentials.md)
 
+> **Note (2026-12-17):** historical. The `[vault] backend` choice was dropped by [0006](0006-hosted-gate-and-runners.md): the gate's own store is always present and Passbolt is an optional source behind the passkey (`[passbolt]` in the policy). The Bitwarden decision of §0 stands. Section numbers cited from `deploy.md` refer to the VM-era version (see git history).
+
 ## 0. Decision: Bitwarden postponed
 
 Implementing the Bitwarden backend is **complex** and is **postponed for now** (decided 2026-12-15). The reasons:
