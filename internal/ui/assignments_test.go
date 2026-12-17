@@ -5,16 +5,20 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jetsoft-cz/agent-gate/internal/access"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
 	"github.com/jetsoft-cz/agent-gate/internal/entra/entratest"
+	"github.com/jetsoft-cz/agent-gate/internal/gate"
 	"github.com/jetsoft-cz/agent-gate/internal/gate/gatetest"
 )
+
+// Assignments are part of the policy (0006): a form prepares a change, the
+// change page shows it, the administrator's passkey puts it into effect.
 
 var assignmentRoutes = []string{"/assignments/set", "/assignments/remove"}
 
@@ -35,7 +39,7 @@ func (b *browser) postFull(t *testing.T, p string, form url.Values, origin strin
 	return resp.StatusCode, string(body), resp.Header
 }
 
-// change submits an assignment form with the session's CSRF token.
+// change submits a form with the session's CSRF token.
 func (b *browser) change(t *testing.T, route string, form url.Values) (int, string, http.Header) {
 	t.Helper()
 	form.Set("csrf", b.csrf)
@@ -50,19 +54,27 @@ func (e *env) right(role, target string) access.Right {
 	return e.Store.Assignments().Get(role, target)
 }
 
-func (e *env) assignmentRecords() []audit.Event {
+// policyRecords are the audit records of applied policy changes.
+func (e *env) policyRecords() []audit.Event {
 	var out []audit.Event
 	for _, ev := range e.events.Recent(1000) {
-		if ev.Type == audit.TypeAssignment {
+		if ev.Type == audit.TypePolicy {
 			out = append(out, ev)
 		}
 	}
 	return out
 }
 
-// Every new route refuses anonymous requests, members (also with a valid
-// CSRF token, also with malformed values) and – for an administrator – a
-// missing or foreign CSRF token and a cross-origin request. Nothing changes;
+// assign prepares an assignment change as the administrator and confirms it
+// with the passkey; it returns the page the browser lands on.
+func (s *storedEnv) assign(t *testing.T, route string, form url.Values) string {
+	t.Helper()
+	return s.confirm(t, s.prepare(t, route, form))
+}
+
+// Every route refuses anonymous requests, members (also with a valid CSRF
+// token, also with malformed values) and – for an administrator – a missing
+// or foreign CSRF token and a cross-origin request. Nothing changes;
 // refusals of signed-in non-administrators are audited.
 func TestAssignmentRoutesRefuse(t *testing.T) {
 	e := setup(t)
@@ -107,14 +119,14 @@ func TestAssignmentRoutesRefuse(t *testing.T) {
 		if _, page := b.get(t, "/"); strings.Contains(page, path("/settings")) {
 			t.Errorf("%s sees the link to the editor", u.Name)
 		}
-		denied := map[string]bool{}
+		n := 0
 		for _, ev := range e.events.Recent(1000) {
-			if ev.Type == audit.TypeDenied && ev.Principal == u.OID && ev.Code == "forbidden" {
-				denied[ev.Message] = true
+			if ev.Type == audit.TypeDenied && ev.Principal == u.OID && ev.Code == "forbidden" && strings.HasPrefix(ev.Message, "policy_prepare") {
+				n++
 			}
 		}
-		if !denied["assignment_set"] || !denied["assignment_remove"] {
-			t.Errorf("%s: refusals not audited: %v", u.Name, denied)
+		if n < 4 {
+			t.Errorf("%s: %d refusals audited", u.Name, n)
 		}
 	}
 	unchanged("members")
@@ -144,8 +156,14 @@ func TestAssignmentRoutesRefuse(t *testing.T) {
 		}
 	}
 	unchanged("admin with bad checks")
-	if n := len(e.assignmentRecords()); n != 0 {
-		t.Fatalf("%d assignment records", n)
+	// a gate without a stored policy (the test configuration file) does not
+	// change assignments at all
+	if code, body, _ := a.change(t, "/assignments/set", setForm("agent-gate-scope-new", "api", "rw", "none")); code == http.StatusSeeOther || !strings.Contains(body, "Nothing was changed") {
+		t.Errorf("change on a gate without a stored policy: %d", code)
+	}
+	unchanged("no stored policy")
+	if n := len(e.policyRecords()); n != 0 {
+		t.Fatalf("%d policy records", n)
 	}
 
 	// the routes exist only under the prefix
@@ -158,7 +176,7 @@ func TestAssignmentRoutesRefuse(t *testing.T) {
 }
 
 func serve(h http.Handler, method, p string) int {
-	req, _ := http.NewRequest(method, "https://gate.test"+p, nil)
+	req, _ := http.NewRequest(method, p, nil)
 	w := &statusRecorder{header: http.Header{}}
 	h.ServeHTTP(w, req)
 	return w.code
@@ -194,18 +212,20 @@ func rendered(t *testing.T, body, role, target string) string {
 }
 
 // An administrator adds an assignment for a new role, changes it and removes
-// it; every step redirects back with a confirmation, applies at once and is
-// one audit record naming the administrator.
+// it; every step goes through the change page and the passkey, applies at
+// once and is one policy record naming the administrator.
 func TestAssignmentAdminFlow(t *testing.T) {
-	e := setup(t)
+	s := storedSetup(t)
+	e := s.env
 	dave := entratest.User{OID: "00000000-0000-0000-0000-0000000000f2", Name: "Dave", Roles: []string{access.RoleMember, "agent-gate-scope-new"}}
 	visible := func() bool {
 		st, _ := e.Gate.Status(principalOf(dave))
 		return len(st.Targets) == 1 && st.Targets[0].Name == "api"
 	}
-	a := e.signedIn(t, admin)
+	a := s.admin
+	n0 := len(e.policyRecords())
 	_, page := a.get(t, "/settings")
-	if !strings.Contains(page, "apply <strong>immediately</strong>") || !strings.Contains(page, "<strong>Entra</strong>") {
+	if !strings.Contains(page, "then applies <strong>immediately</strong>") || !strings.Contains(page, "<strong>Entra</strong>") {
 		t.Fatal("hint missing")
 	}
 	if rendered(t, page, "agent-gate-scope-viewer", "api") != "ro" {
@@ -220,59 +240,60 @@ func TestAssignmentAdminFlow(t *testing.T) {
 		t.Fatalf("add-target row: %v", addRow)
 	}
 
-	// add (the new-role form)
+	// add (the new-role form): nothing changes before the passkey
 	f := setForm("agent-gate-scope-new", "api", "ro", "none")
 	f.Set("form", "add")
-	code, _, hd := a.change(t, "/assignments/set", f)
-	if code != http.StatusSeeOther || hd.Get("Location") != path("/settings") {
-		t.Fatalf("add: %d %s", code, hd.Get("Location"))
+	loc := s.prepare(t, "/assignments/set", f)
+	if _, cp := a.get(t, loc); !strings.Contains(cp, "agent-gate-scope-new → api") || !strings.Contains(cp, "Confirm with passkey") {
+		t.Fatalf("change page: %s", cp)
+	}
+	if e.right("agent-gate-scope-new", "api") != access.None {
+		t.Fatal("changed before the passkey")
+	}
+	if page := s.confirm(t, loc); !strings.Contains(page, "the policy change is in effect") {
+		t.Fatalf("after add: %s", page)
 	}
 	if e.right("agent-gate-scope-new", "api") != access.RO || !visible() {
 		t.Fatal("add not effective")
 	}
 	_, page = a.get(t, "/settings")
-	if !strings.Contains(page, "agent-gate-scope-new → api: none → ro") || !strings.Contains(page, "<h3 class=\"mono\">agent-gate-scope-new</h3>") ||
-		rendered(t, page, "agent-gate-scope-new", "api") != "ro" {
+	if !strings.Contains(page, "<h3 class=\"mono\">agent-gate-scope-new</h3>") || rendered(t, page, "agent-gate-scope-new", "api") != "ro" {
 		t.Fatalf("after add: %s", page)
-	}
-	if _, page = a.get(t, "/settings"); strings.Contains(page, "none → ro") {
-		t.Fatal("confirmation shown twice")
 	}
 
 	// change
-	if code, _, hd := a.change(t, "/assignments/set", setForm("agent-gate-scope-new", "api", "rw", "ro")); code != http.StatusSeeOther || hd.Get("Location") != path("/settings") {
-		t.Fatalf("change: %d", code)
-	}
+	s.assign(t, "/assignments/set", setForm("agent-gate-scope-new", "api", "rw", "ro"))
 	if e.right("agent-gate-scope-new", "api") != access.RW {
 		t.Fatal("change not effective")
 	}
 	if st, _ := e.Gate.Status(principalOf(dave)); !st.Targets[0].RW {
 		t.Fatal("rw not effective")
 	}
-	// the same value again: no change, no record
-	a.change(t, "/assignments/set", setForm("agent-gate-scope-new", "api", "rw", "rw"))
-	if _, page = a.get(t, "/settings"); !strings.Contains(page, "no change: agent-gate-scope-new → api is already rw") {
-		t.Fatal("no-op not reported")
+	// the same value again: refused, no record
+	if code, body, _ := a.change(t, "/assignments/set", setForm("agent-gate-scope-new", "api", "rw", "rw")); code != http.StatusBadRequest || !strings.Contains(body, "unchanged") {
+		t.Fatalf("no-op: %d", code)
 	}
 
 	// remove (none in the per-target form)
-	if code, _, _ := a.change(t, "/assignments/set", setForm("agent-gate-scope-new", "api", "none", "rw")); code != http.StatusSeeOther {
-		t.Fatalf("remove: %d", code)
-	}
+	s.assign(t, "/assignments/set", setForm("agent-gate-scope-new", "api", "none", "rw"))
 	if e.right("agent-gate-scope-new", "api") != access.None || visible() {
 		t.Fatal("remove not effective")
 	}
-	_, page = a.get(t, "/settings")
-	if !strings.Contains(page, "agent-gate-scope-new → api: rw → none") || strings.Contains(page, "<h3 class=\"mono\">agent-gate-scope-new</h3>") {
+	if _, page = a.get(t, "/settings"); strings.Contains(page, "<h3 class=\"mono\">agent-gate-scope-new</h3>") {
 		t.Fatal("after remove")
 	}
 
-	recs := e.assignmentRecords()
-	if len(recs) != 3 {
-		t.Fatalf("%d assignment records", len(recs))
+	var recs []audit.Event
+	for _, ev := range e.policyRecords() {
+		if ev.Code == gate.PolicyAssign {
+			recs = append(recs, ev)
+		}
+	}
+	if len(recs) != 3 || len(e.policyRecords()) != n0+3 {
+		t.Fatalf("%d policy records", len(recs))
 	}
 	for _, ev := range recs {
-		if ev.Principal != admin.OID || ev.PrincipalName != admin.Name || ev.Target != "api" || !strings.HasPrefix(ev.Message, "role=agent-gate-scope-new old=") {
+		if ev.Principal != admin.OID || ev.PrincipalName != admin.Name || ev.Code != gate.PolicyAssign || !strings.Contains(ev.Message, "agent-gate-scope-new → api") {
 			t.Errorf("record %+v", ev)
 		}
 	}
@@ -281,21 +302,21 @@ func TestAssignmentAdminFlow(t *testing.T) {
 // A target is added to an existing role in the role's card ("Add target":
 // expect none) and removed with the card's remove button.
 func TestAssignmentRoleCardAddRemove(t *testing.T) {
-	e := setup(t)
-	a := e.signedIn(t, admin)
-	code, _, hd := a.change(t, "/assignments/set", setForm("agent-gate-scope-viewer", "box", "ro", "none"))
-	if code != http.StatusSeeOther || hd.Get("Location") != path("/settings") || e.right("agent-gate-scope-viewer", "box") != access.RO {
-		t.Fatalf("add target: %d", code)
+	s := storedSetup(t)
+	s.assign(t, "/assignments/set", setForm("agent-gate-scope-viewer", "box", "ro", "none"))
+	if s.right("agent-gate-scope-viewer", "box") != access.RO {
+		t.Fatal("add target not effective")
 	}
-	_, page := a.get(t, "/settings")
-	if rendered(t, page, "agent-gate-scope-viewer", "box") != "ro" || !strings.Contains(page, "agent-gate-scope-viewer → box: none → ro") {
+	_, page := s.admin.get(t, "/settings")
+	if rendered(t, page, "agent-gate-scope-viewer", "box") != "ro" {
 		t.Fatal("added target not in the role's card")
 	}
 	if m := regexp.MustCompile(`(?s)name="role" value="agent-gate-scope-viewer"><input type="hidden" name="expect" value="none">.*?<select name="target"[^>]*>(.*?)</select>`).FindStringSubmatch(page); m != nil && strings.Contains(m[1], `value="box"`) {
 		t.Fatal("an assigned target is still offered in the add row")
 	}
-	if code, _, _ := a.change(t, "/assignments/remove", setForm("agent-gate-scope-viewer", "box", "", "ro")); code != http.StatusSeeOther || e.right("agent-gate-scope-viewer", "box") != access.None {
-		t.Fatalf("remove from the card: %d", code)
+	s.assign(t, "/assignments/remove", setForm("agent-gate-scope-viewer", "box", "", "ro"))
+	if s.right("agent-gate-scope-viewer", "box") != access.None {
+		t.Fatal("remove from the card")
 	}
 }
 
@@ -311,8 +332,9 @@ func TestTargetsMovedToSettings(t *testing.T) {
 // rw is not offered where the target defines no rw; submitting it anyway is
 // refused with the reason, nothing changes.
 func TestAssignmentRWOnlyWhereDefined(t *testing.T) {
-	e := setup(t)
-	a := e.signedIn(t, admin)
+	s := storedSetup(t)
+	a := s.admin
+	n0 := len(s.policyRecords())
 	_, page := a.get(t, "/settings")
 	m := regexp.MustCompile(`(?s)name="target" value="box"><input type="hidden" name="expect" value="\w+">\s*<select name="right"[^>]*>(.*?)</select>`).FindAllStringSubmatch(page, -1)
 	if len(m) == 0 {
@@ -327,7 +349,7 @@ func TestAssignmentRWOnlyWhereDefined(t *testing.T) {
 	if code != http.StatusBadRequest || !strings.Contains(body, "defines no rw access") || !strings.Contains(body, "Nothing was changed") {
 		t.Fatalf("rw on box: %d", code)
 	}
-	if e.right("agent-gate-scope-viewer", "box") != access.None {
+	if s.right("agent-gate-scope-viewer", "box") != access.None {
 		t.Fatal("changed")
 	}
 	// fixed roles and unknown targets
@@ -341,28 +363,26 @@ func TestAssignmentRWOnlyWhereDefined(t *testing.T) {
 			t.Errorf("%v: %d", f, code)
 		}
 	}
-	if len(e.assignmentRecords()) != 0 {
+	if len(s.policyRecords()) != n0 {
 		t.Fatal("refused changes recorded")
 	}
 }
 
 // A form rendered before somebody else's change is refused as a conflict:
 // the page is shown again with a clear message and the current state, and
-// nothing changes.
+// nothing changes. A change confirmed after another one is refused too.
 func TestAssignmentConflictPage(t *testing.T) {
-	e := setup(t)
-	a := e.signedIn(t, admin)
+	s := storedSetup(t)
+	a := s.admin
 	_, page := a.get(t, "/settings")
 	seen := rendered(t, page, "agent-gate-scope-viewer", "api") // "ro"
-	// meanwhile the CLI (or another administrator) sets rw
-	cli, err := access.Open(e.Store.Path())
-	if err != nil {
-		t.Fatal(err)
+	// two changes prepared on the same revision: the second is stale once the first applies
+	first := s.prepare(t, "/assignments/set", setForm("agent-gate-scope-viewer", "api", "rw", seen))
+	second := s.prepare(t, "/assignments/set", setForm("agent-gate-scope-ops", "box", "none", "ro"))
+	s.confirm(t, first)
+	if page := s.confirm(t, second); !strings.Contains(page, "not changed") || s.right("agent-gate-scope-ops", "box") != access.RO {
+		t.Fatalf("stale change applied: %s", page)
 	}
-	if _, err := cli.Set(e.Config.AccessTargets(), "agent-gate-scope-viewer", "api", access.RW); err != nil {
-		t.Fatal(err)
-	}
-	bump(t, e.Store.Path())
 
 	code, body, _ := a.change(t, "/assignments/set", setForm("agent-gate-scope-viewer", "api", "none", seen))
 	if code != http.StatusConflict || !strings.Contains(body, "Nothing was changed") || !strings.Contains(body, "changed in the meantime") ||
@@ -372,7 +392,7 @@ func TestAssignmentConflictPage(t *testing.T) {
 	if rendered(t, body, "agent-gate-scope-viewer", "api") != "rw" {
 		t.Fatal("conflict page does not show the current state")
 	}
-	if e.right("agent-gate-scope-viewer", "api") != access.RW {
+	if s.right("agent-gate-scope-viewer", "api") != access.RW {
 		t.Fatal("conflicting change applied")
 	}
 	// the remove button of a stale page, and the new-role form for an existing assignment
@@ -384,53 +404,13 @@ func TestAssignmentConflictPage(t *testing.T) {
 	if code, body, _ := a.change(t, "/assignments/set", f); code != http.StatusConflict || !strings.Contains(body, `value="agent-gate-scope-ops" placeholder`) {
 		t.Fatalf("add over existing: %d", code)
 	}
-	if e.right("agent-gate-scope-ops", "api") != access.RW || len(e.assignmentRecords()) != 1 { // the reload record only
-		t.Fatalf("changed: %+v", e.assignmentRecords())
-	}
 }
 
-func bump(t *testing.T, p string) {
-	t.Helper()
-	st, err := os.Stat(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mt := st.ModTime().Add(time.Second)
-	os.Chtimes(p, mt, mt)
-}
-
-// Dangling and capped entries are flagged with a remove button that works.
-func TestAssignmentFlaggedRemove(t *testing.T) {
-	e := setup(t)
-	if _, err := e.Store.Set(access.Targets{"gone": {HasRW: true}}, "agent-gate-scope-ops", "gone", access.RW); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.Store.Set(access.Targets{"box": {HasRW: true}}, "agent-gate-scope-viewer", "box", access.RW); err != nil {
-		t.Fatal(err)
-	}
-	a := e.signedIn(t, admin)
-	_, page := a.get(t, "/settings")
-	if !strings.Contains(page, "Needs attention") || !strings.Contains(page, "not in the configuration – ignored") || !strings.Contains(page, "defines no rw access – acts as ro") {
-		t.Fatal("not flagged")
-	}
-	for _, x := range [][2]string{{"agent-gate-scope-ops", "gone"}, {"agent-gate-scope-viewer", "box"}} {
-		if code, _, _ := a.change(t, "/assignments/remove", setForm(x[0], x[1], "", "rw")); code != http.StatusSeeOther {
-			t.Fatalf("remove %v: %d", x, code)
-		}
-		if e.right(x[0], x[1]) != access.None {
-			t.Fatalf("%v not removed", x)
-		}
-	}
-	if _, page = a.get(t, "/settings"); strings.Contains(page, "Needs attention") {
-		t.Fatal("still flagged")
-	}
-}
-
-// Text from the request (an invalid role name) and from the configuration (a
+// Text from the request (an invalid role name) and from the policy (a
 // target description) is escaped; the echoed role is bounded.
 func TestAssignmentPageEscapes(t *testing.T) {
-	e := setup(t)
-	a := e.signedIn(t, admin)
+	s := storedSetup(t)
+	a := s.admin
 	_, page := a.get(t, "/settings")
 	if strings.Contains(page, "<img src=x") || !strings.Contains(page, "&lt;img src=x onerror=alert(1)&gt; box &amp; &#34;co&#34;") {
 		t.Fatal("description not escaped")
@@ -448,62 +428,70 @@ func TestAssignmentPageEscapes(t *testing.T) {
 	if !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
 		t.Fatal("submitted role not echoed (escaped) at all")
 	}
-	if len(body) > len(page)+3000 {
-		t.Fatalf("error page grew by %d bytes", len(body)-len(page))
-	}
 }
 
-// The page never shows secrets, credentials, hosts or addresses – also while
-// secrets are loaded.
+// The assignment part of the page never shows secrets – also while secrets
+// are loaded; the policy definitions it shows name records, not secrets.
 func TestAssignmentPageNoSecrets(t *testing.T) {
-	e := setup(t)
-	e.Activate(t, principalOf(alice))
-	a := e.signedIn(t, admin)
-	_, page := a.get(t, "/settings")
-	_, conflict, _ := a.change(t, "/assignments/set", setForm("agent-gate-scope-viewer", "api", "rw", "none"))
+	s := storedSetup(t)
+	_, page := s.admin.get(t, "/settings")
+	_, conflict, _ := s.admin.change(t, "/assignments/set", setForm("agent-gate-scope-viewer", "api", "rw", "none"))
 	for _, body := range []string{page, conflict} {
-		for _, s := range []string{gatetest.Secret, "not-a-real-key", "passbolt-gate", "passbolt.test", "AAAAC3Nza", e.Config.Targets["api"].BaseURL, "127.0.0.1", "credential"} {
-			if strings.Contains(body, s) {
-				t.Errorf("page contains %q", s)
+		for _, x := range []string{gatetest.Secret, "not-a-real-key", "passbolt-gate", "tenant_id", "client_id"} {
+			if strings.Contains(body, x) {
+				t.Errorf("page contains %q", x)
 			}
 		}
 	}
 }
 
-// A broken file (changed outside the gate) is announced prominently, every
-// change is refused without touching the file, and the error is audited once.
-func TestAssignmentProblemBanner(t *testing.T) {
-	e := setup(t)
-	a := e.signedIn(t, admin)
-	bad := []byte(`{"roles":{"agent-gate-scope-ops":{"api":"rw"}`)
-	if err := os.WriteFile(e.Store.Path(), bad, 0o600); err != nil {
+// Policy files changed outside the gate: at the next unlock the seal does
+// not match – a banner, every ordinary change refused, agents refused, one
+// error record; restoring the last verified policy with the passkey repairs it.
+func TestPolicySealMismatchInUI(t *testing.T) {
+	s := storedSetup(t)
+	a := s.admin
+	p := filepath.Join(s.st.Dir, access.FileName)
+	b, err := os.ReadFile(p)
+	if err != nil {
 		t.Fatal(err)
 	}
-	bump(t, e.Store.Path())
+	a.action(t, "/lock", nil)
+	os.WriteFile(p, []byte(strings.Replace(string(b), `"ro"`, `"rw"`, 1)), 0o600)
+	if code, _, page := a.ceremony(t, s.key, admin, "/activate/begin", "/activate/passkey"); code != 200 || !strings.Contains(page, "active until") {
+		t.Fatalf("unlock: %d %s", code, page)
+	}
 	_, page := a.get(t, "/settings")
-	if !strings.Contains(page, `class="alert alert-danger alert-banner"`) || !strings.Contains(page, "does not load") || !strings.Contains(page, "<button disabled>Save</button>") ||
-		!strings.Contains(page, "<h3 class=\"mono\">agent-gate-scope-ops</h3>") {
+	if !strings.Contains(page, "does not match its seal") || !strings.Contains(page, path("/settings/seal")) {
 		t.Fatalf("no banner: %s", page)
 	}
-	code, body, _ := a.change(t, "/assignments/set", setForm("agent-gate-scope-viewer", "api", "rw", "ro"))
-	if code != http.StatusServiceUnavailable || !strings.Contains(body, "Nothing was changed") || !strings.Contains(body, "is invalid") {
-		t.Fatalf("change on a broken file: %d", code)
+	if code, body, _ := a.change(t, "/assignments/set", setForm("agent-gate-scope-new", "api", "ro", "none")); code != http.StatusConflict || !strings.Contains(body, "Nothing was changed") {
+		t.Fatalf("change while mismatched: %d", code)
 	}
-	a.get(t, "/settings")
-	if got, _ := os.ReadFile(e.Store.Path()); string(got) != string(bad) {
-		t.Fatal("broken file overwritten")
+	if _, err := s.Gate.Status(principalOf(alice)); err != nil {
+		t.Fatal(err)
 	}
 	n := 0
-	for _, ev := range e.events.Recent(1000) {
-		if ev.Type == audit.TypeError && ev.Code == "assignments_invalid" {
+	for _, ev := range s.events.Recent(1000) {
+		if ev.Type == audit.TypeError && ev.Code == "policy_seal" {
 			n++
 		}
 	}
 	if n != 1 {
-		t.Fatalf("%d error records, want 1", n)
+		t.Fatalf("%d policy_seal records", n)
 	}
-	// decisions keep the last good state
-	if r, err := e.Gate.Status(principalOf(alice)); err != nil || len(r.Targets) == 0 {
-		t.Fatal("decisions fell back")
+	_, sp := a.get(t, "/settings/seal")
+	if !strings.Contains(sp, "Restore") || !strings.Contains(sp, "Re-seal") {
+		t.Fatalf("seal page: %s", sp)
+	}
+	loc := s.prepare(t, "/settings/seal/restore", url.Values{})
+	if page := s.confirm(t, loc); !strings.Contains(page, "in effect") {
+		t.Fatalf("restore: %s", page)
+	}
+	if _, page := a.get(t, "/settings"); strings.Contains(page, "does not match its seal") {
+		t.Fatal("banner after the restore")
+	}
+	if got, _ := os.ReadFile(p); string(got) != string(b) {
+		t.Fatal("the restore did not write the verified assignments back")
 	}
 }

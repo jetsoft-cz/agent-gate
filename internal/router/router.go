@@ -60,6 +60,10 @@ type Options struct {
 	// are never trusted). Others get 403.
 	MCPAllowedSources []netip.Prefix
 	UIAllowedSources  []netip.Prefix
+	// SourceLimits, if set, is asked on every request instead of the two
+	// lists above: the restrictions are policy and change without a restart
+	// (gate.Gate.SourceLimits).
+	SourceLimits func() (mcp, ui []netip.Prefix)
 	// TrustedProxyHops: see config.Server.TrustedProxyHops. With N >= 1 the
 	// client address every user of ratelimit.RemoteAddr sees (limiters, source
 	// restrictions, audit) is the N-th entry from the right of X-Forwarded-For
@@ -80,7 +84,7 @@ func New(o Options) http.Handler {
 	if uiWrite <= 0 {
 		uiWrite = UIWriteTimeout
 	}
-	mcpSide := sourceFilter(o.MCPAllowedSources, withoutCookies(o.MCP))
+	mcpSide := sourceFilter(o.limits(true), withoutCookies(o.MCP))
 
 	mux := http.NewServeMux()
 	// Health probe of the platform: exempt from the proxy middleware and the
@@ -93,7 +97,7 @@ func New(o Options) http.Handler {
 	mux.Handle(config.MCPPath, mcpBounded)
 	mux.Handle(entra.WellKnownPath, mcpBounded)
 	mux.Handle(entra.WellKnownPath+config.MCPPath, mcpBounded)
-	mux.Handle(config.UIPrefix+"/", writeDeadline(uiWrite, sourceFilter(o.UIAllowedSources, o.UI)))
+	mux.Handle(config.UIPrefix+"/", writeDeadline(uiWrite, sourceFilter(o.limits(false), o.UI)))
 	mux.Handle("/", writeDeadline(OtherWriteTimeout, http.HandlerFunc(root)))
 	return trustedProxy(o.TrustedProxyHops, mux)
 }
@@ -168,15 +172,36 @@ func withoutCookies(next http.Handler) http.Handler {
 	})
 }
 
-// sourceFilter lets only connections from allowed ranges through; an empty
-// list allows every source.
-func sourceFilter(allowed []netip.Prefix, next http.Handler) http.Handler {
-	if len(allowed) == 0 {
-		return next
+// limits returns the source restriction of the MCP side (mcp) or the UI.
+func (o Options) limits(mcp bool) func() []netip.Prefix {
+	if o.SourceLimits != nil {
+		f := o.SourceLimits
+		return func() []netip.Prefix {
+			m, u := f()
+			if mcp {
+				return m
+			}
+			return u
+		}
 	}
+	fixed := o.UIAllowedSources
+	if mcp {
+		fixed = o.MCPAllowedSources
+	}
+	return func() []netip.Prefix { return fixed }
+}
+
+// sourceFilter lets only connections from allowed ranges through; an empty
+// list allows every source. allowed is asked on every request.
+func sourceFilter(allowed func() []netip.Prefix, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		list := allowed()
+		if len(list) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if ip, ok := ratelimit.RemoteAddr(r); ok {
-			for _, p := range allowed {
+			for _, p := range list {
 				if p.Contains(ip) {
 					next.ServeHTTP(w, r)
 					return

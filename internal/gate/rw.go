@@ -16,7 +16,6 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/exec/httpexec"
 	"github.com/jetsoft-cz/agent-gate/internal/exec/sshexec"
-	"github.com/jetsoft-cz/agent-gate/internal/passkey"
 	"github.com/jetsoft-cz/agent-gate/internal/vault"
 )
 
@@ -493,23 +492,16 @@ func (g *Gate) flagSecret(p access.Principal, r *approval.Request) {
 	}
 }
 
-// Approve starts a pending request of p whose content hash matches what p
-// saw. Only the requester approves (an administrator gets forbidden, anybody
-// else not_found), with rw on every target of the request at this moment and
-// a live activation for each. Where the configuration requires a passkey for
-// any target of the request, Approve refuses (passkey_required): use
-// ApproveWithPasskey. Execution runs in the background and checks rights and
-// activation again before every step; done is closed when it ends.
-func (g *Gate) Approve(ctx context.Context, p access.Principal, id, hash string) (done <-chan struct{}, err error) {
-	return g.ApproveWithPasskey(ctx, p, id, hash, nil)
-}
-
-// ApproveWithPasskey is Approve with the material of a passkey ceremony
-// (BeginPasskeyApproval). Whether a passkey is needed is decided here from
-// the configuration, never by the caller; if it is, the assertion is
-// verified against the stored request's id and hash and p, after every
-// other check and before the request leaves pending (passkeys.go). Where no
-// passkey is needed, proof is ignored.
+// ApproveWithPasskey starts a pending request of p whose content hash
+// matches what p saw. Only the requester approves (an administrator gets
+// forbidden, anybody else not_found), with rw on every target of the
+// request at this moment and a live activation for each, and always with
+// the material of a passkey ceremony (BeginPasskeyApproval): the assertion
+// is verified against the stored request's id and hash and p, after every
+// other check and before the request leaves pending (passkeys.go). There is
+// no approval without a passkey (0006 removed [approval] passkey = "off").
+// Execution runs in the background and checks rights and activation again
+// before every step; done is closed when it ends.
 func (g *Gate) ApproveWithPasskey(ctx context.Context, p access.Principal, id, hash string, proof *PasskeyProof) (done <-chan struct{}, err error) {
 	done, target, err := g.approve(ctx, p, id, hash, proof)
 	if err != nil && err != errSecretInRequest { // that one is audited once per request by MayApprove
@@ -543,6 +535,9 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 	if err != nil {
 		return nil, target, err
 	}
+	if err := g.policyRefusal(); err != nil {
+		return nil, r.Target, err
+	}
 	// the definitions approved are those in effect now: hold them until the
 	// approval is recorded and note their revisions for executeAt
 	g.defMu.RLock()
@@ -552,16 +547,12 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 	if err := g.MayApprove(p, r); err != nil {
 		return nil, r.Target, err
 	}
-	var use *passkey.CredentialUse
-	if g.conf().PasskeyRequired(r.Targets()...) {
-		if r.State != approval.Pending {
-			return nil, r.Target, errf(CodeNotPending, "request %s is no longer pending", Clip(id))
-		}
-		u, err := g.verifyPasskey(ctx, p, r, proof)
-		if err != nil {
-			return nil, r.Target, err
-		}
-		use = &u
+	if r.State != approval.Pending {
+		return nil, r.Target, errf(CodeNotPending, "request %s is no longer pending", Clip(id))
+	}
+	use, err := g.verifyPasskey(ctx, p, r, proof)
+	if err != nil {
+		return nil, r.Target, err
 	}
 	r, err = g.Queue.Approve(id, hash, approval.Person{OID: p.OID, Name: p.Name})
 	switch {
@@ -574,9 +565,7 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 	}
 	unlock()
 	e := audit.Event{Type: audit.TypeRWDecision, Target: r.Target, Request: r.ID, Code: "approved"}
-	if use != nil {
-		e.Message = fmt.Sprintf("with passkey %q (credential %s)", use.Label, shortID(use.CredentialID))
-	}
+	e.Message = fmt.Sprintf("with passkey %q (credential %s)", use.Label, shortID(use.CredentialID))
 	g.record(ctx, p, e)
 
 	ch := make(chan struct{})

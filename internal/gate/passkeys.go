@@ -192,14 +192,13 @@ func passkeyDetail(err error) string {
 	return ""
 }
 
-// PasskeyNeeded reports, for display, whether approving r needs a passkey
-// and, if it does, whether p can provide one: a CodePasskeyRequired error if
-// p has none registered, CodePasskeyUnavailable if the store cannot be used.
-// Approve decides again by itself.
+// PasskeyNeeded reports, for display, whether p can approve r with a
+// passkey: approving always needs one (0006: there is no way to turn it
+// off). It is a CodePasskeyRequired error if p has none registered,
+// CodePasskeyUnavailable if the store cannot be used. The first result is
+// always true (kept for the callers' display logic). ApproveWithPasskey
+// decides again by itself.
 func (g *Gate) PasskeyNeeded(p access.Principal, r *approval.Request) (bool, error) {
-	if !g.conf().PasskeyRequired(r.Targets()...) {
-		return false, nil
-	}
 	svc, err := g.passkeyService()
 	if err != nil {
 		return true, errPasskeyUnavailable(err)
@@ -255,9 +254,6 @@ func (g *Gate) beginPasskeyApproval(p access.Principal, id string) (options, pen
 	}
 	if r.State != approval.Pending {
 		return nil, nil, target, errf(CodeNotPending, "request %s is no longer pending", Clip(id))
-	}
-	if !g.conf().PasskeyRequired(r.Targets()...) {
-		return nil, nil, target, errf(CodeBadRequest, "approving this request does not need a passkey")
 	}
 	svc, err := g.passkeyService()
 	if err != nil {

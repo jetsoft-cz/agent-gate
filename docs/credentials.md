@@ -44,6 +44,12 @@ The gate masks the secret – and for `basic` / `digest` also the combined `user
 Targets defined in the config file are reviewed in git, so the URI / username / read-only binding is not enforced for
 them; filling the metadata anyway costs nothing and keeps a record usable from a UI target.
 
+> **Changed 2026-12-17** ([0006](enhancements/0006-hosted-gate-and-runners.md) §12): there are no targets from a
+> config file any more – every target is part of the stored policy, so the binding above applies to **every** target
+> and every record needs its URI (and, for ssh, its username). A target with `tls_fingerprint` additionally needs a line
+> `agent-gate:tls-fingerprint <sha256 hex>` with the same fingerprint in the record's description; a GitHub App's
+> `api_base` host must match the record's URI.
+
 ## Not supported
 
 - Passphrase-protected ssh keys (the gate has no one to ask for the passphrase).

@@ -3,8 +3,11 @@ package gate
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +33,9 @@ type fakeSource struct {
 	panics bool                      // Fetch panics
 	delay  time.Duration             // how long a login takes
 	meta   map[string]vault.Resource // URI, username, description by resource name (Value ignored)
+	// auto, if set, gives the metadata of a resource meta has no entry for:
+	// what the configuration in effect needs (recordsFor).
+	auto func() map[string]vault.Resource
 }
 
 // FetchResources is Fetch with the metadata of meta (vault.MetaSource).
@@ -38,11 +44,18 @@ func (f *fakeSource) FetchResources(ctx context.Context, otp string) (map[string
 	if err != nil {
 		return nil, err
 	}
+	var auto map[string]vault.Resource
+	if f.auto != nil {
+		auto = f.auto()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := map[string]vault.Resource{}
 	for k, v := range raw {
-		r := f.meta[k]
+		r, ok := f.meta[k]
+		if !ok && auto != nil {
+			r = auto[k]
+		}
 		r.Value = v
 		out[k] = r
 	}
@@ -82,7 +95,6 @@ tls_cert = "/etc/agent-gate/tls.crt"
 tls_key = "/etc/agent-gate/tls.key"
 state_dir = "/var/lib/agent-gate"
 audit_dir = "/var/log/agent-gate"
-ui_targets = true
 
 [entra]
 tenant_id = "11111111-2222-3333-4444-555555555555"
@@ -206,6 +218,7 @@ func newEnvWith(t *testing.T, base, extra string) *env {
 	v.SetClock(c.now)
 	g := New(cfg, v, access.NewDecider(store, targets))
 	g.Timeout = 2 * time.Second
+	src.auto = func() map[string]vault.Resource { return recordsFor(g.conf()) }
 	return &env{g: g, src: src, store: store, clock: c}
 }
 
@@ -449,4 +462,47 @@ func (g *Gate) execute(ctx context.Context, p access.Principal, r *approval.Requ
 	revs := g.revisionsLocked(r.Targets())
 	g.defMu.RUnlock()
 	g.executeAt(ctx, p, r, revs)
+}
+
+// recordsFor is the metadata of records that allow every credential of cfg
+// where its targets use it (the first target wins where several use one
+// credential differently): the URI of the target's address, the access's
+// user, the read-only mark and the pinned certificate.
+func recordsFor(cfg *config.Config) map[string]vault.Resource {
+	out := map[string]vault.Resource{}
+	for _, name := range sortedKeys(cfg.Targets) {
+		t := cfg.Targets[name]
+		for _, a := range []*config.Access{t.RO, t.RW} {
+			if a == nil || a.Credential == "" {
+				continue
+			}
+			r := vault.Resource{Description: config.ReadOnlyMarker}
+			if t.TLSFingerprint != "" {
+				r.Description += "\n" + config.PinMarker + " " + config.NormalizePin(t.TLSFingerprint)
+			}
+			switch t.Kind {
+			case "ssh":
+				port := t.Port
+				if port == 0 {
+					port = 22
+				}
+				r.URI, r.Username = fmt.Sprintf("ssh://%s:%d", t.Host, port), a.User
+			default:
+				r.URI = t.BaseURL
+				if u, err := url.Parse(t.BaseURL); err == nil && t.TLSServerName != "" {
+					u.Host = t.TLSServerName
+					if p := u.Port(); p != "" {
+						u.Host = net.JoinHostPort(t.TLSServerName, p)
+					}
+					r.URI = u.String()
+				}
+			}
+			for _, kind := range []string{"token:", "ssh:", "key:"} {
+				if _, ok := out[kind+a.Credential]; !ok {
+					out[kind+a.Credential] = r
+				}
+			}
+		}
+	}
+	return out
 }

@@ -142,7 +142,7 @@ func TestPutInlineSecret(t *testing.T) {
 	if err := e.g.MayApprove(deployer, r); err != errSecretInRequest {
 		t.Fatalf("own credential in inline content: %v", err)
 	}
-	if _, err := e.g.Approve(context.Background(), deployer, r.ID, r.Hash); err != errSecretInRequest {
+	if _, err := approveT(t, e.g, context.Background(), deployer, r.ID, r.Hash); err != errSecretInRequest {
 		t.Fatalf("approve: %v", err)
 	}
 	if e.fs.count("write") != 0 {

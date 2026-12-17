@@ -1,13 +1,23 @@
 // Package config loads and validates the agent-gate configuration (TOML,
 // schema version 2).
 //
+// Since 0006 the configuration has two parts (policy.go):
+//
+//   - bootstrap: what the gate needs to start – its public URL, Entra, the
+//     listen address, TLS, trusted proxy hops, the state and audit
+//     directories. It comes from the environment (env.go), optionally from a
+//     file holding only these settings (LoadBootstrap).
+//   - policy: everything else – allowlists, rw filters, sources, targets,
+//     unlock times, audit forwarding, source restrictions, the Passbolt
+//     connection and role → target assignments. It is stored in the state
+//     directory, edited by administrators in the UI and sealed (gate
+//     package). This package keeps the one schema and the one set of rules
+//     for it: the stored items are TOML bodies of the same tables, validated
+//     together with Validate.
+//
 // The configuration contains no secrets: targets refer to credential names
-// that are resolved from the gate's Passbolt folder after an activation, and
-// the sealed Passbolt key is a systemd credential referred to by name (the UI
-// sign-in is a public client and needs no Entra client secret). Who may use
-// which target is not in this file either: assignments (permission role →
-// target → ro|rw) live in assignments.json in the state directory
-// (internal/access).
+// that are resolved from the gate's secret store after an activation (the UI
+// sign-in is a public client and needs no Entra client secret).
 package config
 
 import (
@@ -52,19 +62,16 @@ const (
 	ModeHTTPTrusted  = "http-trusted"
 )
 
-// Passkey settings of [approval] passkey and targets.*.approval_passkey.
-const (
-	PasskeyOff      = "off"
-	PasskeyRequired = "required"
-)
-
 type Config struct {
-	Version    int                        `toml:"version"`
-	Server     Server                     `toml:"server"`
-	Entra      Entra                      `toml:"entra"`
-	Passbolt   Passbolt                   `toml:"passbolt"`
-	Vault      Vault                      `toml:"vault"`
-	Unlock     Unlock                     `toml:"unlock"`
+	Version  int      `toml:"version"`
+	Server   Server   `toml:"server"`
+	Entra    Entra    `toml:"entra"`
+	Passbolt Passbolt `toml:"passbolt"`
+	Vault    Vault    `toml:"vault"`
+	Unlock   Unlock   `toml:"unlock"`
+	// Approval is the former [approval] table; it is parsed only to refuse
+	// it (Validate) or to drop it with a note (ParseImport): approving a
+	// write always needs the approver's passkey since 0006.
 	Approval   Approval                   `toml:"approval"`
 	Audit      Audit                      `toml:"audit"`
 	Targets    map[string]Target          `toml:"targets"`
@@ -75,6 +82,10 @@ type Config struct {
 	// Sources are repositories from which put_file steps take file content
 	// (fetched by the gate through an http target's ro access).
 	Sources map[string]Source `toml:"sources"`
+	// Assignments are permission role → target → "ro" | "rw" | "rw:<filter>"
+	// (access.Grant). Only an imported or exported policy carries them
+	// (ParseImport, ExportTOML); the gate keeps them in assignments.json.
+	Assignments map[string]map[string]string `toml:"assignments"`
 
 	allowlists        map[string]*policy.Allowlist
 	rwFilters         map[string]*RWFilter
@@ -140,10 +151,9 @@ type Server struct {
 	// CIDRs (empty = any source). An exposed deployment sets it to the
 	// people's internal ranges.
 	UIAllowedSources []string `toml:"ui_allowed_sources"`
-	// UITargets lets administrators define targets on the settings page
-	// (<state_dir>/targets.json). Off by default: then targets come only
-	// from this file, the settings page shows them read-only and an existing
-	// targets.json is ignored (not loaded, not changed).
+	// UITargets was the switch of targets defined in the UI (0002). Since
+	// 0006 every target is defined on the settings page; it is parsed only to
+	// refuse it with a clear message.
 	UITargets bool `toml:"ui_targets"`
 }
 
@@ -160,11 +170,11 @@ type Entra struct {
 // that store (agent-gate secrets passbolt-key), not part of the
 // configuration.
 type Passbolt struct {
-	URL      string `toml:"url"`
-	FolderID string `toml:"folder_id"`
+	URL      string `toml:"url,omitempty"`
+	FolderID string `toml:"folder_id,omitempty"`
 	// Credential was the systemd-creds name of the sealed Passbolt key; it is
 	// still parsed only to refuse it with a clear message.
-	Credential string `toml:"credential"`
+	Credential string `toml:"credential,omitempty"`
 }
 
 // Vault was the choice of where the gate's secrets are kept (0004). Since
@@ -181,12 +191,13 @@ type Vault struct {
 func (c *Config) PassboltEnabled() bool { return c.Passbolt.URL != "" || c.Passbolt.FolderID != "" }
 
 type Unlock struct {
-	DefaultTTL Duration `toml:"default_ttl"`
-	MaxTTL     Duration `toml:"max_ttl"` // default and hard cap: MaxTTL
+	DefaultTTL Duration `toml:"default_ttl,omitempty"`
+	MaxTTL     Duration `toml:"max_ttl,omitempty"` // default and hard cap: MaxTTL
 }
 
+// Approval is the former [approval] table (see Config.Approval).
 type Approval struct {
-	Passkey string `toml:"passkey"` // off (default) | required
+	Passkey string `toml:"passkey"`
 }
 
 // Audit configures forwarding of the audit log to a remote syslog receiver
@@ -195,50 +206,48 @@ type Approval struct {
 type Audit struct {
 	// Forward is syslog+tls://host:port, syslog+tcp://host:port or
 	// syslog+udp://host:port; empty = no forwarding.
-	Forward string `toml:"forward"`
+	Forward string `toml:"forward,omitempty"`
 	// ForwardCA is an optional PEM CA bundle to verify the receiver's
 	// certificate (syslog+tls only; default: the system roots).
-	ForwardCA string `toml:"forward_ca"`
+	ForwardCA string `toml:"forward_ca,omitempty"`
 }
 
 type Target struct {
-	Kind           string `toml:"kind"` // ssh | http
-	Description    string `toml:"description"`
-	Host           string `toml:"host"`
-	Port           int    `toml:"port"`
-	HostKey        string `toml:"host_key"`
-	BaseURL        string `toml:"base_url"`
-	AllowPlainHTTP bool   `toml:"allow_plain_http"`
-	TLSFingerprint string `toml:"tls_fingerprint"`
+	Kind           string `toml:"kind,omitempty"` // ssh | http
+	Description    string `toml:"description,omitempty"`
+	Host           string `toml:"host,omitempty"`
+	Port           int    `toml:"port,omitzero"`
+	HostKey        string `toml:"host_key,omitempty"`
+	BaseURL        string `toml:"base_url,omitempty"`
+	AllowPlainHTTP bool   `toml:"allow_plain_http,omitempty"`
+	TLSFingerprint string `toml:"tls_fingerprint,omitempty"`
 	// TLSServerName (https only) is the name sent in SNI and verified in the
 	// certificate instead of the host of BaseURL – for a target reached by IP
 	// whose certificate names only a DNS name. CA verification stays on.
-	TLSServerName string `toml:"tls_server_name"`
+	TLSServerName string `toml:"tls_server_name,omitempty"`
 	// TLSLegacyRSA (https only) also offers the TLS 1.2 RSA key exchange
 	// suites Go no longer offers by default – for old devices (IP cameras)
 	// that know nothing else. No forward secrecy; certificate checks unchanged.
-	TLSLegacyRSA bool    `toml:"tls_legacy_rsa"`
-	RO           *Access `toml:"ro"`
-	RW           *Access `toml:"rw"`
+	TLSLegacyRSA bool    `toml:"tls_legacy_rsa,omitempty"`
+	RO           *Access `toml:"ro,omitempty"`
+	RW           *Access `toml:"rw,omitempty"`
 	// UnlockTTL optionally shortens (or, up to max_ttl, lengthens) how long a
 	// person's activation opens this target; 0 = [unlock] default_ttl.
-	UnlockTTL Duration `toml:"unlock_ttl"`
-	// ApprovalPasskey overrides [approval] passkey for this target; "" = inherit.
-	ApprovalPasskey string `toml:"approval_passkey"`
+	UnlockTTL Duration `toml:"unlock_ttl,omitempty"`
+	// ApprovalPasskey is the former per-target override of [approval]
+	// passkey; parsed only to refuse it (Validate) or to drop it with a note
+	// (ParseImport).
+	ApprovalPasskey string `toml:"approval_passkey,omitempty"`
 	// AgentNotes is free text written by the operator for agents (e.g. "Home
 	// Assistant REST API; states are under /api/states"), shown verbatim –
 	// labelled as operator notes – in the target sheet of gate_help to the
 	// people who can see the target. One paragraph of printable characters,
 	// at most MaxAgentNotes bytes. It must not contain secrets.
-	AgentNotes string `toml:"agent_notes"`
+	AgentNotes string `toml:"agent_notes,omitempty"`
 	// Put allows put_file steps on this target (ssh targets with rw only):
 	// from which sources, into which directories, what is never written, and
 	// the mode of new files. nil = put_file is refused.
-	Put *Put `toml:"put"`
-
-	// Origin is where the target is defined: OriginConfig (the configuration
-	// file) or OriginUI (the administrators' settings page, uitargets.go).
-	Origin string `toml:"-"`
+	Put *Put `toml:"put,omitempty"`
 }
 
 // Source is one [sources.<name>] table: a repository whose files may be
@@ -246,15 +255,15 @@ type Target struct {
 // commit, through the ro access of Target (an http target serving the
 // provider's API).
 type Source struct {
-	Description string `toml:"description"`
+	Description string `toml:"description,omitempty"`
 	// Provider is the API shape of Target: only "github" (the GitHub REST
 	// API) is supported; empty means "github".
-	Provider string `toml:"provider"`
-	Target   string `toml:"target"`
-	Repo     string `toml:"repo"` // "owner/name"
+	Provider string `toml:"provider,omitempty"`
+	Target   string `toml:"target,omitempty"`
+	Repo     string `toml:"repo,omitempty"` // "owner/name"
 	// Paths are the repository paths (globs, relative) that may be deployed
 	// from this source; required.
-	Paths []string `toml:"paths"`
+	Paths []string `toml:"paths,omitempty"`
 }
 
 // ProviderGitHub is the only source provider.
@@ -262,17 +271,17 @@ const ProviderGitHub = "github"
 
 // Put is a target's [targets.<name>.put] table.
 type Put struct {
-	Sources []string `toml:"sources"` // names of [sources.*] that may be deployed here
+	Sources []string `toml:"sources,omitempty"` // names of [sources.*] that may be deployed here
 	// Inline allows put_file steps that carry the content in the request
 	// itself (no source): the gate reads the current file from the target and
 	// the human approves the difference, as for a file from git – only the
 	// provenance of the content is not checked.
-	Inline    bool     `toml:"inline"`
-	Roots     []string `toml:"roots"`      // dest must be inside one of these directories
-	DenyPaths []string `toml:"deny_paths"` // dest globs never writable this way
+	Inline    bool     `toml:"inline,omitempty"`
+	Roots     []string `toml:"roots,omitempty"`      // dest must be inside one of these directories
+	DenyPaths []string `toml:"deny_paths,omitempty"` // dest globs never writable this way
 	// Mode is the mode of NEW files ("0644" when empty); an existing file
 	// keeps its mode.
-	Mode string `toml:"mode"`
+	Mode string `toml:"mode,omitempty"`
 }
 
 // DefaultPutMode is the mode of new files when put.mode is not set.
@@ -327,38 +336,38 @@ func CheckAgentNotes(s string) error {
 }
 
 type Access struct {
-	Mode       string `toml:"mode"` // ro only
-	User       string `toml:"user"`
-	Credential string `toml:"credential"`
-	Allowlist  string `toml:"allowlist"`
-	Prefix     string `toml:"prefix"`
+	Mode       string `toml:"mode,omitempty"` // ro only
+	User       string `toml:"user,omitempty"`
+	Credential string `toml:"credential,omitempty"`
+	Allowlist  string `toml:"allowlist,omitempty"`
+	Prefix     string `toml:"prefix,omitempty"`
 	// Auth is how an http target is authenticated: a static credential from
 	// the vault ("token:<credential>") sent as bearer | basic | digest |
 	// header:<Name>, or a minted token (AuthEntra, AuthGitHubApp) obtained
 	// with the PEM key "key:<credential>" and sent as a bearer token.
-	Auth        string   `toml:"auth"`
-	ExtraRoutes []string `toml:"extra_routes"`
+	Auth        string   `toml:"auth,omitempty"`
+	ExtraRoutes []string `toml:"extra_routes,omitempty"`
 	// DenyRoutes (http-get ro only) are refused before GET/HEAD and
 	// extra_routes are allowed: "METHOD /path" like extra_routes, and the
 	// method may be "*" (any method) – policy.RouteDenied.
-	DenyRoutes []string `toml:"deny_routes"`
-	Why        string   `toml:"why"`
+	DenyRoutes []string `toml:"deny_routes,omitempty"`
+	Why        string   `toml:"why,omitempty"`
 
 	// auth = "entra-client-credentials": a service principal authenticating
 	// with a certificate (the vault resource is the PEM bundle of its private
 	// key and certificate).
-	TenantID      string `toml:"tenant_id"`
-	ClientID      string `toml:"client_id"`
-	Scope         string `toml:"scope"`          // one resource scope ending in "/.default"
-	MintAuthority string `toml:"mint_authority"` // optional, https; default https://login.microsoftonline.com
+	TenantID      string `toml:"tenant_id,omitempty"`
+	ClientID      string `toml:"client_id,omitempty"`
+	Scope         string `toml:"scope,omitempty"`          // one resource scope ending in "/.default"
+	MintAuthority string `toml:"mint_authority,omitempty"` // optional, https; default https://login.microsoftonline.com
 
 	// auth = "github-app": installation tokens of a GitHub App (the vault
 	// resource is the App's private key) with exactly these permissions.
-	AppID          string            `toml:"app_id"`
-	InstallationID string            `toml:"installation_id"`
-	Permissions    map[string]string `toml:"permissions"`
-	Repositories   []string          `toml:"repositories"` // optional: restrict the token to these repositories
-	APIBase        string            `toml:"api_base"`     // optional, https; default https://api.github.com
+	AppID          string            `toml:"app_id,omitempty"`
+	InstallationID string            `toml:"installation_id,omitempty"`
+	Permissions    map[string]string `toml:"permissions,omitempty"`
+	Repositories   []string          `toml:"repositories,omitempty"` // optional: restrict the token to these repositories
+	APIBase        string            `toml:"api_base,omitempty"`     // optional, https; default https://api.github.com
 }
 
 // Auth values of an http access.
@@ -424,19 +433,19 @@ func (a *Access) gitHubFieldsSet() []string {
 // [allowlists.*] entry (the shell-free argv engine of ssh-allowlist) for ssh
 // targets.
 type RWFilterConfig struct {
-	Description  string   `toml:"description"`
-	HTTP         []string `toml:"http"`
-	SSHAllowlist string   `toml:"ssh_allowlist"`
+	Description  string   `toml:"description,omitempty"`
+	HTTP         []string `toml:"http,omitempty"`
+	SSHAllowlist string   `toml:"ssh_allowlist,omitempty"`
 	// SSHPrefix is prepended (followed by one space) to every ssh command
 	// admitted under this filter, at execution – like the prefix of an
 	// ssh-allowlist ro access (e.g. ". /etc/profile.d/homeassistant.sh;"
 	// for `ha` in the Home Assistant SSH add-on). From the configuration
 	// only, never from the agent; it is part of the stored, hashed request.
-	SSHPrefix string `toml:"ssh_prefix"`
+	SSHPrefix string `toml:"ssh_prefix,omitempty"`
 	// Put are destination globs ("/config/automations/**"): under this
 	// filter a put_file step is admitted only if its dest matches one. A
 	// filter without put admits no put_file step.
-	Put []string `toml:"put"`
+	Put []string `toml:"put,omitempty"`
 }
 
 // RWFilter is a validated rw filter.
@@ -454,24 +463,37 @@ type RWFilter struct {
 const maxFilterDescription = 200
 
 type AllowlistConfig struct {
-	DenyPaths []string              `toml:"deny_paths"`
-	Programs  map[string]RuleConfig `toml:"programs"`
+	DenyPaths []string              `toml:"deny_paths,omitempty"`
+	Programs  map[string]RuleConfig `toml:"programs,omitempty"`
 }
 
 type RuleConfig struct {
-	NoArgs         bool     `toml:"no_args"`
-	FirstArgIn     []string `toml:"first_arg_in"`
-	LastArgIn      []string `toml:"last_arg_in"`
-	DenyWords      []string `toml:"deny_words"`
-	DenyPrefixes   []string `toml:"deny_prefixes"`
-	DenyOptions    []string `toml:"deny_options"`
-	SingleDashLong bool     `toml:"single_dash_long"`
-	DenyShortFlags string   `toml:"deny_short_flags"`
-	ArgsPattern    string   `toml:"args_pattern"`
+	NoArgs         bool     `toml:"no_args,omitempty"`
+	FirstArgIn     []string `toml:"first_arg_in,omitempty"`
+	LastArgIn      []string `toml:"last_arg_in,omitempty"`
+	DenyWords      []string `toml:"deny_words,omitempty"`
+	DenyPrefixes   []string `toml:"deny_prefixes,omitempty"`
+	DenyOptions    []string `toml:"deny_options,omitempty"`
+	SingleDashLong bool     `toml:"single_dash_long,omitempty"`
+	DenyShortFlags string   `toml:"deny_short_flags,omitempty"`
+	ArgsPattern    string   `toml:"args_pattern,omitempty"`
 }
 
 // Duration is a time.Duration written as "8h", "30m" in TOML.
 type Duration struct{ time.Duration }
+
+// MarshalText writes the duration in the form UnmarshalText reads ("1h0m0s"
+// is written as "1h").
+func (d Duration) MarshalText() ([]byte, error) {
+	s := d.Duration.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return []byte(s), nil
+}
 
 func (d *Duration) UnmarshalText(b []byte) error {
 	v, err := time.ParseDuration(string(b))
@@ -482,7 +504,10 @@ func (d *Duration) UnmarshalText(b []byte) error {
 	return nil
 }
 
-// Load reads, decodes and validates a configuration file.
+// Load reads, decodes and validates a complete configuration file: bootstrap
+// and policy in one (tests, and the pre-0006 file form). The gate itself
+// starts from LoadBootstrap and keeps the policy in its state directory;
+// an existing file's policy is moved there with an import (ParseImport).
 func Load(path string) (*Config, error) { return LoadEnv(path, os.Getenv) }
 
 // LoadEnv is Load with the environment given by getenv (see ApplyEnv).
@@ -595,38 +620,6 @@ func (c *Config) PasskeyConfig() passkey.Config {
 	return passkey.Config{RPID: host, RPOrigin: c.Server.URL, RPName: PasskeyRPName}
 }
 
-// AnyPasskeyRequired reports whether any setting (global or a target) is
-// "required".
-func (c *Config) AnyPasskeyRequired() bool {
-	if c.Approval.Passkey == PasskeyRequired {
-		return true
-	}
-	for _, t := range c.Targets {
-		if t.ApprovalPasskey == PasskeyRequired {
-			return true
-		}
-	}
-	return false
-}
-
-// PasskeyRequired reports whether approving a request touching these targets
-// needs a passkey: per target, its approval_passkey wins over [approval]
-// passkey in both directions, and the strictest target decides (a request
-// touching several targets needs one if any of them does). Enforced by the
-// gate at approval (gate.Approve).
-func (c *Config) PasskeyRequired(targets ...string) bool {
-	for _, name := range targets {
-		v := c.Targets[name].ApprovalPasskey
-		if v == "" {
-			v = c.Approval.Passkey
-		}
-		if v == PasskeyRequired {
-			return true
-		}
-	}
-	return false
-}
-
 // EntraConfig returns the settings for internal/entra.
 func (c *Config) EntraConfig() entra.Config {
 	return entra.Config{
@@ -648,9 +641,23 @@ var (
 	reFolder  = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
 )
 
-// Validate checks the whole configuration and compiles the allowlists.
-// All problems are reported at once.
+// Validate checks the whole configuration – bootstrap and policy – and
+// compiles the allowlists. All problems are reported at once.
 func (c *Config) Validate() error {
+	errs := c.bootstrapErrors()
+	errs = append(errs, c.policyErrors()...)
+	return errors.Join(errs...)
+}
+
+// ValidateBootstrap checks the bootstrap part only (LoadBootstrap).
+func (c *Config) ValidateBootstrap() error { return errors.Join(c.bootstrapErrors()...) }
+
+// ValidatePolicy checks the policy part only and compiles it: what an
+// import or a stored policy holds, before it is combined with a gate's
+// bootstrap (ParseImport, WithItems).
+func (c *Config) ValidatePolicy() error { return errors.Join(c.policyErrors()...) }
+
+func (c *Config) bootstrapErrors() []error {
 	var errs []error
 	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 
@@ -667,7 +674,6 @@ func (c *Config) Validate() error {
 	if urlOK != nil {
 		add("server.url: %v (e.g. \"https://agent-gate.example.com\")", urlOK)
 	}
-	isAbs := func(p string) bool { return filepath.IsAbs(p) || strings.HasPrefix(p, "/") }
 	type namedPath struct{ name, path string }
 	paths := []namedPath{{"state_dir", s.StateDir}, {"audit_dir", s.AuditDir}}
 	switch s.TLS {
@@ -689,24 +695,9 @@ func (c *Config) Validate() error {
 	if s.TrustedProxyHops < 0 || s.TrustedProxyHops > MaxTrustedProxyHops {
 		add("server.trusted_proxy_hops must be between 0 and %d, got %d", MaxTrustedProxyHops, s.TrustedProxyHops)
 	}
-	parseSources := func(name string, list []string) []netip.Prefix {
-		var out []netip.Prefix
-		for _, src := range list {
-			p, err := netip.ParsePrefix(src)
-			if err != nil {
-				add("server.%s: %q is not a CIDR (e.g. \"160.79.104.0/21\")", name, src)
-				continue
-			}
-			if p != p.Masked() {
-				add("server.%s: %q has host bits set (did you mean %s?)", name, src, p.Masked())
-				continue
-			}
-			out = append(out, p)
-		}
-		return out
+	if s.UITargets {
+		add("server.ui_targets is no longer used: every target is defined on the settings page (0006) – remove it")
 	}
-	c.mcpAllowedSources = parseSources("mcp_allowed_sources", s.MCPAllowedSources)
-	c.uiAllowedSources = parseSources("ui_allowed_sources", s.UIAllowedSources)
 
 	// entra (the MCP URL is derived from server.url, checked above)
 	if c.Entra.MCPScope == "" {
@@ -723,7 +714,7 @@ func (c *Config) Validate() error {
 
 	// Secrets (0006 §5.5): the gate's own store is always there and opens
 	// with a person's passkey, so the gate must be a valid WebAuthn relying
-	// party. Passbolt is an optional additional source behind it.
+	// party.
 	if c.Vault.Backend != "" {
 		add("vault.backend is no longer used: the gate always keeps its secrets in its own store, unlocked with a passkey; [passbolt], if set, is an additional source behind the passkey – remove it")
 	}
@@ -735,6 +726,39 @@ func (c *Config) Validate() error {
 			add("the gate is unlocked with a passkey: %v", err)
 		}
 	}
+	return errs
+}
+
+func isAbs(p string) bool { return filepath.IsAbs(p) || strings.HasPrefix(p, "/") }
+
+// DefaultUnlockTTL is [unlock] default_ttl when the policy does not set it.
+const DefaultUnlockTTL = time.Hour
+
+func (c *Config) policyErrors() []error {
+	var errs []error
+	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+
+	// source restrictions
+	parseSources := func(name string, list []string) []netip.Prefix {
+		var out []netip.Prefix
+		for _, src := range list {
+			p, err := netip.ParsePrefix(src)
+			if err != nil {
+				add("server.%s: %q is not a CIDR (e.g. \"160.79.104.0/21\")", name, src)
+				continue
+			}
+			if p != p.Masked() {
+				add("server.%s: %q has host bits set (did you mean %s?)", name, src, p.Masked())
+				continue
+			}
+			out = append(out, p)
+		}
+		return out
+	}
+	c.mcpAllowedSources = parseSources("mcp_allowed_sources", c.Server.MCPAllowedSources)
+	c.uiAllowedSources = parseSources("ui_allowed_sources", c.Server.UIAllowedSources)
+
+	// Passbolt is an optional additional source behind the passkey.
 	if c.Passbolt.Credential != "" {
 		add("passbolt.credential is no longer used: the Passbolt account key is a record of the gate's secret store (agent-gate secrets passbolt-key), nothing is sealed – remove it")
 	}
@@ -755,18 +779,16 @@ func (c *Config) Validate() error {
 	if maxTTL < time.Minute || maxTTL > MaxTTL {
 		add("unlock.max_ttl must be between 1m and %s", MaxTTL)
 	}
+	if c.Unlock.DefaultTTL.Duration == 0 {
+		c.Unlock.DefaultTTL.Duration = min(DefaultUnlockTTL, maxTTL)
+	}
 	if d := c.Unlock.DefaultTTL.Duration; d < time.Minute || d > maxTTL {
-		add("unlock.default_ttl is required, between 1m and max_ttl (%s)", maxTTL)
+		add("unlock.default_ttl must be between 1m and max_ttl (%s)", maxTTL)
 	}
 
-	// approval
-	switch c.Approval.Passkey {
-	case "":
-		c.Approval.Passkey = PasskeyOff
-	case PasskeyOff:
-	case PasskeyRequired:
-	default:
-		add("approval.passkey must be %q or %q, got %q", PasskeyOff, PasskeyRequired, c.Approval.Passkey)
+	// approval: always with the approver's passkey (0006)
+	if c.Approval.Passkey != "" {
+		add("approval.passkey is no longer used: approving a write always needs the approver's passkey (0006) – remove it")
 	}
 
 	// audit forwarding
@@ -803,10 +825,7 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	// targets
-	if len(c.Targets) == 0 {
-		add("at least one target is required")
-	}
+	// targets (an empty policy is valid: a new gate has none)
 	for _, name := range sortedKeys(c.Targets) {
 		errs = append(errs, c.validateTarget(name, c.Targets[name], maxTTL)...)
 	}
@@ -821,15 +840,25 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	// passkeys: where any setting is "required", the RP ID (the host of
-	// server.url) must be usable by WebAuthn
-	if urlOK == nil && c.AnyPasskeyRequired() {
-		if err := c.PasskeyConfig().Validate(); err != nil {
-			add("approval passkey is required, but server.url cannot serve as the WebAuthn relying party: %v", strings.TrimPrefix(err.Error(), "invalid passkey argument: "))
+	// assignments (of an imported policy; the gate keeps them in
+	// assignments.json): names and values only – an assignment of a target
+	// that is not defined is kept and ignored, as in the file
+	for _, role := range sortedKeys(c.Assignments) {
+		if err := access.ValidateRole(role); err != nil {
+			add("assignments.%s: %v", role, err)
+			continue
+		}
+		for _, target := range sortedKeys(c.Assignments[role]) {
+			if err := access.ValidateTarget(target); err != nil {
+				add("assignments.%s.%s: %v", role, target, err)
+				continue
+			}
+			if _, err := access.ParseGrant(c.Assignments[role][target]); err != nil || c.Assignments[role][target] == "none" {
+				add("assignments.%s.%s: want \"ro\", \"rw\" or \"rw:<rw filter>\", got %q", role, target, c.Assignments[role][target])
+			}
 		}
 	}
-
-	return errors.Join(errs...)
+	return errs
 }
 
 func (c *Config) validateTarget(name string, t Target, maxTTL time.Duration) []error {
@@ -846,10 +875,8 @@ func (c *Config) validateTarget(name string, t Target, maxTTL time.Duration) []e
 	if d := t.UnlockTTL.Duration; d != 0 && (d < time.Minute || d > maxTTL) {
 		add("unlock_ttl must be between 1m and unlock.max_ttl (%s)", maxTTL)
 	}
-	switch t.ApprovalPasskey {
-	case "", PasskeyOff, PasskeyRequired:
-	default:
-		add("approval_passkey must be %q or %q, got %q", PasskeyOff, PasskeyRequired, t.ApprovalPasskey)
+	if t.ApprovalPasskey != "" {
+		add("approval_passkey is no longer used: approving a write always needs the approver's passkey (0006) – remove it")
 	}
 	if err := CheckAgentNotes(t.AgentNotes); err != nil {
 		add("%v", err)

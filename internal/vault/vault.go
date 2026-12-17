@@ -101,21 +101,35 @@ type MetaSource interface {
 // agent-gate:read-only") it does not count.
 const ReadOnlyMarker = config.ReadOnlyMarker
 
-// Meta is what a credential's Passbolt resource says about its use: where
-// it may be sent (URI), as which account (Username), and whether the person
-// who stored it declared it read-only (ReadOnlyMarker in the description).
+// Meta is what a credential's record says about its use: where it may be
+// sent (URI), as which account (Username), whether the person who stored it
+// declared it read-only (ReadOnlyMarker in the description), and which
+// certificate a target that pins one may present (config.PinMarker lines).
 // None of it is secret.
 type Meta struct {
 	URI      string
 	Username string
 	ReadOnly bool
+	Pins     []string // normalised SHA-256 fingerprints (config.NormalizePin)
 }
 
-var reReadOnly = regexp.MustCompile(`(?im)^[ \t]*agent-gate:[ \t]*read-only[ \t]*\r?$`)
+var (
+	reReadOnly = regexp.MustCompile(`(?im)^[ \t]*agent-gate:[ \t]*read-only[ \t]*\r?$`)
+	rePin      = regexp.MustCompile(`(?im)^[ \t]*agent-gate:[ \t]*tls-fingerprint[ \t]*[=:]?[ \t]*([0-9a-f:]{64,95})[ \t]*\r?$`)
+)
 
 // MetaOf derives the Meta of a resource.
 func MetaOf(r Resource) Meta {
-	return Meta{URI: strings.TrimSpace(r.URI), Username: strings.TrimSpace(r.Username), ReadOnly: reReadOnly.MatchString(r.Description)}
+	m := Meta{URI: strings.TrimSpace(r.URI), Username: strings.TrimSpace(r.Username), ReadOnly: reReadOnly.MatchString(r.Description)}
+	for _, s := range rePin.FindAllStringSubmatch(r.Description, -1) {
+		m.Pins = append(m.Pins, config.NormalizePin(s[1]))
+	}
+	return m
+}
+
+// Binding is m in the form config.CheckBinding takes.
+func (m Meta) Binding() config.Binding {
+	return config.Binding{URI: m.URI, Username: m.Username, ReadOnly: m.ReadOnly, Pins: m.Pins}
 }
 
 // Stages of an activation, reported to a Progress.

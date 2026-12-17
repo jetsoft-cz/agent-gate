@@ -1,7 +1,7 @@
 # 0006 – The gate as a hosted service: no VM, no TPM, everything in the UI, runners for private networks
 
 **Kind:** enhancement – a planned development of the tool, with the choices made along the way
-**Status:** agreed 2026-12-17 (decisions in §11); nothing implemented, nothing verified on a real App Service (§11)
+**Status:** agreed 2026-12-17 (decisions in §11); steps 1–3 of §10 implemented (step 3 without secret entry: §12), nothing verified on a real App Service (§11)
 **Builds on:** [design.md](../design.md) §2, §4, §12; [0001](0001-generalization.md) (invariants I1–I4, **amends I4**);
 [0002](0002-targets-in-ui.md) (UI targets, credential binding); [0004](0004-local-secret-store.md) (passkey store, **amends** its key hierarchy)
 **Decided by the owner (2026-12-17):** a runner is a tunnel only; a runner keeps its own list of allowed destinations;
@@ -119,8 +119,10 @@ folder as today. One unlock path for everybody (the passkey), Passbolt only adds
 ## 6. Everything in the UI
 
 Moves from the file to pages under `/admin/settings`: allowlists, rw filters, sources, targets of every kind
-(including those with minted credentials), unlock times, the approval policy, audit forwarding, source restrictions.
-A one-off **import** reads an existing `agent-gate.toml` on the first set-up.
+(including those with minted credentials), unlock times, audit forwarding, source restrictions, the Passbolt connection
+and the role → target assignments. The approval policy does not move: it is gone (approval always needs a passkey).
+An **import** reads an `agent-gate.toml` – on the first set-up, and again whenever wanted (it replaces the whole
+policy, as one change); an **export** gives the policy back in the same form.
 
 This ends I4 as written ("deployed by humans; nothing reachable by an agent can change it"). The replacement:
 
@@ -134,7 +136,8 @@ Three mechanisms carry it:
    passkey can change nothing.
 2. **Policy seal.** All policy files are covered by one MAC keyed from S. A change needs the
    administrator's activation (S is open) and rewrites the MAC. At every unlock the gate verifies it; on a mismatch
-   it serves nothing and says so. Without this, anybody who can write the storage account – a far larger circle than
+   it refuses every agent call (with a neutral message), keeps the UI reachable for the repair and says so there
+   (§12). Without this, anybody who can write the storage account – a far larger circle than
    the gate's administrators – can loosen an allowlist or add an assignment and nobody approves it.
 3. **Credential binding in the record** (§5.3), so that even a validly changed target cannot carry a credential to a
    host the credential was not entered for.
@@ -279,6 +282,8 @@ nothing without its owner's activation, never sees a secret, an address or a run
    runs as a container (targets still from an imported file).
 3. **Policy in the UI.** Pages for allowlists, rw filters, sources, all target kinds; import of a TOML; policy seal;
    passkey always required; secret entry and "generate key" in the UI; binding as associated data.
+   *(As built 2026-12-17, §12: everything but secret entry, "generate key" and binding as associated data, which
+   follow as a step of their own.)*
 4. **Runners.** Dialer interface in the executors, tunnel protocol, registration and approval, gate identity key, `via`, runner page,
    local destination list and log.
 5. **Passbolt behind the passkey** (§5.5).
@@ -288,7 +293,7 @@ Steps 1–2 give "runs anywhere" quickly; 3 gives "nothing from a file"; 4 gives
 
 ## 11. Decisions
 
-1. Policy seal (§6.2) – **decided 2026-12-17: yes.** It costs: policy changes only while the administrator is activated.
+1. Policy seal (§6, item 2) – **decided 2026-12-17: yes.** It costs: policy changes only while the administrator is activated.
 2. Gate identity key held in the store (§7.2) – **decided 2026-12-17: yes.** It costs: runners are usable only while somebody is
    activated, which is when they are needed anyway.
 3. Recovery offline with the CLI (§5.4), not in the hosted UI – **decided 2026-12-17: yes.**
@@ -299,3 +304,143 @@ Steps 1–2 give "runs anywhere" quickly; 3 gives "nothing from a file"; 4 gives
 
 Unverified: WebSocket lifetime and idle timeouts on App Service; atomic rename and file locking on `/home`; how often
 the platform restarts a single always-on instance; the forwarded-address header's exact form there.
+
+## 12. As built: policy in the UI (step 3, 2026-12-17)
+
+Code: `internal/gate/policy.go` (state, changes, rails), `internal/gate/seal.go` (seal, journal, files),
+`internal/config/policy.go` (items, import / export, bootstrap), `internal/config/binding.go` (credential binding),
+`internal/ui/settings.go` (pages). Tests: `internal/gate/policy_test.go`, `internal/ui/stored_test.go`,
+`internal/ui/assignments_test.go`, `cmd/agent-gate/bootstrap_test.go`.
+
+### 12.1 Bootstrap and policy
+
+The **bootstrap** is `[server]` (URL, listen, TLS, directories, trusted proxy hops) and `[entra]`, from the
+`AGENT_GATE_*` variables and an optional file. Everything else is **policy**. A bootstrap file that contains a policy
+section (`targets`, `allowlists`, `rw_filters`, `sources`, `unlock`, `audit`, `passbolt`, `assignments`, `approval`,
+`server.mcp_allowed_sources` / `ui_allowed_sources`) is **refused at start**, with the list of sections and the advice to
+import it – silently ignoring it would leave an operator believing a file policy is in effect. `agent-gate check-config
+<file>` checks a file as an import (bootstrap sections are reported as notes). An old `targets.json` is ignored with a
+warning in the start log; `assignments.json` of an earlier version is read as the stored assignments. A gate whose store
+was created before this step has no `policy.seal`: its first unlock reports a mismatch, and an administrator imports
+the policy (or reviews and re-seals what is there).
+
+Removed: `[approval]` (`passkey = "off" | "required"`), per-target `approval_passkey`, `[server] ui_targets`,
+`targets.json`, the `agent-gate assignments` command, `Gate.Approve`. The configuration refuses the removed keys with a
+message saying what replaced them. There is no minimum of one target: a new gate starts with an empty policy.
+
+### 12.2 Stored form
+
+Three files in the state directory, all written atomically (temporary file, fsync, rename, directory fsync), mode 0600:
+
+- `policy.json` – `{"version": 1, "items": {kind: {name: {"definition", "changed_at", "changed_by", "changed_by_oid"}}}}`.
+  Kinds: `settings` (one item, name `""`: `[server]` source restrictions, `[unlock]`, `[audit]`), `passbolt` (one
+  item), `allowlists`, `rw_filters`, `sources`, `targets`. A definition is the TOML body of the item's table, exactly
+  as the administrator wrote it; the whole set is validated together by the configuration's rules
+  (`config.WithItems`) against the bootstrap.
+- `assignments.json` – the role → target → right / rw filter map, the same format as before.
+- `policy.seal` – `{"version": 1, "revision": n, "mac": hex}`.
+
+### 12.3 A change
+
+Every change – one item (create, update, delete), one assignment, an import, a re-seal, a restore – is **prepared**:
+validated as part of the whole proposed policy, kept 15 minutes for the administrator who prepared it (at most 10 per
+person), shown on a page with a diff, and **confirmed** with a passkey. The gate checks on confirmation, not the UI:
+
+1. the person holds `agent-gate-admin`;
+2. the person has a live activation, and the gate holds the seal key (§12.4);
+3. a user-verified passkey assertion bound to `policy:<change id>` and the change's hash – SHA-256 over the complete
+   proposed `policy.json` and `assignments.json` (for a re-seal: over the files found on disk) – by the code of write
+   approvals; one use, the ceremony lives only in the server-side session;
+4. the policy revision is still the one the change was prepared against (otherwise `conflict`); the editor also carries
+   the hash of the item it showed;
+5. the rails, again: the policy as a whole is valid; nothing still referenced is removed (an allowlist used by a target
+   or an rw filter, an rw filter named by an assignment, a source used by a target's `put`, a target with assignments
+   or named by a source) – the refusal lists the references; `ui_allowed_sources` must still admit the administrator's
+   own address (otherwise the change would lock them out).
+
+Then the files and the seal are written (§12.4), the new configuration takes effect at once (an atomic pointer, the
+decider's catalogue, minters, Passbolt), pending writes on every target whose definition or anything it relies on
+(allowlist, put sources, rw filters) changed are rejected, and the revisions of those targets go up so an approved
+write never runs against another definition. One `policy` audit record per change: operation, item, old → new,
+revision, the passkey used. Refusals of a non-administrator, without an activation, or of the passkey are `denied`
+records (`policy_prepare`, `policy_apply`).
+
+An administrator without any target may unlock on a gate with a stored policy (with `default_ttl`), since a new gate has
+nothing assigned to anybody and every change needs an activation.
+
+### 12.4 Seal construction and write order
+
+    key = HKDF-SHA256(S, salt = none, info = "agent-gate policy seal v1")        (local.PolicySealKey)
+    mac = HMAC-SHA256(key, "agent-gate policy seal v1\n" || uint64be(revision)
+                           || for name in [assignments.json, policy.json]:
+                                uint32be(len(name)) || name
+                                || 0x00                                  (file missing)
+                                 | 0x01 || uint64be(len(bytes)) || bytes (file present))
+
+S exists only while the store is open: at its creation and inside an unlock. The gate derives the key there and keeps
+it in memory while anybody's activation is live (it is dropped when the last activation ends). Writing the files
+without a passkey therefore cannot produce a valid seal.
+
+Write order of a change: (1) `policy.journal` – the full new content of both files (base64), the new revision and its
+MAC, one atomic write; (2) each policy file, atomically (or removed); (3) `policy.seal`; (4) the journal is removed. At
+the next verification a journal whose MAC verifies is completed (steps 2–4) and logged as a warning; one that does not
+verify is ignored and reported. A crash therefore never leaves a pair that looks like tampering. Creating the store
+seals the empty policy at revision 0.
+
+### 12.5 Verification and the mismatch state
+
+States: **unverified** (after start, nobody has unlocked yet), **ok** (verified at an unlock, or written by the gate
+since), **mismatch**. The seal is verified inside every unlock, before the activation takes effect. Mismatch reasons:
+the seal is missing, the MAC does not verify (a byte changed, a file added or removed, the revision changed), or the
+revision is older than the one this process already had in effect.
+
+On a mismatch: every target call of an agent is refused with `unavailable` and a neutral message (nothing about the
+seal); approving a write is refused; the unlock itself succeeds (it opens only the store's records; Passbolt is not
+logged into); one `error` / `policy_seal` record is written per mismatch (not per unlock); the settings page and the
+seal page show a banner. The seal page shows a diff of the last verified policy (if this process still has it)
+against the files on disk, and offers: **re-seal** the files on disk (the change is bound to their content hash; the
+files are re-read at confirmation and must still be the same), **restore** the last verified policy, or **import**.
+Each is a change with the passkey, audited (`reseal` records say so loudly). Ordinary changes are refused while
+mismatched. The `Status` of a person (the dashboard) is not refused.
+
+### 12.6 What acts before the seal is verified
+
+Nothing is served to agents before an unlock. But three settings act from the start, read from the unverified files:
+`ui_allowed_sources`, `mcp_allowed_sources` and audit forwarding. A mismatch at the first unlock reverts them: the UI
+is open to every source (an administrator must reach it to repair; Entra and the passkey still guard it), MCP keeps
+its restriction and is refused by the gate anyway, forwarding stops. Passbolt is used only after verification.
+
+### 12.7 The former rules of UI targets
+
+0002 had rules for targets defined in the UI only, because file targets were "deployed by a human". With every target
+in the UI, the decisions are:
+
+- **Credential binding applies to every target** (`config.CheckBinding`): the record's URI must name the target's
+  address (http: scheme, host, port of `base_url`, or the `tls_server_name` host; ssh: `ssh://host[:port]`), an ssh
+  record's username must be the access's user, and trusted reads, `extra_routes` and an `ro.prefix` other than sourcing
+  a file under `/etc` need the record's `agent-gate:read-only` line.
+- **`tls_fingerprint` is allowed** when the record carries the same pin (`agent-gate:tls-fingerprint <sha256 hex>` in
+  its description). Before, it was refused for UI targets, since it disables the CA check for whatever host the
+  target names; the pin in the record ties it to the credential's owner instead.
+- **Minted credentials are allowed**; a GitHub App's `api_base` host must match the record's URI host.
+- **`approval_passkey`** is gone (approval always needs a passkey).
+- An ro access still may not name an allowlist that an rw filter uses as its `ssh_allowlist`.
+- Consequence: one record cannot serve two targets with different addresses or users; create one record each.
+
+### 12.8 Residuals and open points
+
+- **Rollback.** Whoever can write the directory can put back an *older* validly sealed state (files and seal, or a
+  journal, of an earlier revision). Within one process the gate notices the lower revision; after a restart nothing
+  remembers the latest revision, so it is accepted. Closing it needs a monotonic counter outside the directory (e.g.
+  the revision in the store's own sealed data, or an external append-only log); not done. The audit record of every
+  change (with its revision) is the check – another reason for forwarding (H11).
+- **`passkeys.json` is outside the seal.** Somebody who can write the directory can add a passkey for an
+  administrator's `oid`; to use it for a policy change they also need that administrator's Entra session and a live
+  activation (S). The same was true of write approvals before. Candidate for the seal later.
+- **Comments are not kept** across export / import (each definition is stored as written in the editor, but an
+  import takes the tables, not the comments between them).
+- **A stored policy that does not validate** any more (e.g. after an upgrade with a stricter rule) is not put into
+  effect: the gate runs with the bootstrap only and the settings page names the problem; an import or a change repairs it.
+- **Not built in this step:** entering secrets in the UI, "generate key", binding as associated data of the record
+  (§5.3); runners and `via` (§7); removing the VM documents (§10 step 6). The UI-side `Gate.SetAssignment` remains for a
+  gate without a stored policy (tests) and is refused on one with a stored policy.

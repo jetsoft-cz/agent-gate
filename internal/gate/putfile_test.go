@@ -146,7 +146,7 @@ func (e *putEnv) submit(t *testing.T, p access.Principal, target string, steps .
 // approveAndWait approves r as p and waits for the execution.
 func (e *putEnv) approveAndWait(t *testing.T, p access.Principal, r *approval.Request) *approval.Request {
 	t.Helper()
-	done, err := e.g.Approve(context.Background(), p, r.ID, r.Hash)
+	done, err := approveT(t, e.g, context.Background(), p, r.ID, r.Hash)
 	if err != nil {
 		t.Fatalf("approve: %v", err)
 	}
@@ -351,7 +351,7 @@ func TestPutAuthorization(t *testing.T) {
 		}
 		erin := access.Principal{OID: "oid-erin", Name: "Erin", Roles: deployer.Roles}
 		activate(t, e.g, erin)
-		if _, err := e.g.Approve(ctx, erin, r.ID, r.Hash); code(err) != CodeNotFound {
+		if _, err := approveT(t, e.g, ctx, erin, r.ID, r.Hash); code(err) != CodeNotFound {
 			t.Fatalf("%v", err)
 		}
 		if _, err := e.g.RWStatus(ctx, erin, r.ID, 0); code(err) != CodeNotFound {
@@ -368,13 +368,13 @@ func TestPutAuthorization(t *testing.T) {
 		}
 		// ro on the source's target is needed at approval
 		grant(t, e.g, "agent-gate-scope-deploy", "gh", access.Grant{})
-		if _, err := e.g.Approve(ctx, deployer, r.ID, r.Hash); code(err) != CodeNotFound || !strings.Contains(err.Error(), "can no longer read the source") {
+		if _, err := approveT(t, e.g, ctx, deployer, r.ID, r.Hash); code(err) != CodeNotFound || !strings.Contains(err.Error(), "can no longer read the source") {
 			t.Fatalf("%v", err)
 		}
 		grant(t, e.g, "agent-gate-scope-deploy", "gh", access.Grant{Right: access.RO})
 		// rw on the destination too
 		grant(t, e.g, "agent-gate-scope-deploy", "ha", access.Grant{Right: access.RO})
-		if _, err := e.g.Approve(ctx, deployer, r.ID, r.Hash); code(err) != CodeForbidden {
+		if _, err := approveT(t, e.g, ctx, deployer, r.ID, r.Hash); code(err) != CodeForbidden {
 			t.Fatalf("%v", err)
 		}
 		grant(t, e.g, "agent-gate-scope-deploy", "ha", access.Grant{Right: access.RW})
@@ -813,7 +813,7 @@ func TestPutConcurrentApprove(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			done, err := e.g.Approve(context.Background(), deployer, r.ID, r.Hash)
+			done, err := approveT(t, e.g, context.Background(), deployer, r.ID, r.Hash)
 			if err == nil {
 				mu.Lock()
 				oks++
@@ -1013,7 +1013,7 @@ func TestPutMaskingAndSecrets(t *testing.T) {
 	if err := e.g.MayApprove(deployer, r2); err != errSecretInRequest {
 		t.Fatalf("own credential in the new file: %v", err)
 	}
-	if _, err := e.g.Approve(context.Background(), deployer, r2.ID, r2.Hash); err != errSecretInRequest {
+	if _, err := approveT(t, e.g, context.Background(), deployer, r2.ID, r2.Hash); err != errSecretInRequest {
 		t.Fatalf("approve: %v", err)
 	}
 	if e.fs.count("write") != 0 {

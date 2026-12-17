@@ -90,6 +90,19 @@ type localVault struct {
 	salt []byte
 }
 
+// pb is the Passbolt source in effect (nil: the store alone).
+func (lv *localVault) pb() *vault.Passbolt {
+	lv.mu.Lock()
+	defer lv.mu.Unlock()
+	return lv.passbolt
+}
+
+func (lv *localVault) setPassbolt(p *vault.Passbolt) {
+	lv.mu.Lock()
+	defer lv.mu.Unlock()
+	lv.passbolt = p
+}
+
 // creationSalt returns the PRF salt the store will be created with.
 func (lv *localVault) creationSalt() []byte {
 	lv.mu.Lock()
@@ -119,7 +132,7 @@ func (g *Gate) SetPassbolt(p *vault.Passbolt) {
 	if g.lv == nil {
 		panic("gate: SetPassbolt before SetLocalVault")
 	}
-	g.lv.passbolt = p
+	g.lv.setPassbolt(p)
 }
 
 // VaultProof is the material of one vault ceremony: the pending blob (kept
@@ -309,7 +322,7 @@ func (g *Gate) beginVaultUnlock(p access.Principal) (options, pending []byte, er
 		return nil, nil, errf(CodeForbidden, "none of your passkeys is enrolled for unlocking – enrol one on %s", g.passkeyPage())
 	case len(only) == 0:
 		return nil, nil, errf(CodeForbidden, "your passkey is enrolled and waits for an administrator to grant it the secret store")
-	case g.lv.passbolt != nil && !hasRecord(info, vault.PassboltRecord):
+	case g.lv.pb() != nil && !hasRecord(info, vault.PassboltRecord):
 		// Said before the gesture, not after it and an OTP.
 		return nil, nil, errPassboltKey(fmt.Errorf("%w: there is no record %s", vault.ErrAccountKey, vault.PassboltRecord))
 	}
@@ -337,7 +350,7 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 	if err != nil {
 		return 0, err
 	}
-	pb := g.lv.passbolt
+	pb := g.lv.pb()
 	var fetchErr error
 	if pb != nil {
 		// The OTP's form and the limits first: a refused attempt opens
@@ -357,11 +370,24 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 	defer vault.Wipe(prf)
 	wasActive, _, _ := g.vault.Status(p.OID)
 	start := time.Now()
+	var sealKey []byte
 	n, fetchErr := g.vault.ActivateWith(ctx, p.OID, ttl, func(ctx context.Context) (map[string]vault.Resource, error) {
 		vault.Report(ctx, vault.StageOpen, 0, 0)
-		records, err := g.lv.store.Unlock(ctx, p.OID, credentialID, prf)
+		records, key, err := g.lv.store.UnlockSealed(ctx, p.OID, credentialID, prf)
 		if err != nil {
 			return nil, err
+		}
+		vault.Wipe(sealKey)
+		sealKey = key
+		// The policy is verified with the store's key before the activation
+		// takes effect (policy.go); the Passbolt connection is the verified
+		// policy's. On a mismatch Passbolt is not contacted.
+		pb := pb
+		if g.pol.dir != "" {
+			pb = nil
+			if g.verifyPolicy(ctx, key) {
+				pb = g.lv.pb()
+			}
 		}
 		if pb == nil {
 			vault.DropAccountKey(records)
@@ -369,6 +395,11 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 		}
 		return pb.Merge(ctx, records, otp) // consumes records, wipes them on an error
 	})
+	if fetchErr == nil && sealKey != nil {
+		g.pol.setKey(sealKey) // held while anybody is activated (dropped with the secrets)
+	} else {
+		vault.Wipe(sealKey)
+	}
 	detail := fmt.Sprintf(", with passkey %q (%s)", use.Label, shortID(use.CredentialID))
 	if pb != nil {
 		detail += " and an OTP of the Passbolt account"
@@ -480,11 +511,15 @@ func (g *Gate) finishVaultEnroll(ctx context.Context, p access.Principal, proof 
 	defer vault.Wipe(prf)
 	var out VaultEnrolled
 	if !exists {
-		rec, err := g.lv.store.Create(p.OID, credentialID, prf, salt, g.now())
+		rec, sealKey, err := g.lv.store.CreateSealed(p.OID, credentialID, prf, salt, g.now())
+		defer vault.Wipe(sealKey)
 		switch {
 		case err == nil:
 			defer vault.Wipe(rec)
 			out.Created, out.RecoveryKey = true, local.FormatRecoveryKey(rec)
+			if err := g.sealNewStore(sealKey); err != nil {
+				g.record(ctx, p, audit.Event{Type: audit.TypeError, Code: "policy_seal", Message: "sealing the empty policy of the new store failed: " + err.Error()})
+			}
 			if info, err := g.lv.store.Info(); err == nil {
 				out.StoreKey = local.Fingerprint(info.StoreKey)
 				out.Recovery = strings.Join(info.Recovery, ", ")
@@ -641,7 +676,7 @@ func (g *Gate) VaultAccess(p access.Principal) VaultAccess {
 	if g.lv == nil {
 		return VaultAccess{}
 	}
-	va := VaultAccess{Local: true, Passbolt: g.lv.passbolt != nil, Passkeys: map[string]string{}}
+	va := VaultAccess{Local: true, Passbolt: g.lv.pb() != nil, Passkeys: map[string]string{}}
 	if !access.MaySignIn(p) {
 		return va
 	}

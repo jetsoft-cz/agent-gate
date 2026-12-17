@@ -97,7 +97,6 @@ type Gate interface {
 	RWListAll(p access.Principal) ([]*approval.Request, error)
 	RWGet(p access.Principal, id string) (*approval.Request, error)
 	MayApprove(p access.Principal, r *approval.Request) error
-	Approve(ctx context.Context, p access.Principal, id, hash string) (<-chan struct{}, error)
 	ApproveWithPasskey(ctx context.Context, p access.Principal, id, hash string, proof *gate.PasskeyProof) (<-chan struct{}, error)
 	BeginPasskeyApproval(ctx context.Context, p access.Principal, id string) (options, pending []byte, err error)
 	PasskeyNeeded(p access.Principal, r *approval.Request) (bool, error)
@@ -105,19 +104,21 @@ type Gate interface {
 
 	Catalogue(p access.Principal) ([]gate.TargetDef, *gate.Assignments, error)
 	AuditForwardState(p access.Principal) (*audit.ForwardState, error)
-	SetAssignment(ctx context.Context, p access.Principal, role, target string, r, expect access.Right) (access.Change, error)
-	RemoveAssignment(ctx context.Context, p access.Principal, role, target string, expect access.Right) (access.Change, error)
-	SetAssignmentGrant(ctx context.Context, p access.Principal, role, target string, g, expect access.Grant) (access.Change, error)
-	RemoveAssignmentGrant(ctx context.Context, p access.Principal, role, target string, expect access.Grant) (access.Change, error)
 
-	// Targets defined in the UI (gate/targets.go).
-	UITargets(p access.Principal) ([]gate.UITarget, error)
-	UITargetsEnabled() bool
-	PrepareTargetChange(ctx context.Context, p access.Principal, name, definition, expect string, remove bool) (*gate.TargetChange, error)
-	TargetChangeGet(p access.Principal, id string) (*gate.TargetChange, error)
-	CancelTargetChange(p access.Principal, id string)
-	BeginTargetChange(ctx context.Context, p access.Principal, id string) (options, pending []byte, err error)
-	ApplyTargetChange(ctx context.Context, p access.Principal, id, hash string, proof *gate.PasskeyProof) error
+	// The policy (gate/policy.go): every change is prepared, reviewed and
+	// confirmed with the administrator's passkey.
+	Policy(p access.Principal) (*gate.PolicyView, error)
+	ExportPolicy(ctx context.Context, p access.Principal) (string, error)
+	SealReview(p access.Principal) (*gate.SealReview, error)
+	PreparePolicyItem(ctx context.Context, p access.Principal, src netip.Addr, kind, name, body, expect string, remove bool) (*gate.PolicyChange, error)
+	PrepareAssignment(ctx context.Context, p access.Principal, src netip.Addr, role, target string, gr, expect access.Grant) (*gate.PolicyChange, error)
+	PrepareImport(ctx context.Context, p access.Principal, src netip.Addr, data []byte) (*gate.PolicyChange, error)
+	PrepareReseal(ctx context.Context, p access.Principal, src netip.Addr) (*gate.PolicyChange, error)
+	PrepareRestore(ctx context.Context, p access.Principal, src netip.Addr) (*gate.PolicyChange, error)
+	PolicyChangeGet(p access.Principal, id string) (*gate.PolicyChange, error)
+	CancelPolicyChange(p access.Principal, id string)
+	BeginPolicyChange(ctx context.Context, p access.Principal, id string) (options, pending []byte, err error)
+	ApplyPolicyChange(ctx context.Context, p access.Principal, src netip.Addr, id, hash string, proof *gate.PasskeyProof) error
 	Mask(s string) string
 
 	PasskeysAvailable() error
@@ -297,13 +298,18 @@ func (s *Server) routes() []route {
 		{"GET " + path("/targets"), adminTargetsMoved},
 		{"POST " + path("/assignments/set"), s.withSession(s.assignmentSet)},
 		{"POST " + path("/assignments/remove"), s.withSession(s.assignmentRemove)},
-		{"GET " + path("/settings/targets/new"), s.withPage(s.targetNew)},
-		{"GET " + path("/settings/targets/edit/{name}"), s.withPage(s.targetEdit)},
-		{"POST " + path("/settings/targets/prepare"), s.withSession(s.targetPrepare)},
-		{"GET " + path("/settings/targets/change/{id}"), s.withPage(s.targetChange)},
-		{"POST " + path("/settings/targets/change/{id}/begin"), s.withSession(s.targetChangeBegin)},
-		{"POST " + path("/settings/targets/change/{id}/apply"), s.withSession(s.targetChangeApply)},
-		{"POST " + path("/settings/targets/change/{id}/cancel"), s.withSession(s.targetChangeCancel)},
+		{"GET " + path("/settings/edit"), s.withPage(s.itemEdit)},
+		{"POST " + path("/settings/prepare"), s.withSession(s.itemPrepare)},
+		{"GET " + path("/settings/import"), s.withPage(s.importPage)},
+		{"POST " + path("/settings/import"), s.withSessionLimit(importForm, s.importPrepare)},
+		{"GET " + path("/settings/export"), s.withPage(s.exportPolicy)},
+		{"GET " + path("/settings/seal"), s.withPage(s.sealPage)},
+		{"POST " + path("/settings/seal/reseal"), s.withSession(s.sealReseal)},
+		{"POST " + path("/settings/seal/restore"), s.withSession(s.sealRestore)},
+		{"GET " + path("/settings/change/{id}"), s.withPage(s.policyChange)},
+		{"POST " + path("/settings/change/{id}/begin"), s.withSession(s.policyChangeBegin)},
+		{"POST " + path("/settings/change/{id}/apply"), s.withSession(s.policyChangeApply)},
+		{"POST " + path("/settings/change/{id}/cancel"), s.withSession(s.policyChangeCancel)},
 		{"GET " + path("/passkeys"), s.withPage(s.passkeysPage)},
 		{"POST " + path("/passkeys/step-up"), s.withSession(s.passkeyStepUp)},
 		{"POST " + path("/passkeys/register/begin"), s.withSession(s.passkeyRegisterBegin)},
@@ -535,6 +541,15 @@ func (s *Server) withPage(h func(http.ResponseWriter, *http.Request, *session)) 
 // withSession requires a signed-in person, a matching CSRF token and, when
 // the browser sends one, a same-origin Origin header.
 func (s *Server) withSession(h func(http.ResponseWriter, *http.Request, *session)) http.HandlerFunc {
+	return s.withSessionLimit(maxForm, h)
+}
+
+// importForm bounds the body of an import (a whole agent-gate.toml, pasted
+// or uploaded, with the form's encoding).
+const importForm = 3 * config.MaxImport
+
+// withSessionLimit is withSession with another bound of the body.
+func (s *Server) withSessionLimit(limit int64, h func(http.ResponseWriter, *http.Request, *session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ss := s.currentSession(r)
 		if ss == nil {
@@ -546,7 +561,7 @@ func (s *Server) withSession(h func(http.ResponseWriter, *http.Request, *session
 			return
 		}
 		// the body is read only now, for a signed-in person, and bounded
-		r.Body = http.MaxBytesReader(w, r.Body, maxForm)
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		if subtle.ConstantTimeCompare([]byte(r.PostFormValue("csrf")), []byte(ss.csrf)) != 1 {
 			errorPage(w, http.StatusForbidden, "invalid form token – reload the page")
 			return

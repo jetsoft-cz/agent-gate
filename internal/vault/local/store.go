@@ -44,6 +44,8 @@ package local
 import (
 	"bytes"
 	"context"
+	"crypto/hkdf"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -461,38 +463,38 @@ func (s *Store) mutate(f func(d *fileDoc) error) error {
 // ErrExists if secrets.json is already there. The caller has verified the
 // assertion that came with prf and decides who may (the gate: an
 // administrator).
-func (s *Store) Create(oid string, credentialID, prf, prfSalt []byte, now time.Time) (recoveryPriv []byte, err error) {
+func (s *Store) CreateSealed(oid string, credentialID, prf, prfSalt []byte, now time.Time) (recoveryPriv, sealKey []byte, err error) {
 	if err := checkOID(oid); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(credentialID) == 0 || len(credentialID) > maxCredentialIDLen {
-		return nil, fmt.Errorf("%w: credential id", ErrInvalid)
+		return nil, nil, fmt.Errorf("%w: credential id", ErrInvalid)
 	}
 	if len(prfSalt) != KeySize {
-		return nil, fmt.Errorf("%w: the PRF salt must be %d bytes", ErrInvalid, KeySize)
+		return nil, nil, fmt.Errorf("%w: the PRF salt must be %d bytes", ErrInvalid, KeySize)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	unlock, err := s.lockFile()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer unlock()
 	if _, err := os.Stat(s.path); err == nil {
-		return nil, fmt.Errorf("%w: %s", ErrExists, s.path)
+		return nil, nil, fmt.Errorf("%w: %s", ErrExists, s.path)
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("%w: %v", ErrFileProblem, err)
+		return nil, nil, fmt.Errorf("%w: %v", ErrFileProblem, err)
 	}
 	entry, err := newEntry(oid, credentialID, prf, now)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	recoveryPriv, recoveryPub := keyPair()
 	sPriv, sPub := keyPair()
 	defer wipe(sPriv)
-	fail := func(err error) ([]byte, error) {
+	fail := func(err error) ([]byte, []byte, error) {
 		wipe(recoveryPriv)
-		return nil, err
+		return nil, nil, err
 	}
 	forRecovery, err := sealTo(recoveryPub, labelRecovery, sPriv)
 	if err != nil {
@@ -508,7 +510,7 @@ func (s *Store) Create(oid string, credentialID, prf, prfSalt []byte, now time.T
 	if err := s.write(d); err != nil {
 		return fail(err)
 	}
-	return recoveryPriv, nil
+	return recoveryPriv, PolicySealKey(sPriv), nil
 }
 
 // ── what the file says (no key needed) ──────────────────────────────────────
@@ -661,6 +663,10 @@ func checkStoreKey(d *fileDoc, sPriv []byte) error {
 // enrolled passkey fails here anyway (ErrWrongKey). The caller wipes the
 // values (vault.Wipe) – the vault does when it takes them.
 func (s *Store) Unlock(ctx context.Context, oid string, credentialID, prf []byte) (map[string]vault.Resource, error) {
+	return s.unlock(ctx, oid, credentialID, prf, nil)
+}
+
+func (s *Store) unlock(ctx context.Context, oid string, credentialID, prf []byte, withS func(sPriv []byte)) (map[string]vault.Resource, error) {
 	d, err := s.read()
 	if err != nil {
 		return nil, err
@@ -670,6 +676,9 @@ func (s *Store) Unlock(ctx context.Context, oid string, credentialID, prf []byte
 		return nil, err
 	}
 	defer wipe(sPriv)
+	if withS != nil {
+		withS(sPriv)
+	}
 	out := make(map[string]vault.Resource, len(d.Records))
 	fail := func(err error) (map[string]vault.Resource, error) {
 		for _, r := range out {
@@ -1005,4 +1014,42 @@ func (s *Store) RemoveRecord(name string) error {
 		delete(d.Records, name)
 		return nil
 	})
+}
+
+// Create is CreateSealed without the policy seal key.
+func (s *Store) Create(oid string, credentialID, prf, prfSalt []byte, now time.Time) (recoveryPriv []byte, err error) {
+	rec, seal, err := s.CreateSealed(oid, credentialID, prf, prfSalt, now)
+	wipe(seal)
+	return rec, err
+}
+
+// labelPolicySeal is the HKDF info of the policy seal key.
+const labelPolicySeal = "agent-gate policy seal v1"
+
+// PolicySealKey derives the key of the policy seal (0006 §6, the gate's
+// policy.seal) from the store key S:
+//
+//	HKDF-SHA256( ikm = S, salt = none, info = "agent-gate policy seal v1" )
+//
+// It exists only where S is open – at the store's creation and at an unlock
+// (CreateSealed, UnlockSealed) – and opens nothing: it only authenticates
+// the policy files. The caller wipes it.
+func PolicySealKey(sPriv []byte) []byte {
+	k, err := hkdf.Key(sha256.New, sPriv, nil, labelPolicySeal, KeySize)
+	if err != nil {
+		panic(err) // cannot happen: the length is fixed and small
+	}
+	return k
+}
+
+// UnlockSealed is Unlock that also returns the policy seal key derived from
+// S (PolicySealKey). The caller wipes the values and the key.
+func (s *Store) UnlockSealed(ctx context.Context, oid string, credentialID, prf []byte) (map[string]vault.Resource, []byte, error) {
+	var sealKey []byte
+	out, err := s.unlock(ctx, oid, credentialID, prf, func(sPriv []byte) { sealKey = PolicySealKey(sPriv) })
+	if err != nil {
+		wipe(sealKey)
+		return nil, nil, err
+	}
+	return out, sealKey, nil
 }

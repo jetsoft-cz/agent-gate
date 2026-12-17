@@ -41,7 +41,7 @@ func TestCheckBinding(t *testing.T) {
 		{"http trusted marked", web, webTrusted, true, "https://ha.example.net:8123", "", true, ""},
 		{"http default port explicit", Target{Kind: "http", BaseURL: "https://x.test"}, webRO, true, "https://x.test:443/", "", false, ""},
 	} {
-		err := CheckBinding(c.t, c.a, c.ro, c.uri, c.user, c.readOnly)
+		err := CheckBinding(c.t, c.a, c.ro, Binding{URI: c.uri, Username: c.user, ReadOnly: c.readOnly})
 		switch {
 		case c.wantErrSub == "" && err != nil:
 			t.Errorf("%s: %v", c.what, err)
@@ -102,7 +102,7 @@ func TestCheckBindingTLSAndRoutes(t *testing.T) {
 		{"extra routes unmarked", Target{Kind: "http", BaseURL: "https://x.test"}, routes, "https://x.test", false, "extra_routes"},
 		{"extra routes marked", Target{Kind: "http", BaseURL: "https://x.test"}, routes, "https://x.test", true, ""},
 	} {
-		err := CheckBinding(c.t, c.a, true, c.uri, "", c.readOnly)
+		err := CheckBinding(c.t, c.a, true, Binding{URI: c.uri, ReadOnly: c.readOnly})
 		switch {
 		case c.wantErrSub == "" && err != nil:
 			t.Errorf("%s: %v", c.what, err)
@@ -112,39 +112,52 @@ func TestCheckBindingTLSAndRoutes(t *testing.T) {
 	}
 }
 
-func TestUIOnlyRules(t *testing.T) {
-	base := func() Target {
-		return Target{Kind: "ssh", Host: "h", RO: &Access{Mode: ModeSSHAllowlist, User: "u", Credential: "c", Allowlist: "a"}}
+// The rules that were UI-only before 0006 are binding rules for every
+// target now: a prefix other than sourcing a file under /etc needs a record
+// marked read-only, a tls_fingerprint needs the record to name the same
+// pin, a GitHub App's record names the host its token requests go to.
+func TestCheckBindingFormerUIRules(t *testing.T) {
+	ssh := Target{Kind: "ssh", Host: "h"}
+	ro := func(prefix string) *Access {
+		return &Access{Mode: ModeSSHAllowlist, User: "u", Credential: "c", Allowlist: "a", Prefix: prefix}
 	}
-	ok := []func(*Target){
-		func(*Target) {},
-		func(t *Target) { t.RO.Prefix = ". /etc/profile.d/homeassistant.sh;" },
-		func(t *Target) { t.RO.Prefix = ". /etc/profile 2>/dev/null;" },
-		func(t *Target) { t.RO.Prefix = ". /etc/profile.d/ha.sh;" },
-		func(t *Target) { t.ApprovalPasskey = PasskeyRequired },
-	}
-	bad := map[string]func(*Target){
-		"prefix":             func(t *Target) { t.RO.Prefix = "rm -rf /tmp/x;" },
-		"prefix chained":     func(t *Target) { t.RO.Prefix = ". /etc/profile; touch /x;" },
-		"prefix relative":    func(t *Target) { t.RO.Prefix = ". profile;" },
-		"prefix outside etc": func(t *Target) { t.RO.Prefix = ". /config/x.sh;" },
-		"prefix dot-dot":     func(t *Target) { t.RO.Prefix = ". /etc/../config/x.sh;" },
-		"tls_fingerprint":    func(t *Target) { t.TLSFingerprint = "ab:cd" },
-		"approval_passkey":   func(t *Target) { t.ApprovalPasskey = PasskeyOff },
-		"minted":             func(t *Target) { t.RO.Auth = AuthEntra },
-	}
-	for i, f := range ok {
-		tg := base()
-		f(&tg)
-		if errs := uiOnlyRules(tg); len(errs) > 0 {
-			t.Errorf("ok %d: %v", i, errs)
+	rec := Binding{URI: "ssh://h", Username: "u"}
+	for _, p := range []string{"", ". /etc/profile.d/homeassistant.sh;", ". /etc/profile 2>/dev/null;", ". /etc/profile.d/ha.sh;"} {
+		if err := CheckBinding(ssh, ro(p), true, rec); err != nil {
+			t.Errorf("prefix %q: %v", p, err)
 		}
 	}
-	for what, f := range bad {
-		tg := base()
-		f(&tg)
-		if errs := uiOnlyRules(tg); len(errs) == 0 {
-			t.Errorf("%s: allowed", what)
+	for _, p := range []string{"rm -rf /tmp/x;", ". /etc/profile; touch /x;", ". profile;", ". /config/x.sh;", ". /etc/../config/x.sh;"} {
+		if err := CheckBinding(ssh, ro(p), true, rec); err == nil || !strings.Contains(err.Error(), "read-only") {
+			t.Errorf("prefix %q unmarked: %v", p, err)
 		}
+		marked := rec
+		marked.ReadOnly = true
+		if err := CheckBinding(ssh, ro(p), true, marked); err != nil {
+			t.Errorf("prefix %q marked: %v", p, err)
+		}
+	}
+
+	pin := strings.Repeat("ab", 32)
+	web := Target{Kind: "http", BaseURL: "https://x.test", TLSFingerprint: strings.ToUpper(pin)}
+	get := &Access{Mode: ModeHTTPGet, Credential: "t", Auth: AuthBearer}
+	if err := CheckBinding(web, get, true, Binding{URI: "https://x.test"}); err == nil || !strings.Contains(err.Error(), PinMarker) {
+		t.Errorf("pin not named: %v", err)
+	}
+	if err := CheckBinding(web, get, true, Binding{URI: "https://x.test", Pins: []string{strings.Repeat("cd", 32)}}); err == nil {
+		t.Error("another pin allowed")
+	}
+	if err := CheckBinding(web, get, true, Binding{URI: "https://x.test", Pins: []string{NormalizePin(pin)}}); err != nil {
+		t.Errorf("same pin: %v", err)
+	}
+
+	gh := Target{Kind: "http", BaseURL: "https://api.github.com"}
+	app := &Access{Mode: ModeHTTPTrusted, Credential: "k", Auth: AuthGitHubApp}
+	if err := CheckBinding(gh, app, true, Binding{URI: "https://api.github.com"}); err != nil {
+		t.Errorf("github app, default api: %v", err)
+	}
+	app.APIBase = "https://ghe.example.net/api/v3"
+	if err := CheckBinding(gh, app, true, Binding{URI: "https://api.github.com"}); err == nil {
+		t.Error("github app: token requests to another host allowed")
 	}
 }

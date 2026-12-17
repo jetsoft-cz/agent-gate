@@ -1,9 +1,10 @@
 # Running agent-gate as a container
 
-Step 2 of [enhancements/0006](enhancements/0006-hosted-gate-and-runners.md): the gate as a container behind a platform or
-reverse proxy that ends TLS, with the gate's own secret store (passkeys, nothing sealed; Passbolt optional behind the passkey).
-Targets and everything else still come from the TOML file; moving them into the UI is a later step. The VM variant
-([deploy.md](deploy.md)) is unchanged and still works.
+Steps 2 and 3 of [enhancements/0006](enhancements/0006-hosted-gate-and-runners.md): the gate as a container behind a
+platform or reverse proxy that ends TLS, with the gate's own secret store (passkeys, nothing sealed; Passbolt optional
+behind the passkey). Only the **bootstrap** comes from the environment (or a small file); the **policy** – targets,
+allowlists, rw filters, sources, unlock times, audit forwarding, source restrictions, the Passbolt connection and the
+assignments – is stored in the state directory and edited under `/admin/settings` (0006 §12).
 
 **Verification status.** The code (plain HTTP, trusted proxy, environment variables, `/healthz`) is covered by tests.
 The `Dockerfile` and everything about Azure App Service below was written from documentation and **has not been built
@@ -15,7 +16,7 @@ or run on Docker, and not tried on a real App Service**. Treat the App Service s
 |---|---|---|
 | public URL | `AGENT_GATE_URL=https://gate.example.com` | https, host, optional port. Passkeys bind to this host name (see §4) |
 | Entra | `AGENT_GATE_ENTRA_TENANT_ID`, `AGENT_GATE_ENTRA_CLIENT_ID`, `AGENT_GATE_MCP_CLIENT_IDS` (comma-separated) | as [deploy.md](deploy.md) §2 |
-| configuration file | `AGENT_GATE_CONFIG` (default `/etc/agent-gate/agent-gate.toml`) | still required in this step: `version = 2`, targets, `[unlock]`, `[passbolt]` if used, ... |
+| bootstrap file | `AGENT_GATE_CONFIG` (default `/etc/agent-gate/agent-gate.toml`) | optional: `[server]` and `[entra]` only. The default path may be missing (everything from the variables); a path set in `AGENT_GATE_CONFIG` must exist. A file with policy sections (targets, `[unlock]`, `[passbolt]`, ...) is refused at start – import it in the UI instead (§2a) |
 | proxies in front | `AGENT_GATE_TRUSTED_PROXY_HOPS=1` | see §3; default 0 |
 | listen / dirs / TLS | `AGENT_GATE_LISTEN`, `AGENT_GATE_STATE_DIR`, `AGENT_GATE_AUDIT_DIR`, `AGENT_GATE_TLS` | the image sets `0.0.0.0:8080`, `/data/state`, `/data/audit`, `off` |
 
@@ -25,8 +26,7 @@ fallback: `0.0.0.0:$PORT` when `PORT` is set and neither the file nor `AGENT_GAT
 validation, so the same rules apply to them (`agent-gate check-config` sees them too). With `AGENT_GATE_TLS=off` the file
 must not contain `tls_cert` / `tls_key` (refused otherwise).
 
-The file is not secret (no secrets in it, ever) but must exist: mount it (`-v ./agent-gate.toml:/etc/agent-gate/agent-gate.toml:ro`)
-or point `AGENT_GATE_CONFIG` to a copy on the volume.
+The file is not secret (no secrets in it, ever). With all settings in variables no file is needed at all.
 
 ## 2. Plain Docker behind a reverse proxy
 
@@ -35,7 +35,6 @@ docker build -t agent-gate .
 docker run -d --name agent-gate --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v agent-gate-data:/data \
-  -v "$PWD/agent-gate.toml:/etc/agent-gate/agent-gate.toml:ro" \
   -e AGENT_GATE_URL=https://gate.example.com \
   -e AGENT_GATE_ENTRA_TENANT_ID=... -e AGENT_GATE_ENTRA_CLIENT_ID=... \
   -e AGENT_GATE_MCP_CLIENT_IDS=... \
@@ -52,11 +51,43 @@ observation). Bind to loopback or a private network, as above.
 To keep TLS in the gate instead (plain Docker, no proxy): do not set `AGENT_GATE_TLS`, mount certificate files, set
 `AGENT_GATE_TLS=on`, `tls_cert` / `tls_key` in the file, and `-p 443:...`; leave `trusted_proxy_hops` at 0.
 
-The container runs as uid 65532. `/data` is the volume for state (`/data/state`: assignments, passkeys, the secret store)
+The container runs as uid 65532. `/data` is the volume for state (`/data/state`: the policy and its seal, assignments, passkeys, the secret store)
 and the audit log (`/data/audit`). Back both up: a copy of the store plus one passkey opens every secret (0006 H2).
 
 Health probe: `GET /healthz` returns 200 `ok` without authentication, source restrictions or `X-Forwarded-For`, and says
 nothing else. It is not audited.
+
+## 2a. First start: store, policy, assignments
+
+A new gate has an empty policy: no targets, nothing assigned. Everything else happens in the UI, as a person with the
+Entra role `agent-gate-admin`:
+
+1. **My passkeys:** add a passkey, then *Enrol a passkey and create the secret store*. The store is created, the recovery
+   key is shown once (keep it offline), and the empty policy is sealed.
+2. **Dashboard:** unlock with the passkey. An administrator without targets can unlock on a gate like this one – changing
+   the policy needs a live unlock.
+3. **Settings → Import:** paste or upload an `agent-gate.toml` (an existing one works; `[server]` / `[entra]` in it are
+   ignored with a note; `agent-gate check-config <file>` checks it beforehand). The next page shows what changes;
+   *Confirm with passkey* puts it into effect at once. With an `[assignments]` section the assignments are replaced too.
+4. Enter the credentials into the store (`agent-gate secrets add` or `import` for now), each record naming the target's address
+   in its URI, the ssh user as its username, and `agent-gate:read-only` / `agent-gate:tls-fingerprint <hex>` in its
+   description where a target needs that ([credentials.md](credentials.md), design §4.5).
+
+From then on every change – one item, an assignment, another import – is prepared on a page, reviewed (with a diff) and
+confirmed with the administrator's passkey; it is one `policy` audit record. *Settings → Export as TOML* gives the whole
+policy back as one file (no secrets in it).
+
+**Files in the state directory:** `policy.json` (the items), `assignments.json`, `policy.seal` (an HMAC over both and
+the revision, keyed from the secret store), and briefly `policy.journal` during a change. Do not edit them: at the next
+unlock the gate finds that they do not match the seal, refuses every agent call, and shows the administrators a banner
+with a review of what changed and three ways out (re-seal what is on disk, restore the last verified policy, import),
+each confirmed with the passkey. Put back together with its seal, an *older* state is not detected after a restart
+(0006 §12) – protect the volume and its backups accordingly.
+
+**Before the first unlock after a start** the policy is not verified yet. Agents get nothing then anyway (nobody is
+unlocked), but `ui_allowed_sources`, `mcp_allowed_sources` and audit forwarding act at once from the stored files. If
+the first unlock finds a mismatch, the UI opens to every source (Entra and the passkey still guard it) so that an
+administrator can repair it, and forwarding stops.
 
 ## 3. The trusted proxy
 
@@ -91,7 +122,7 @@ attributes everybody to the front proxy's address.
   to a custom domain later invalidates every passkey and with it every grant of the store. `AGENT_GATE_URL` is that name.
 - **Storage.** Set `WEBSITES_ENABLE_APP_SERVICE_STORAGE=true` so that `/home` persists, and use
   `AGENT_GATE_STATE_DIR=/home/agent-gate/state`, `AGENT_GATE_AUDIT_DIR=/home/agent-gate/audit`,
-  `AGENT_GATE_CONFIG=/home/agent-gate/agent-gate.toml` (the gate creates the directories; put the file there once), or mount
+  (the gate creates the directories), or mount
   an Azure Files share at `/data` and keep the image defaults. `/home` is network storage: the gate writes by atomic rename,
   which works on it, but its latency and the file locking behaviour are unverified here.
 - **Port.** The image listens on 8080; set `WEBSITES_PORT=8080`. (`AGENT_GATE_LISTEN` from the image wins over `PORT`.)
@@ -105,7 +136,7 @@ attributes everybody to the front proxy's address.
   restrict the **SCM (Kudu) site and SSH console**; pin the image by digest; an activity-log alert on every change of the
   app's configuration; the registry equally restricted.
 - **Audit.** The log in the directory is beside the data (0006 H11): set `[audit] forward` to a syslog+tls receiver the
-  gate cannot rewrite. The log also goes to the platform's log stream only if the gate writes to stdout - it does not yet;
+  gate cannot rewrite (Settings → General settings; it acts from the start, before the seal is verified – §2a). The log also goes to the platform's log stream only if the gate writes to stdout - it does not yet;
   the server log (stderr) does.
 - **Access restrictions** of the platform can narrow `/admin` to known networks in addition to Entra and the passkey.
 - **Restarts.** The platform restarts the container for maintenance. Every restart ends every activation; people unlock
@@ -115,7 +146,8 @@ attributes everybody to the front proxy's address.
 
 ## 5. What this step does not cover
 
-Targets, allowlists, rw filters and sources are still read from the TOML file; the first administrator's passkey creates the
-store through the UI as before (0006 step 1); runners for private networks are step 4. Passbolt works in the container
-as well since 0006 §5.5: its account key is a record of the gate's secret store (`agent-gate secrets passbolt-key`,
-run in the container against the state volume), nothing is sealed, and UNLOCK takes the passkey and then the OTP.
+Entering secrets in the UI (with "generate key") is the next step; until then credentials are put into the store with
+`agent-gate secrets import`. Runners for private networks are step 4. Passbolt works in the container as well since
+0006 §5.5: its account key is a record of the gate's secret store (`agent-gate secrets passbolt-key`, run in the
+container against the state volume), its URL and folder are part of the policy (Settings → Passbolt), nothing is
+sealed, and an unlock takes the passkey and then the OTP.

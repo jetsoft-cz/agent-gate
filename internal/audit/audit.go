@@ -32,6 +32,7 @@ const (
 
 	TypeAssignment = "assignment" // a role → target assignment changed (actor, target, old and new right)
 	TypeTarget     = "target"     // a target defined in the UI was created, changed or removed (actor, operation, new definition)
+	TypePolicy     = "policy"     // the policy (0006) changed: an item, an assignment, an import, a re-seal (actor, operation, old → new)
 
 	TypePasskeyRegistered = "passkey_registered" // a person registered a passkey (label, short credential id, backup flags)
 	TypePasskeyRemoved    = "passkey_removed"    // a passkey was removed (who removed whose)

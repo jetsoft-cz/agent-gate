@@ -75,7 +75,7 @@ func TestHugeInputsGiveSmallRecords(t *testing.T) {
 		}, CodeBadRequest},
 		{"rw_status id", func() error { _, err := g.RWStatus(ctx, alice, big, 0); return err }, CodeNotFound},
 		{"reject id", func() error { return g.Reject(ctx, alice, big, big) }, CodeNotFound},
-		{"approve id", func() error { _, err := g.Approve(ctx, alice, big, big); return err }, CodeNotFound},
+		{"approve id", func() error { _, err := approveT(t, g, ctx, alice, big, big); return err }, CodeNotFound},
 	} {
 		err := c.do()
 		if c.want != "" && code(err) != c.want {

@@ -147,6 +147,24 @@ func renderAllPages(t *testing.T) []renderedPage {
 	add("dashboard-flash-member", "member", r, b)
 	r, b = admin.post(t, path("/assignments/set"), url.Values{"csrf": {sessionCSRF(f, admin)}, "role": {"agent-gate-scope-ops"}, "target": {"api"}, "right": {"ro"}, "expect": {"rw"}})
 	add("settings-conflict-admin", "admin", r, b)
+	// the policy pages (0006): editors, import, a prepared change, the seal
+	for _, pg := range []struct{ name, p string }{
+		{"settings-edit-target-admin", "/settings/edit?kind=targets&name=api"},
+		{"settings-edit-new-admin", "/settings/edit?kind=allowlists"},
+		{"settings-edit-settings-admin", "/settings/edit?kind=settings"},
+		{"settings-import-admin", "/settings/import"},
+		{"settings-change-admin", "/settings/change/" + fixChangeID},
+		{"settings-seal-admin", "/settings/seal"},
+	} {
+		r, b = admin.get(t, path(pg.p))
+		add(pg.name, "admin", r, b)
+	}
+	f.gate.set(fixtureState{Forward: "up", Seal: "mismatch"})
+	r, b = admin.get(t, path("/settings"))
+	add("settings-mismatch-admin", "admin", r, b)
+	r, b = admin.get(t, path("/settings/seal"))
+	add("settings-seal-mismatch-admin", "admin", r, b)
+	f.gate.set(fixtureState{Forward: "up"})
 
 	// error and message pages
 	r, b = member.get(t, path("/settings"))

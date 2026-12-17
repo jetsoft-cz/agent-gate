@@ -247,6 +247,13 @@ var badgeTable = map[string]map[string]badgeView{
 	"change": {
 		"new":       {toneInfo, "plus", "new file"},
 		"overwrite": {toneWarning, "pencil", "overwrite"},
+		"create":    {toneInfo, "plus", "create"},
+		"update":    {toneWarning, "pencil", "update"},
+		"delete":    {toneDanger, "trash", "remove"},
+		"assign":    {toneInfo, "users", "assignment"},
+		"import":    {toneWarning, "file-text", "import"},
+		"reseal":    {toneDanger, "shield", "re-seal"},
+		"restore":   {toneWarning, "shield-check", "restore"},
 	},
 	"access": {
 		"inactive": {toneNeutral, "lock", "not active"},
@@ -295,6 +302,7 @@ var badgeTable = map[string]map[string]badgeView{
 		audit.TypeRWResult:          {toneNeutral, "play", audit.TypeRWResult},
 		audit.TypeLogin:             {toneNeutral, "log-in", audit.TypeLogin},
 		audit.TypeAssignment:        {toneInfo, "users", audit.TypeAssignment},
+		audit.TypePolicy:            {toneWarning, "settings", audit.TypePolicy},
 		audit.TypePasskeyRegistered: {toneInfo, "key", audit.TypePasskeyRegistered},
 		audit.TypePasskeyRemoved:    {toneNeutral, "key", audit.TypePasskeyRemoved},
 		audit.TypeVault:             {toneInfo, "lock", audit.TypeVault},
@@ -434,7 +442,7 @@ var funcs = template.FuncMap{
 	"path": path, "scripts": scripts, "assets": func() template.HTML { return assetTags }, "livescript": func() template.HTML { return liveScriptTag },
 	"evkey": eventKey,
 	"icon":  icon, "badge": badge, "badgeText": badgeText, "grant": grant, "alert": alert,
-	"ts": ts, "hm": hm, "clip": clip,
+	"ts": ts, "hm": hm, "clip": clip, "firstLine": firstLine,
 	"lt": func(v any) template.HTML { return localTime(v, false) }, "lthm": func(v any) template.HTML { return localTime(v, true) },
 }
 

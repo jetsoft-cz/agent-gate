@@ -17,7 +17,6 @@ import (
 	"golang.org/x/term"
 
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
-	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/vault"
 	"github.com/jetsoft-cz/agent-gate/internal/vault/local"
 )
@@ -75,7 +74,7 @@ func runSecrets(args []string, out io.Writer) error {
 		return secretsSeal(rest, out)
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	cfg, err := loadBootstrap(*cfgPath)
 	if err != nil {
 		return err
 	}

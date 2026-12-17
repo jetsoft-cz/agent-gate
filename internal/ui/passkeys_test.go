@@ -16,7 +16,6 @@ import (
 
 	"github.com/jetsoft-cz/agent-gate/internal/approval"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
-	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/entra/entratest"
 	"github.com/jetsoft-cz/agent-gate/internal/gate/gatetest"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey"
@@ -57,15 +56,12 @@ func (rt *recording) contains(b []byte) bool {
 	return bytes.Contains(rt.all.Bytes(), b)
 }
 
-// pkSetup is setup with passkeys stored in a temporary directory; required
-// sets [approval] passkey = "required".
+// pkSetup is setup with passkeys stored in a temporary directory (approval
+// always needs one; required is kept for the callers).
 func pkSetup(t *testing.T, required bool) *env {
 	t.Helper()
 	e := setup(t)
 	e.Gate.SetPasskeyStateDir(t.TempDir())
-	if required {
-		e.Config.Approval.Passkey = config.PasskeyRequired
-	}
 	return e
 }
 

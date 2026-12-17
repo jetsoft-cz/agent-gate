@@ -29,7 +29,6 @@ import (
 // rw is assigned).
 type TargetDef struct {
 	Name, Kind, Description, ROMode string
-	Origin                          string // config.OriginConfig (the file) or config.OriginUI
 	RW                              bool
 	UnlockTTL                       time.Duration
 	Filters                         []FilterDesc
@@ -67,7 +66,7 @@ func (g *Gate) Catalogue(p access.Principal) ([]TargetDef, *Assignments, error) 
 	slices.Sort(names)
 	var defs []TargetDef
 	for name, t := range g.conf().Targets {
-		d := TargetDef{Name: name, Kind: t.Kind, Description: t.Description, ROMode: t.RO.Mode, Origin: t.Origin,
+		d := TargetDef{Name: name, Kind: t.Kind, Description: t.Description, ROMode: t.RO.Mode,
 			RW: t.RW != nil, UnlockTTL: g.conf().TargetTTL(name)}
 		for _, f := range names {
 			if filters[f].Applies(t.Kind) {
@@ -131,6 +130,9 @@ func (g *Gate) changeAssignment(ctx context.Context, p access.Principal, op, rol
 	if !access.IsAdmin(p) {
 		g.denied(ctx, p, op, target, "", CodeForbidden)
 		return access.Change{}, errf(CodeForbidden, "administrators only")
+	}
+	if g.pol.dir != "" {
+		return access.Change{}, errf(CodeBadRequest, "assignments are part of the policy: a change needs your passkey (prepare it in Settings → Assignments)")
 	}
 	r := gr.Right
 	if op == "assignment_set" && r != access.RO && r != access.RW {
@@ -235,7 +237,7 @@ func (g *Gate) AuditForwardState(p access.Principal) (*audit.ForwardState, error
 		g.denied(context.Background(), p, "audit_forward_state", "", "", CodeForbidden)
 		return nil, errf(CodeForbidden, "administrators only")
 	}
-	if g.AuditForward == nil {
+	if g.AuditForward == nil || g.AuditForward.State().URL == "" {
 		return nil, nil
 	}
 	st := g.AuditForward.State()

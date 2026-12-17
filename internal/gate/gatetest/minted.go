@@ -184,11 +184,17 @@ func NewMinted(t testing.TB, bundle []byte) *MintedEnv {
 		"key:azure-reader": bundle, "key:azure-writer": bundle, "key:short-reader": bundle, "key:short-writer": bundle,
 		"key:gh-app": minttest.KeyPEM(),
 	}}
+	// the records allow what the targets do (every credential is bound, 0006)
+	pinned := vault.Resource{URI: tg.Server.URL, Description: "agent-gate:read-only\nagent-gate:tls-fingerprint " + hex.EncodeToString(fp[:])}
+	s.Meta = map[string]vault.Resource{
+		"key:azure-reader": pinned, "key:azure-writer": pinned, "key:short-reader": pinned, "key:short-writer": pinned, "key:gh-app": pinned,
+	}
 	c := &Clock{t: time.Now()}
 	v := vault.New(s, cfg.Unlock.MaxTTL.Duration)
 	v.SetClock(c.Now)
 	g := gate.New(cfg, v, access.NewDecider(store, targets))
 	g.Timeout = 5 * time.Second
+	g.SetPasskeyStateDir(dir)
 	rec := &Recorder{}
 	g.Audit = rec
 	// One client trusting both fakes' certificates.

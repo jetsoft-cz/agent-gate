@@ -517,3 +517,48 @@ func (p *parser) value(role, target string) (Grant, error) {
 func (a *Assignments) with(role, target string, r Right) *Assignments {
 	return a.withGrant(role, target, Grant{Right: r})
 }
+
+// WithGrant returns a copy of a with role/target set to g (Right None
+// removes it); a is not changed.
+func (a *Assignments) WithGrant(role, target string, g Grant) *Assignments {
+	return a.withGrant(role, target, g)
+}
+
+// Map returns the assignments as role → target → grant string (Grant.String),
+// the form of an exported policy's [assignments] section.
+func (a *Assignments) Map() map[string]map[string]string {
+	out := map[string]map[string]string{}
+	for _, e := range a.Entries() {
+		if out[e.Role] == nil {
+			out[e.Role] = map[string]string{}
+		}
+		out[e.Role][e.Target] = e.Grant().String()
+	}
+	return out
+}
+
+// FromMap builds assignments from role → target → grant string (the form of
+// Map). Names and values are validated; targets and filters are not checked
+// against a configuration (as Parse).
+func FromMap(m map[string]map[string]string) (*Assignments, error) {
+	out := &Assignments{roles: map[string]map[string]Grant{}}
+	for role, ts := range m {
+		if err := ValidateRole(role); err != nil {
+			return nil, err
+		}
+		for target, s := range ts {
+			if err := ValidateTarget(target); err != nil {
+				return nil, err
+			}
+			g, err := ParseGrant(s)
+			if err != nil {
+				return nil, err
+			}
+			if g.Right == None {
+				return nil, fmt.Errorf("%w: %s on %s: none is not an assignment", ErrInvalid, role, target)
+			}
+			out = out.withGrant(role, target, g)
+		}
+	}
+	return out, nil
+}

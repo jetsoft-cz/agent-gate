@@ -445,6 +445,7 @@ func TestRWApproveInUI(t *testing.T) {
 		t.Fatalf("approve offered without activation: %s", body)
 	}
 	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
+	b.passkey(t) // approval always needs one (0006)
 	_, body = b.get(t, "/")
 	// the content is shown verbatim, never masked (a request containing a
 	// secret is refused instead – TestRWPreviewNotMasked)
@@ -458,7 +459,7 @@ func TestRWApproveInUI(t *testing.T) {
 	if resp := b.post(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}}); resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("approve without csrf: %d", resp.StatusCode)
 	}
-	resp := b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}})
+	resp := b.approve(t, r.ID, url.Values{"hash": {r.Hash}})
 	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != path("/rw/"+r.ID) {
 		t.Fatalf("approve: %d %s", resp.StatusCode, resp.Header.Get("Location"))
 	}
@@ -471,7 +472,7 @@ func TestRWApproveInUI(t *testing.T) {
 		t.Fatalf("target hits %d", e.backend())
 	}
 	// a second approval is refused by the gate and reported
-	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}})
+	b.approve(t, r.ID, url.Values{"hash": {r.Hash}})
 	if _, body = b.get(t, "/rw/"+r.ID); !strings.Contains(body, "not approved") {
 		t.Fatal("second approval not reported")
 	}
@@ -506,7 +507,7 @@ func TestRWOtherPersonAndAdmin(t *testing.T) {
 		if _, page := b.get(t, "/"); strings.Contains(page, r.ID) {
 			t.Errorf("%s's dashboard lists alice's request", u.Name)
 		}
-		b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}})
+		b.approve(t, r.ID, url.Values{"hash": {r.Hash}})
 		b.action(t, "/rw/"+r.ID+"/reject", url.Values{"note": {"mine now"}})
 		if _, page := b.get(t, "/"); !strings.Contains(page, "not rejected: no rw request") {
 			t.Errorf("%s: rejection not refused as not found", u.Name)
@@ -530,7 +531,7 @@ func TestRWOtherPersonAndAdmin(t *testing.T) {
 	if _, body := a.get(t, "/"); !strings.Contains(body, r.ID) {
 		t.Fatal("admin list misses the request")
 	}
-	a.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}})
+	a.approve(t, r.ID, url.Values{"hash": {r.Hash}})
 	if _, body := a.get(t, "/rw/"+r.ID); !strings.Contains(body, "not approved: only the person who submitted") {
 		t.Fatalf("admin approve not refused: %s", body)
 	}
@@ -552,7 +553,7 @@ func TestRWRolesRemovedBeforeApproval(t *testing.T) {
 	reduced.Roles = []string{access.RoleMember, "agent-gate-scope-viewer"} // ro on api now
 	e.Activate(t, principalOf(reduced))
 	b := e.signedIn(t, reduced)
-	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}})
+	b.approve(t, r.ID, url.Values{"hash": {r.Hash}})
 	if _, body := b.get(t, "/rw/"+r.ID); !strings.Contains(body, "not approved: you have only read access") {
 		t.Fatalf("approve with ro only: %s", body)
 	}
@@ -562,7 +563,7 @@ func TestRWRolesRemovedBeforeApproval(t *testing.T) {
 	}
 	full := e.signedIn(t, alice)
 	full.unlock(t, url.Values{"otp": {gatetest.OTP}})
-	full.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}})
+	full.approve(t, r.ID, url.Values{"hash": {r.Hash}})
 	if _, body := full.get(t, "/rw/"+r.ID); !strings.Contains(body, "not approved: target") {
 		t.Fatalf("approve after assignment removed: %s", body)
 	}
@@ -580,11 +581,11 @@ func TestRWPerTargetExpiry(t *testing.T) {
 	b := e.signedIn(t, alice)
 	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	e.Clock.Add(11 * time.Minute)
-	b.action(t, "/rw/"+short.ID+"/approve", url.Values{"hash": {short.Hash}})
+	b.approve(t, short.ID, url.Values{"hash": {short.Hash}})
 	if _, body := b.get(t, "/rw/"+short.ID); !strings.Contains(body, "not approved: your access to target") {
 		t.Fatalf("short: %s", body)
 	}
-	b.action(t, "/rw/"+api.ID+"/approve", url.Values{"hash": {api.Hash}})
+	b.approve(t, api.ID, url.Values{"hash": {api.Hash}})
 	waitFinal(t, e, alice, api.ID)
 	if got, _ := e.Gate.RWGet(principalOf(alice), api.ID); got.State != approval.Done {
 		t.Fatalf("api: %s", got.State)

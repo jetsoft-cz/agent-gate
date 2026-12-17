@@ -43,7 +43,7 @@ func TestRWPreviewNotMasked(t *testing.T) {
 	if strings.Contains(body, "Approve and run") || !strings.Contains(body, "cannot be approved – reject it") || !strings.Contains(body, ">Reject<") {
 		t.Fatalf("request with a secret offered for approval: %s", body)
 	}
-	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}})
+	b.approve(t, r.ID, url.Values{"hash": {r.Hash}})
 	if _, body := b.get(t, "/rw/"+r.ID); !strings.Contains(body, "not approved: this request contains a value matching") || !strings.Contains(body, "pending") {
 		t.Fatalf("approve of a request with a secret: %s", body)
 	}
@@ -107,15 +107,24 @@ func TestOTPLockoutParallel(t *testing.T) {
 func TestRWConcurrentApprovalsInUI(t *testing.T) {
 	e := setup(t)
 	r := e.request(t, alice, "api", "x")
-	b := e.signedIn(t, alice)
-	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
+	// several sessions of the person, each with its own answered ceremony
+	var forms []url.Values
+	var browsers []*browser
+	for i := 0; i < 8; i++ {
+		b := e.signedIn(t, alice)
+		if i == 0 {
+			b.unlock(t, url.Values{"otp": {gatetest.OTP}})
+		}
+		f := b.approveForm(t, r.ID, url.Values{"hash": {r.Hash}, "csrf": {b.csrf}})
+		forms, browsers = append(forms, f), append(browsers, b)
+	}
 	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
+	for i := range forms {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			form := url.Values{"hash": {r.Hash}, "csrf": {b.csrf}}
-			if resp, err := b.client.PostForm(b.e.srv.URL+path("/rw/"+r.ID+"/approve"), form); err == nil {
+			b := browsers[i]
+			if resp, err := b.client.PostForm(b.e.srv.URL+path("/rw/"+r.ID+"/approve"), forms[i]); err == nil {
 				resp.Body.Close()
 			}
 		}()
@@ -135,17 +144,17 @@ func TestRWApproveRefusalsInUI(t *testing.T) {
 	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 
 	r := e.request(t, alice, "api", "x")
-	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {strings.Repeat("0", 64)}})
+	b.approve(t, r.ID, url.Values{"hash": {strings.Repeat("0", 64)}})
 	if _, body := b.get(t, "/rw/"+r.ID); !strings.Contains(body, "not approved: the request differs from what was shown") {
 		t.Fatalf("hash mismatch: %s", body)
 	}
 	a := e.signedIn(t, admin)
-	a.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}})
+	a.approve(t, r.ID, url.Values{"hash": {r.Hash}})
 
 	e.Gate.Queue.TTL = time.Millisecond
 	x := e.request(t, alice, "api", "y")
 	time.Sleep(5 * time.Millisecond)
-	b.action(t, "/rw/"+x.ID+"/approve", url.Values{"hash": {x.Hash}})
+	b.approve(t, x.ID, url.Values{"hash": {x.Hash}})
 	if _, body := b.get(t, "/rw/"+x.ID); !strings.Contains(body, "not approved: request "+x.ID+" is no longer pending") || !strings.Contains(body, "expired") {
 		t.Fatalf("expired: %s", body)
 	}
@@ -345,6 +354,7 @@ func TestDecisionReturnsToDashboard(t *testing.T) {
 	e := setup(t)
 	b := e.signedIn(t, alice)
 	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
+	b.passkey(t) // approval always needs one (0006)
 
 	r := e.request(t, alice, "api", "x")
 	_, dash := b.get(t, "/")
@@ -355,7 +365,7 @@ func TestDecisionReturnsToDashboard(t *testing.T) {
 	if _, page := b.get(t, "/rw/"+r.ID); strings.Contains(page, `name="back"`) {
 		t.Fatal("the request's own page sends back=dash")
 	}
-	resp := b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}, "back": {"dash"}})
+	resp := b.approve(t, r.ID, url.Values{"hash": {r.Hash}, "back": {"dash"}})
 	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != path("/") {
 		t.Fatalf("approve from the dashboard: %d %s", resp.StatusCode, resp.Header.Get("Location"))
 	}

@@ -17,6 +17,13 @@ The four invariants of the design stay and everything below is judged against th
 - **I3** A write executes only the verbatim content a human approved, once.
 - **I4** What a target is and how its read guarantee is produced is deployed by humans; nothing reachable by an agent can change it.
 
+> **Changed 2026-12-17** by [0006](0006-hosted-gate-and-runners.md) §6: I4 is replaced by **I4′** – *Policy – what a
+> target is, how its read is guaranteed, where a credential may go, who gets what – changes only by an administrator's
+> passkey gesture bound to that exact change. A UI session alone, an MCP token, or write access to the stored files
+> cannot change it.* The policy is no longer deployed from a file; it is stored in the gate's state directory, sealed
+> with a key derived from the secret store, and edited in the UI (0006 §12 "As built"). Statements below that rely
+> on "deployed by humans" (the table in §3, the rejected "database-backed policy" in §8) describe the earlier model.
+
 ## 2. How it works after the change
 
 1. **A person signs in with Microsoft Entra ID** – to the UI in a browser, and from Claude through the MCP sign-in. It is the same account in both places, so the write requests waiting in the UI are the ones *that person's* agents submitted.

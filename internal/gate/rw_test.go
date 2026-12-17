@@ -121,18 +121,18 @@ func TestRWApproveFlow(t *testing.T) {
 	}
 
 	// not activated: cannot approve
-	if _, err := g.Approve(ui, alice, r.ID, r.Hash); code(err) != CodeLocked {
+	if _, err := approveT(t, g, ui, alice, r.ID, r.Hash); code(err) != CodeLocked {
 		t.Fatalf("approve without activation: %v", err)
 	}
 	activate(t, g, alice)
-	if _, err := g.Approve(ui, alice, r.ID, "0000"); code(err) != CodeBadRequest {
+	if _, err := approveT(t, g, ui, alice, r.ID, "0000"); code(err) != CodeBadRequest {
 		t.Errorf("approve with wrong hash: %v", err)
 	}
-	done, err := g.Approve(ui, alice, r.ID, r.Hash)
+	done, err := approveT(t, g, ui, alice, r.ID, r.Hash)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g.Approve(ui, alice, r.ID, r.Hash); code(err) != CodeNotPending {
+	if _, err := approveT(t, g, ui, alice, r.ID, r.Hash); code(err) != CodeNotPending {
 		t.Errorf("double approve: %v", err)
 	}
 	<-done
@@ -152,6 +152,9 @@ func TestRWApproveFlow(t *testing.T) {
 	var types []string
 	var ev, denials []audit.Event
 	for _, e := range rec.all() {
+		if e.Type == audit.TypePasskeyRegistered { // approveT's passkey
+			continue
+		}
 		if e.Type == audit.TypeDenied { // the refused approvals above
 			denials = append(denials, e)
 			continue
@@ -187,7 +190,7 @@ func TestRWStopsAtFirstFailure(t *testing.T) {
 	r, _ := g.RWRequest(ctx, alice, "api", []approval.Step{
 		httpStep("POST", "/ok", ""), httpStep("POST", "/fail", ""), httpStep("POST", "/never", ""),
 	}, "batch")
-	done, err := g.Approve(ctx, alice, r.ID, r.Hash)
+	done, err := approveT(t, g, ctx, alice, r.ID, r.Hash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +219,7 @@ func TestRWRejectAndWait(t *testing.T) {
 	if err := g.Reject(ctx, alice, r.ID, ""); code(err) != CodeNotPending {
 		t.Errorf("reject twice: %v", err)
 	}
-	if _, err := g.Approve(ctx, alice, "nope", ""); code(err) != CodeNotFound {
+	if _, err := approveT(t, g, ctx, alice, "nope", ""); code(err) != CodeNotFound {
 		t.Errorf("approve unknown: %v", err)
 	}
 }
@@ -277,7 +280,7 @@ func TestSSHEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done, err := g.Approve(ctx, alice, r.ID, r.Hash)
+	done, err := approveT(t, g, ctx, alice, r.ID, r.Hash)
 	if err != nil {
 		t.Fatal(err)
 	}

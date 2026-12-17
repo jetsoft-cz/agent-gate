@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/access"
 	"github.com/jetsoft-cz/agent-gate/internal/approval"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
+	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/entra"
 	"github.com/jetsoft-cz/agent-gate/internal/exec/httpexec"
 	"github.com/jetsoft-cz/agent-gate/internal/gate"
@@ -48,6 +50,8 @@ type fixtureState struct {
 	// none (no passkey enrolled) | first (the store does not exist yet) |
 	// problem | passbolt-missing (Passbolt without the account key).
 	Vault string
+	// Seal: the policy seal ("" = verified) | mismatch | unverified.
+	Seal string
 }
 
 func (f *fakeGate) VaultAccess(p access.Principal) gate.VaultAccess {
@@ -396,9 +400,6 @@ func (f *fakeGate) PasskeyNeeded(p access.Principal, r *approval.Request) (bool,
 	return false, nil
 }
 
-func (f *fakeGate) Approve(ctx context.Context, p access.Principal, id, hash string) (<-chan struct{}, error) {
-	return nil, preview("nothing runs here")
-}
 func (f *fakeGate) ApproveWithPasskey(ctx context.Context, p access.Principal, id, hash string, proof *gate.PasskeyProof) (<-chan struct{}, error) {
 	return nil, preview("nothing runs here")
 }
@@ -452,18 +453,6 @@ func (f *fakeGate) AuditForwardState(p access.Principal) (*audit.ForwardState, e
 	return nil, nil
 }
 
-func (f *fakeGate) SetAssignment(ctx context.Context, p access.Principal, role, target string, r, expect access.Right) (access.Change, error) {
-	return access.Change{}, preview("nothing is changed")
-}
-func (f *fakeGate) RemoveAssignment(ctx context.Context, p access.Principal, role, target string, expect access.Right) (access.Change, error) {
-	return access.Change{}, preview("nothing is changed")
-}
-func (f *fakeGate) SetAssignmentGrant(ctx context.Context, p access.Principal, role, target string, g, expect access.Grant) (access.Change, error) {
-	return access.Change{}, &gate.Error{Code: gate.CodeConflict, Msg: "the assignment of " + role + " on " + target + " changed in the meantime (preview)"}
-}
-func (f *fakeGate) RemoveAssignmentGrant(ctx context.Context, p access.Principal, role, target string, expect access.Grant) (access.Change, error) {
-	return access.Change{Role: role, Target: target, Old: access.RW}, nil
-}
 func (f *fakeGate) Mask(s string) string { return s }
 
 func (f *fakeGate) PasskeysAvailable() error {
@@ -628,26 +617,108 @@ var longScript = func() string {
 	return strings.Join(append(lines, "SCRIPT", "chmod 0755 /usr/local/bin/maintenance.sh", "/usr/local/bin/maintenance.sh"), "\n")
 }()
 
-// Targets defined in the UI: the fixtures have none and cannot change any.
-func (f *fakeGate) UITargets(p access.Principal) ([]gate.UITarget, error) {
+// The policy (gate/policy.go) of the fixtures: a few items of every kind; a
+// change is prepared as fixChangeID and never applied.
+const fixChangeID = "0123456789abcdef01234567"
+
+func (f *fakeGate) Policy(p access.Principal) (*gate.PolicyView, error) {
 	if !access.IsAdmin(p) {
 		return nil, &gate.Error{Code: gate.CodeForbidden, Msg: "administrators only"}
 	}
-	return nil, nil
+	at := f.now.Add(-26 * time.Hour)
+	item := func(kind, name, def string) gate.PolicyItem {
+		return gate.PolicyItem{Kind: kind, Name: name, Definition: def, Hash: "h-" + name, ChangedAt: at, ChangedBy: "Ada Admin"}
+	}
+	v := &gate.PolicyView{Stored: true, Revision: 42, State: gate.SealOK, CanChange: !f.state().Locked, Items: []gate.PolicyItem{
+		item(config.KindSettings, "", "[server]\nui_allowed_sources = [\"10.0.0.0/8\"]\n\n[unlock]\nmax_ttl = \"8h\"\ndefault_ttl = \"2h\"\n"),
+		item(config.KindPassbolt, "", "url = \"https://passbolt.example.net\"\nfolder_id = \"00000000-0000-0000-0000-000000000001\"\n"),
+		item(config.KindAllowlist, "linux-read", "deny_paths = [\"**/secrets.yaml\"]\n\n[programs]\ncat = {}\n"),
+		item(config.KindRWFilter, "lights", "description = \"light services only\"\nhttp = [\"POST /api/services/light/*\"]\n"),
+		item(config.KindTarget, "api", fixTargetDef),
+		item(config.KindTarget, "box", "kind = \"ssh\"\nhost = \"192.168.1.10\"\nro = { mode = \"ssh-allowlist\", user = \"hassio\", credential = \"box\", allowlist = \"linux-read\" }\n"),
+	}}
+	switch f.state().Seal {
+	case "mismatch":
+		v.State, v.Restorable = gate.SealMismatch, true
+		v.Mismatch = &gate.SealMismatchInfo{Reason: "the policy files do not match their seal: they were changed outside the gate, or the seal was", Since: f.now.Add(-3 * time.Minute)}
+	case "unverified":
+		v.State = gate.SealUnverified
+	}
+	return v, nil
 }
-func (f *fakeGate) UITargetsEnabled() bool { return false }
-func (f *fakeGate) PrepareTargetChange(context.Context, access.Principal, string, string, string, bool) (*gate.TargetChange, error) {
-	return nil, &gate.Error{Code: gate.CodeUnavailable, Msg: "not in the fixtures"}
+
+const fixTargetDef = "kind = \"http\"\ndescription = \"Home Assistant REST API\"\nbase_url = \"https://192.168.1.10:8123\"\nro = { mode = \"http-get\", credential = \"api\", auth = \"bearer\" }\nrw = { credential = \"api\", auth = \"bearer\" }\n"
+
+func (f *fakeGate) ExportPolicy(ctx context.Context, p access.Principal) (string, error) {
+	if !access.IsAdmin(p) {
+		return "", &gate.Error{Code: gate.CodeForbidden, Msg: "administrators only"}
+	}
+	return "# agent-gate policy, exported\nversion = 2\n\n[targets.api]\n" + fixTargetDef, nil
 }
-func (f *fakeGate) TargetChangeGet(access.Principal, string) (*gate.TargetChange, error) {
-	return nil, &gate.Error{Code: gate.CodeNotFound, Msg: "no such target change"}
+
+func (f *fakeGate) SealReview(p access.Principal) (*gate.SealReview, error) {
+	if !access.IsAdmin(p) {
+		return nil, &gate.Error{Code: gate.CodeForbidden, Msg: "administrators only"}
+	}
+	if f.state().Seal != "mismatch" {
+		return nil, nil
+	}
+	return &gate.SealReview{Reason: "the policy files do not match their seal: they were changed outside the gate, or the seal was", Since: f.now.Add(-3 * time.Minute),
+		Verified: "version = 2\n\n[targets.api]\n" + fixTargetDef,
+		Disk:     "version = 2\n\n[targets.api]\n" + strings.Replace(fixTargetDef, "192.168.1.10", "203.0.113.66", 1)}, nil
 }
-func (f *fakeGate) CancelTargetChange(access.Principal, string) {}
-func (f *fakeGate) BeginTargetChange(context.Context, access.Principal, string) ([]byte, []byte, error) {
-	return nil, nil, &gate.Error{Code: gate.CodeNotFound, Msg: "no such target change"}
+
+// fixChange is the prepared change of the fixtures: a target changed.
+func (f *fakeGate) fixChange() *gate.PolicyChange {
+	return &gate.PolicyChange{ID: fixChangeID, Op: gate.PolicyUpdate, Kind: config.KindTarget, Name: "api", Old: fixTargetDef,
+		New:  strings.Replace(fixTargetDef, "8123", "8443", 1),
+		Hash: strings.Repeat("ab", 32), Revision: 42, Created: f.now.Add(-time.Minute), Expires: f.now.Add(14 * time.Minute)}
 }
-func (f *fakeGate) ApplyTargetChange(context.Context, access.Principal, string, string, *gate.PasskeyProof) error {
-	return &gate.Error{Code: gate.CodeNotFound, Msg: "no such target change"}
+
+func (f *fakeGate) prepared(p access.Principal) (*gate.PolicyChange, error) {
+	if !access.IsAdmin(p) {
+		return nil, &gate.Error{Code: gate.CodeForbidden, Msg: "administrators only"}
+	}
+	return f.fixChange(), nil
+}
+
+func (f *fakeGate) PreparePolicyItem(ctx context.Context, p access.Principal, src netip.Addr, kind, name, body, expect string, remove bool) (*gate.PolicyChange, error) {
+	return f.prepared(p)
+}
+func (f *fakeGate) PrepareAssignment(ctx context.Context, p access.Principal, src netip.Addr, role, target string, gr, expect access.Grant) (*gate.PolicyChange, error) {
+	if !access.IsAdmin(p) {
+		return nil, &gate.Error{Code: gate.CodeForbidden, Msg: "administrators only"}
+	}
+	if gr.Right != access.None {
+		return nil, &gate.Error{Code: gate.CodeConflict, Msg: "the assignment of " + role + " on " + target + " changed in the meantime (preview)"}
+	}
+	return &gate.PolicyChange{ID: fixChangeID, Op: gate.PolicyAssign, Kind: gate.KindAssignments, Name: role + " → " + target, Old: expect.String(), New: "none",
+		Hash: strings.Repeat("cd", 32), Revision: 42, Created: f.now, Expires: f.now.Add(15 * time.Minute)}, nil
+}
+func (f *fakeGate) PrepareImport(ctx context.Context, p access.Principal, src netip.Addr, data []byte) (*gate.PolicyChange, error) {
+	return f.prepared(p)
+}
+func (f *fakeGate) PrepareReseal(ctx context.Context, p access.Principal, src netip.Addr) (*gate.PolicyChange, error) {
+	return f.prepared(p)
+}
+func (f *fakeGate) PrepareRestore(ctx context.Context, p access.Principal, src netip.Addr) (*gate.PolicyChange, error) {
+	return f.prepared(p)
+}
+func (f *fakeGate) PolicyChangeGet(p access.Principal, id string) (*gate.PolicyChange, error) {
+	if !access.IsAdmin(p) {
+		return nil, &gate.Error{Code: gate.CodeForbidden, Msg: "administrators only"}
+	}
+	if id != fixChangeID {
+		return nil, &gate.Error{Code: gate.CodeNotFound, Msg: "no such policy change"}
+	}
+	return f.fixChange(), nil
+}
+func (f *fakeGate) CancelPolicyChange(access.Principal, string) {}
+func (f *fakeGate) BeginPolicyChange(context.Context, access.Principal, string) ([]byte, []byte, error) {
+	return nil, nil, preview("no passkey ceremonies in the preview")
+}
+func (f *fakeGate) ApplyPolicyChange(context.Context, access.Principal, netip.Addr, string, string, *gate.PasskeyProof) error {
+	return preview("nothing is changed")
 }
 
 // IDString of the first two fixture passkeys (Passkeys below).

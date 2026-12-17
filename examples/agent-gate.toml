@@ -1,12 +1,27 @@
-# Example agent-gate configuration (schema version 2). No secrets here:
-# credentials are names of records ("ssh:<name>", "token:<name>", "key:<name>")
-# in the gate's own secret store (<state_dir>/secrets.json) or, with
-# a Passbolt section, resources of the gate's Passbolt folder.
+# Example agent-gate.toml (schema version 2). No secrets here: credentials are
+# names of records ("ssh:<name>", "token:<name>", "key:<name>") in the gate's
+# own secret store (<state_dir>/secrets.json) or, with a Passbolt section,
+# resources of the gate's Passbolt folder.
 #
-# Who may use which target is NOT in this file: permission roles (the Entra app
-# roles agent-gate-scope-<name>) are mapped to targets in
-# <state_dir>/assignments.json, seeded with
-#   agent-gate assignments set agent-gate-scope-site <target> ro|rw [--filter <rw-filter>]
+# Since 0006 a file like this holds two things (docs/hosting.md):
+#
+#  - The BOOTSTRAP – server.url, listen, tls, tls_cert, tls_key,
+#    trusted_proxy_hops, state_dir, audit_dir and the entra table – is read when the
+#    gate starts: from a file holding only these (agent-gate serve --config,
+#    optional) and/or the environment (AGENT_GATE_URL, AGENT_GATE_ENTRA_TENANT_ID,
+#    AGENT_GATE_ENTRA_CLIENT_ID, AGENT_GATE_MCP_CLIENT_IDS, AGENT_GATE_LISTEN or
+#    PORT, AGENT_GATE_TLS, AGENT_GATE_TRUSTED_PROXY_HOPS, AGENT_GATE_STATE_DIR,
+#    AGENT_GATE_AUDIT_DIR). A bootstrap file with any policy in it is refused.
+#
+#  - Everything else is POLICY: imported as a whole on Settings → Import
+#    (bootstrap keys are ignored there, with a note), stored sealed in
+#    state_dir, and changed only on the settings page with an administrator's
+#    passkey. `agent-gate check-config agent-gate.toml` validates it offline.
+#
+# Who may use which target is the [assignments] section (permission role →
+# target → "ro" | "rw" | "rw:<rw-filter>"); permission roles are the Entra app
+# roles agent-gate-scope-<name>. Without the section an import keeps the
+# gate's assignments.
 version = 2
 
 [server]
@@ -24,13 +39,12 @@ tls_key      = "/etc/agent-gate/tls/privkey.pem"       # renewed in place (re-re
 # from AGENT_GATE_* environment variables, which override this file; PORT is the listen port when listen is unset.
 # tls                = "off"                           # default "on": the gate serves TLS with tls_cert / tls_key
 # trusted_proxy_hops = 1                               # default 0: X-Forwarded-For ignored, the connection's address counts
-state_dir    = "/var/lib/agent-gate"                   # assignments.json
+state_dir    = "/var/lib/agent-gate"                   # the sealed policy, assignments, secrets, passkeys
 audit_dir    = "/var/log/agent-gate"
+# policy (imported, changed on the settings page):
 mcp_allowed_sources = []                               # optional CIDRs allowed to reach /mcp and the metadata
 ui_allowed_sources  = []                               # optional CIDRs allowed to reach /admin – set it to the
                                                        # people's internal ranges whenever the gate is exposed
-ui_targets   = false                                   # true: administrators may define targets on the settings
-                                                       # page (targets.json in state_dir); off: only this file
 
 [entra]
 tenant_id = "11111111-2222-3333-4444-555555555555"
@@ -52,15 +66,6 @@ folder_id  = "00000000-0000-0000-0000-000000000001"
 [unlock]
 default_ttl = "8h"                                     # how long an activation opens a target without unlock_ttl
 max_ttl     = "12h"                                    # longest activation / unlock_ttl (hard cap 24h)
-
-[approval]
-# Passkey at approval (deploy.md §13): "required" = approving a write needs a
-# user-verified passkey / security key gesture bound to the request. Needs a
-# DNS host name in server.url (the RP ID; changing it invalidates every
-# registered passkey) and the optional claim auth_time in the ID token. A
-# target may override it with its own approval_passkey setting (the
-# target wins in both directions).
-passkey = "off"                                        # "off" (default) | "required"
 
 # Forward every audit record to a remote syslog receiver as it is written (RFC 5424,
 # octet-counting framing over TCP/TLS – the receiver must support it and accept
@@ -112,7 +117,6 @@ agent_notes = "OpenWrt. Read the configuration with uci show <package> (network,
 host        = "192.168.1.1"
 host_key    = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampl2"
 unlock_ttl  = "1h"                       # root on the router: open for one hour after an activation
-# approval_passkey = "required"          # e.g. require a passkey here even while [approval] passkey = "off"
 ro = { mode = "ssh-allowlist", user = "root", credential = "router", allowlist = "openwrt-read" }
 rw = { user = "root", credential = "router" }
 
@@ -319,3 +323,13 @@ nft      = { first_arg_in = ["list"] }
 # description = "deploy automations and packages from git"
 # put = ["/config/automations.yaml", "/config/packages/**"]
 # --- end of example ---
+
+# ── assignments ─────────────────────────────────────────────────────────────
+# permission role (Entra app role) → target → "ro" | "rw" | "rw:<rw-filter>"
+[assignments.agent-gate-scope-site]
+ha-api = "rw"
+ha-ssh = "ro"
+router = "ro"
+
+[assignments.agent-gate-scope-viewer]
+cameras = "ro"

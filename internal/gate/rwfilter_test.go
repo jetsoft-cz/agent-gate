@@ -30,7 +30,7 @@ host = "127.0.0.1"
 port = 1
 host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample"
 ro = { mode = "ssh-trusted", user = "reader", credential = "rbox", why = "test account" }
-rw = { user = "root", credential = "rbox" }
+rw = { user = "reader", credential = "rbox" } # one record: one user (the credential binding, 0006)
 
 [rw_filters.lights]
 description = "light services"
@@ -253,7 +253,7 @@ func TestRWFilterReCheckedAtApproval(t *testing.T) {
 	if err := g.MayApprove(carol, r); code(err) != CodeRWFilter {
 		t.Fatalf("MayApprove after the filter changed: %v", err)
 	}
-	if _, err := g.Approve(ctx, carol, r.ID, r.Hash); code(err) != CodeRWFilter {
+	if _, err := approveT(t, g, ctx, carol, r.ID, r.Hash); code(err) != CodeRWFilter {
 		t.Fatalf("Approve after the filter changed: %v", err)
 	}
 	var denied []string
@@ -286,7 +286,7 @@ func TestRWFilterReCheckedAtApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done, err := g.Approve(ctx, carol, r2.ID, r2.Hash)
+	done, err := approveT(t, g, ctx, carol, r2.ID, r2.Hash)
 	if err != nil {
 		t.Fatalf("approve after the filter was removed: %v", err)
 	}
@@ -346,7 +346,7 @@ func TestRWFilterReCheckedBeforeEachStep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done, err := g.Approve(ctx, carol, r.ID, r.Hash)
+	done, err := approveT(t, g, ctx, carol, r.ID, r.Hash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +407,7 @@ func TestRWFilterSSHCanonical(t *testing.T) {
 			t.Fatalf("%q stored as %q, want %q", tt.in, r.Steps[0].Exec, tt.stored)
 		}
 		n := len(srv.Received())
-		done, err := g.Approve(ctx, carol, r.ID, r.Hash)
+		done, err := approveT(t, g, ctx, carol, r.ID, r.Hash)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -440,7 +440,7 @@ func TestRWFilterSSHCanonical(t *testing.T) {
 		t.Fatalf("unfiltered: %+v %v", r, err)
 	}
 	grant(t, g, "agent-gate-scope-restart", "rbox", access.Grant{Right: access.RW, Filter: "restart"})
-	if _, err := g.Approve(ctx, carol, r.ID, r.Hash); code(err) != CodeRWFilter {
+	if _, err := approveT(t, g, ctx, carol, r.ID, r.Hash); code(err) != CodeRWFilter {
 		t.Errorf("raw command under a filter: %v", err)
 	}
 }
@@ -585,7 +585,7 @@ host = "127.0.0.1"
 port = 1
 host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample"
 ro = { mode = "ssh-trusted", user = "reader", credential = "rbox", why = "test account" }
-rw = { user = "root", credential = "rbox" }
+rw = { user = "reader", credential = "rbox" } # one record: one user (the credential binding, 0006)
 
 [rw_filters.restart]
 description = "restart or check Home Assistant core"
@@ -631,7 +631,7 @@ func TestRWFilterSSHPrefix(t *testing.T) {
 	if r.Hash != approval.Hash("rbox", []approval.Step{{Exec: s.Exec, Prefix: pfx}}) || r.Hash == approval.Hash("rbox", []approval.Step{{Exec: s.Exec}}) {
 		t.Fatal("hash does not cover the prefix")
 	}
-	done, err := g.Approve(ctx, carol, r.ID, r.Hash)
+	done, err := approveT(t, g, ctx, carol, r.ID, r.Hash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -649,18 +649,18 @@ func TestRWFilterSSHPrefix(t *testing.T) {
 	if err := g.MayApprove(carol, r); code(err) != CodeRWFilter || !strings.Contains(err.Error(), "fixed prefix") {
 		t.Fatalf("MayApprove after the prefix changed: %v", err)
 	}
-	if _, err := g.Approve(ctx, carol, r.ID, r.Hash); code(err) != CodeRWFilter {
+	if _, err := approveT(t, g, ctx, carol, r.ID, r.Hash); code(err) != CodeRWFilter {
 		t.Fatalf("Approve after the prefix changed: %v", err)
 	}
 	// the other filter's prefix does not take over either: the stored one is what was shown
 	grant(t, g, "agent-gate-scope-lights", "rbox", access.Grant{Right: access.None})
-	if _, err := g.Approve(ctx, carol, r.ID, r.Hash); code(err) != CodeRWFilter {
+	if _, err := approveT(t, g, ctx, carol, r.ID, r.Hash); code(err) != CodeRWFilter {
 		t.Fatalf("Approve with another filter deciding: %v", err)
 	}
 	// restored: approvable again, and the stored prefix runs
 	grant(t, g, "agent-gate-scope-lights", "rbox", access.Grant{Right: access.RW, Filter: "restart"})
 	g.conf().RWFilter("restart").SSHPrefix = pfx
-	done, err = g.Approve(ctx, carol, r.ID, r.Hash)
+	done, err = approveT(t, g, ctx, carol, r.ID, r.Hash)
 	if err != nil {
 		t.Fatal(err)
 	}

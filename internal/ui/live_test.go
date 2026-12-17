@@ -247,7 +247,7 @@ func TestLiveNoCrossPersonNotifications(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.Activate(t, principalOf(carol)) // an activation: every stream checks its own person's
-	if _, err := e.Gate.Approve(context.Background(), principalOf(carol), r.ID, r.Hash); err != nil {
+	if _, err := gatetest.Approve(t, e.Gate, context.Background(), principalOf(carol), r.ID, r.Hash); err != nil {
 		t.Fatal(err)
 	}
 	waitFinal(t, e, carol, r.ID)
@@ -760,6 +760,7 @@ func TestFragmentsAuthorization(t *testing.T) {
 	// as the page does
 	al := e.signedIn(t, alice)
 	al.unlock(t, url.Values{"otp": {gatetest.OTP}})
+	al.passkey(t) // approval always needs one (0006)
 	_, frag = al.get(t, "/?fragment=pending")
 	if !strings.Contains(frag, "alice&#39;s command") || !strings.Contains(frag, `name="hash" value="`+r.Hash+`"`) || !strings.Contains(frag, `name="csrf" value="`+al.csrf+`"`) {
 		t.Errorf("own pending fragment: %s", frag)

@@ -24,19 +24,14 @@ func configDefault() string {
 const usage = `usage:
   agent-gate serve [--config /etc/agent-gate/agent-gate.toml]   (default: $AGENT_GATE_CONFIG)
       serve MCP at <url>/mcp (Entra access tokens) and the UI at <url>/admin (Entra sign-in)
-      on one address; people unlock with a passkey (the gate's own secret store in
-      <state_dir>/secrets.json), followed by an OTP where [passbolt] is set
+      on one address. The bootstrap (URL, Entra, listen, directories) comes from the file,
+      if there is one, and the environment (AGENT_GATE_*); the policy – targets, allowlists,
+      rw filters, sources, settings, assignments – is kept sealed in <state_dir> and changed
+      only on the settings page, with an administrator's passkey
 
   agent-gate check-config <file>
-      validate a configuration file
-
-  agent-gate assignments [--config <file>] list
-  agent-gate assignments [--config <file>] set agent-gate-scope-<name> <target> ro|rw [--filter <rw-filter>]
-  agent-gate assignments [--config <file>] remove agent-gate-scope-<name> <target>
-      inspect / seed <state_dir>/assignments.json (permission role → target;
-      a permission role is an Entra app role agent-gate-scope-<name>);
-      run as the service user; a running gate applies changes within 30 s
-      (bootstrap and scripting – day-to-day editing is in the admin UI)
+      validate a policy to import (a complete agent-gate.toml or an export of the settings
+      page): what the import would take, and what it ignores
 
   agent-gate secrets …
       the gate's own secret store: add / seal / import / remove / list, revoke, and
@@ -56,13 +51,9 @@ func main() {
 		if len(os.Args) != 3 {
 			fail(2, usage)
 		}
-		c, err := config.Load(os.Args[2])
-		if err != nil {
-			fail(1, err.Error())
-		}
-		fmt.Printf("ok: %d targets, %d allowlists\n", len(c.Targets), len(c.Allowlists))
+		checkConfig(os.Args[2])
 	case "assignments":
-		assignmentsCmd(os.Args[2:])
+		fail(2, "agent-gate assignments is no longer used: assignments are part of the policy – change them on the settings page (with your passkey), or import a policy with an [assignments] section")
 	case "enroll":
 		fail(2, "agent-gate enroll is no longer used: nothing is sealed – the Passbolt account key is a record of the gate's secret store, added with `agent-gate secrets passbolt-key`")
 	case "secrets":
@@ -89,4 +80,29 @@ func prompt(label string) []byte {
 func fail(code int, msg string) {
 	fmt.Fprintln(os.Stderr, msg)
 	os.Exit(code)
+}
+
+// checkConfig validates a policy document offline, as an import would read
+// it, and says what it holds and what an import ignores.
+func checkConfig(path string) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		fail(1, err.Error())
+	}
+	c, notes, err := config.ParseImport(b)
+	if err != nil {
+		fail(1, path+": "+err.Error())
+	}
+	for _, n := range notes {
+		fmt.Printf("note: %s\n", n)
+	}
+	fmt.Printf("ok: %d targets, %d allowlists, %d rw filters, %d sources", len(c.Targets), len(c.Allowlists), len(c.RWFilters), len(c.Sources))
+	if c.HasAssignments() {
+		n := 0
+		for _, m := range c.Assignments {
+			n += len(m)
+		}
+		fmt.Printf(", %d assignments", n)
+	}
+	fmt.Println()
 }

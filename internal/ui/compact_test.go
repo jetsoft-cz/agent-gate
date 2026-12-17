@@ -530,7 +530,7 @@ func TestViewAll(t *testing.T) {
 		}
 	}
 	// the admin rejects from the dashboard (the gate allows that), cannot approve
-	a.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}})
+	a.approve(t, r.ID, url.Values{"hash": {r.Hash}})
 	if got, _ := e.Gate.RWGet(principalOf(alice), r.ID); got.State != approval.Pending {
 		t.Fatal("admin approved")
 	}

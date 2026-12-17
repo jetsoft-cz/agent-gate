@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -163,9 +164,12 @@ type Gate struct {
 	// cfg is the configuration in effect: the file's (base) plus the targets
 	// defined in the UI (targets.go). It is replaced as a whole when a UI
 	// target changes; read it only through conf().
-	cfg       atomic.Pointer[config.Config]
-	base      *config.Config // the configuration file, as loaded
-	uiTargets uiTargetState
+	cfg        atomic.Pointer[config.Config]
+	base       *config.Config // the configuration file, as loaded
+	pol        policyState    // the policy kept in the state directory (policy.go)
+	policyHook PolicyHook
+	mintHC     *http.Client // minters' HTTP client (tests)
+	passboltHC *http.Client // the Passbolt source's HTTP client (tests)
 	// defMu orders target changes against writes: submitting and approving a
 	// write and running each approved step hold it for reading, a change of a
 	// UI target holds it for writing (targets.go). targetRev counts the
@@ -223,7 +227,7 @@ func New(cfg *config.Config, v *vault.Vault, d *access.Decider) *Gate {
 	g.cfg.Store(cfg)
 	g.pk.dir = cfg.Server.StateDir
 	g.minters, _ = buildMinters(cfg, nil) // cfg is validated; a failing access has no minter (target_error)
-	v.OnWipe(g.mintWiped)
+	v.OnWipe(func() { g.mintWiped(); g.pol.dropKey() })
 	g.unauth = ratelimit.NewBudget[struct{}](unauthBudget, unauthWindow, 1, func() time.Time { return g.now() })
 	d.Store().OnReload(g.assignmentsReloaded)
 	return g
@@ -231,6 +235,9 @@ func New(cfg *config.Config, v *vault.Vault, d *access.Decider) *Gate {
 
 // conf is the configuration in effect (the file's targets and the UI's).
 func (g *Gate) conf() *config.Config { return g.cfg.Load() }
+
+// Config is the configuration in effect: the bootstrap and the policy (0006).
+func (g *Gate) Config() *config.Config { return g.conf() }
 
 // otpGuard enforces the OTP limits (see otpPersonMax). An attempt reserves a
 // slot – per person and gate-wide – before Passbolt is asked, so parallel
@@ -380,7 +387,10 @@ func clipEvent(e audit.Event) audit.Event {
 	e.Session, e.Source = Clip(e.Session), Clip(e.Source)
 	e.Target, e.Request, e.Method, e.Code = Clip(e.Target), Clip(e.Request), Clip(e.Method), Clip(e.Code)
 	msgMax := maxAuditText
-	if e.Type == audit.TypeTarget {
+	switch e.Type {
+	case audit.TypePolicy:
+		msgMax = maxPolicyAuditText
+	case audit.TypeTarget:
 		msgMax = maxTargetAuditText
 	}
 	e.Command, e.Path, e.Message = clipText(e.Command, maxAuditText), clipText(e.Path, maxAuditText), clipText(e.Message, msgMax)
@@ -569,6 +579,9 @@ func (g *Gate) authorize(p access.Principal, target string, need access.Right) (
 	if !access.MaySignIn(p) {
 		return config.Target{}, errSignIn()
 	}
+	if err := g.policyRefusal(); err != nil {
+		return config.Target{}, err
+	}
 	if access.ValidateTarget(target) != nil { // not a possible name: not echoed (errNotFound)
 		return config.Target{}, errNotFound(target)
 	}
@@ -647,20 +660,17 @@ func (l *lease) secretWithMeta(ctx context.Context, kind vault.Kind, name string
 	return b, meta, nil
 }
 
-// bound checks the binding of a UI target's credential for every access of
-// the target that uses it (targets from the configuration file are not
-// checked: they are deployed by a human).
+// bound checks the binding of a credential for every access of the target
+// that uses it: since 0006 every target is defined in the UI, so the record
+// must name what it may be used for (config.CheckBinding).
 func (l *lease) bound(name string, meta vault.Meta) error {
-	if l.target.Origin != config.OriginUI {
-		return nil
-	}
 	used := false
 	for _, a := range []*config.Access{l.target.RO, l.target.RW} {
 		if a == nil || a.Credential != name {
 			continue
 		}
 		used = true
-		if err := config.CheckBinding(l.target, a, a == l.target.RO, meta.URI, meta.Username, meta.ReadOnly); err != nil {
+		if err := config.CheckBinding(l.target, a, a == l.target.RO, meta.Binding()); err != nil {
 			return err
 		}
 	}
@@ -907,7 +917,8 @@ func otpError(err error) error {
 
 // activationTTL is the time an activation of p lasts: the ttl asked for (0:
 // every target for its own time; otherwise between 1m and max_ttl), never
-// longer than the longest target time among p's visible targets.
+// longer than the longest target time among p's visible targets (an
+// administrator without targets on a gate with a stored policy: default_ttl).
 func (g *Gate) activationTTL(p access.Principal, ttl time.Duration) (time.Duration, error) {
 	if !access.MaySignIn(p) {
 		return 0, errSignIn()
@@ -919,6 +930,12 @@ func (g *Gate) activationTTL(p access.Principal, ttl time.Duration) (time.Durati
 	var longest time.Duration
 	for _, name := range g.access.VisibleTargets(p) {
 		longest = max(longest, g.conf().TargetTTL(name))
+	}
+	if longest == 0 && access.IsAdmin(p) && g.pol.stored() {
+		// an administrator without targets still activates where the policy
+		// is stored: changing it needs a live activation (0006), and on a new
+		// gate nothing is assigned to anybody yet
+		longest = max(g.conf().Unlock.DefaultTTL.Duration, time.Minute)
 	}
 	if longest == 0 {
 		return 0, errf(CodeForbidden, "no targets are assigned to you – ask an administrator")

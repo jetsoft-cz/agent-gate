@@ -8,6 +8,7 @@ import (
 
 	"github.com/jetsoft-cz/agent-gate/internal/access"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
+	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/exec/httpexec"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey/passkeytest"
 	"github.com/jetsoft-cz/agent-gate/internal/vault/local"
@@ -43,7 +44,7 @@ func newLocalVaultEnv(t *testing.T) *lvEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := local.Seal(info.StoreKey, []local.Plain{{Name: "token:api", Secret: []byte("SECRET-TOKEN")}})
+	b, err := local.Seal(info.StoreKey, []local.Plain{{Name: "token:api", Secret: []byte("SECRET-TOKEN"), URI: e.g.conf().Targets["api"].BaseURL, Description: config.ReadOnlyMarker}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,7 +343,7 @@ func TestLocalVaultGrantAndRemove(t *testing.T) {
 // A gate built without its store (only tests build one) unlocks nothing with
 // a passkey.
 func TestLocalVaultNotSetUp(t *testing.T) {
-	e := newPasskeyEnv(t, "")
+	e := newPasskeyEnv(t)
 	ctx := context.Background()
 	if e.g.VaultAccess(alice).Local {
 		t.Fatal("a store without SetLocalVault")
