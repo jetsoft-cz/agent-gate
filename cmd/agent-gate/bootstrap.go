@@ -77,3 +77,14 @@ func (f *forwarding) close() {
 		fw.Close(audit.FlushTimeout)
 	}
 }
+
+// loadBootstrapFile is the listen address a bootstrap file and the given
+// environment come to, for `service install` (empty and an error when the
+// bootstrap does not load).
+func loadBootstrapFile(path string, getenv func(string) string) (string, error) {
+	c, err := config.LoadBootstrap(path, path != "", getenv)
+	if err != nil {
+		return "", err
+	}
+	return c.Server.Listen, nil
+}

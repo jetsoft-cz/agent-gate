@@ -43,7 +43,20 @@ func logAssignmentWarnings(logf func(string, ...any), d *access.Decider) {
 	}
 }
 
+// serve is `agent-gate serve` in the foreground: Ctrl-C or SIGTERM ends it.
 func serve(args []string) {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := serveRun(ctx, args); err != nil {
+		stop()
+		fail(1, err.Error())
+	}
+}
+
+// serveRun is the gate until ctx ends (a signal in the foreground, the
+// service manager's stop request under a service). Startup errors end the
+// process through die; an error returned is a server that stopped by itself.
+func serveRun(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	cfgPath := fs.String("config", configDefault(), "bootstrap file (optional when the environment has everything)")
 	fs.Parse(args)
@@ -54,7 +67,7 @@ func serve(args []string) {
 	// settings page.
 	cfg, err := loadBootstrap(*cfgPath)
 	if err != nil {
-		log.Fatal(err)
+		die(err)
 	}
 	if err := lockMemory(); err != nil {
 		// Expected in a container or on a platform service (H10 of 0006):
@@ -64,13 +77,13 @@ func serve(args []string) {
 
 	auditLog, err := audit.Open(cfg.Server.AuditDir, 0)
 	if err != nil {
-		log.Fatal(err)
+		die(err)
 	}
 	defer auditLog.Close()
 
 	// A fresh volume (container) has no state directory yet.
 	if err := os.MkdirAll(cfg.Server.StateDir, 0o700); err != nil {
-		log.Fatal(err)
+		die(err)
 	}
 	if _, err := os.Stat(filepath.Join(cfg.Server.StateDir, "targets.json")); err == nil {
 		log.Printf("warning: %s is IGNORED: targets defined in the UI before 0006 are not part of the sealed policy – export them from the old gate (or copy their definitions) and import them on Settings → Import",
@@ -115,7 +128,7 @@ func serve(args []string) {
 	})
 	// The policy (policy.json, assignments.json, policy.seal in state_dir).
 	if err := g.LoadPolicy(cfg.Server.StateDir); err != nil {
-		log.Fatalf("policy: %v", err)
+		die(fmt.Errorf("policy: %w", err))
 	}
 	rev, _, problem, _ := g.PolicyStatus()
 	if problem != "" {
@@ -130,16 +143,13 @@ func serve(args []string) {
 		log.Printf("warning: %v", err)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	// One publicly trusted certificate, renewed in place (e.g. lego / certbot)
 	// and re-read without a restart.
 	var tlsConfig *tls.Config
 	if cfg.TLSEnabled() {
 		cert, err := pki.LoadFileCert(cfg.Server.TLSCert, cfg.Server.TLSKey)
 		if err != nil {
-			log.Fatal(err)
+			die(err)
 		}
 		tlsConfig = cert.TLSConfig()
 	}
@@ -148,7 +158,7 @@ func serve(args []string) {
 	// if Entra is unreachable the gate exits and systemd restarts it.
 	verifier, err := entra.NewVerifier(ctx, cfg.EntraConfig())
 	if err != nil {
-		log.Fatal(err)
+		die(err)
 	}
 	mcpHandler := mcpserver.Handler(mcpserver.Options{
 		Gate: g, Verifier: verifier,
@@ -164,7 +174,7 @@ func serve(args []string) {
 	// client secret that could expire and silently break the UI.
 	auth, err := entra.NewAuthenticator(ctx, cfg.EntraConfig(), cfg.RedirectURL())
 	if err != nil {
-		log.Fatal(err)
+		die(err)
 	}
 
 	// One server: /mcp and the metadata for agents, /admin for people.
@@ -203,11 +213,13 @@ func serve(args []string) {
 		log.Printf("warning: plain HTTP without trusted_proxy_hops: every client is seen with the proxy's address (limits, *_allowed_sources)")
 	}
 
+	var serverErr error
 	select {
 	case <-ctx.Done():
 	case err := <-errc:
 		if !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("server error: %v", err)
+			serverErr = fmt.Errorf("server error: %w", err)
 		}
 	}
 	g.Shutdown()
@@ -215,4 +227,5 @@ func serve(args []string) {
 	defer cancel()
 	srv.Shutdown(shutdown)
 	fmt.Fprintln(os.Stderr, "agent-gate stopped, all activations ended and secrets wiped")
+	return serverErr
 }

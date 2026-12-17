@@ -119,30 +119,76 @@ runner. A change of the identity key that nobody made is a warning sign in the s
 
 ## 6. Running it
 
-Any Linux machine in the site's network with outbound HTTPS to the gate. A systemd unit:
+**In a terminal:** `agent-gate runner --config <file>` stays in the foreground, ends on Ctrl-C or SIGTERM, and prints its log on stdout.
 
-```ini
-[Unit]
-Description=agent-gate runner
-After=network-online.target
-Wants=network-online.target
+**As a service** (Linux with systemd, Windows): §7. Restrict what the runner's machine may reach to the listed destinations if the
+network allows it: the list in the file is the runner's own check, a firewall is a second one. Updates are installed by the site's
+people; the gate cannot update a runner. The gate side needs WebSockets passed through by whatever terminates TLS in front of it
+([deploy.md](deploy.md) §4), and every runner must be able to reach the gate's URL **outbound on 443** (or the port in the URL) and
+trust the gate's certificate – a gate with a self-signed certificate is not reachable for a runner either.
 
-[Service]
-ExecStart=/usr/local/bin/agent-gate runner --config /etc/agent-gate/runner.toml
-User=agent-gate-runner
-Restart=always
-RestartSec=5
-NoNewPrivileges=yes
-ProtectSystem=strict
-ReadWritePaths=/etc/agent-gate
-PrivateTmp=yes
+## 7. Install as a service
 
-[Install]
-WantedBy=multi-user.target
+Releases carry ready binaries (`agent-gate_<version>_<os>_<arch>[.exe]`, linux and windows, amd64 and arm64) and a `SHA256SUMS`
+file, built by `.github/workflows/release.yml` from a tag `v*`. The same command installs the gate as a service
+([deploy.md §4.4](deploy.md)); `--mode runner` makes it a runner. First write the runner's file (§1; its `gate_key` and
+the destinations come from the gate's Settings → Runners page).
+
+**Linux (systemd)**
+
+```sh
+V=v1.0.0   # the release
+curl -fsSLO https://github.com/jetsoft-cz/agent-gate/releases/download/$V/agent-gate_${V}_linux_amd64
+curl -fsSLO https://github.com/jetsoft-cz/agent-gate/releases/download/$V/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS          # must say: agent-gate_..._linux_amd64: OK
+sudo install -m 0755 agent-gate_${V}_linux_amd64 /usr/local/bin/agent-gate
+sudo agent-gate service install --mode runner --config ./runner.toml
+agent-gate service status --mode runner
 ```
 
-Restrict what the runner's machine may reach to the listed destinations if the network allows it: the list in the
-file is the runner's own check, a firewall is a second one. Updates are installed by the site's people; the gate
-cannot update a runner.
+`install` (as root) creates the system user `agent-gate-runner` if it is missing, the directory `/var/lib/agent-gate-runner`
+(mode 0700, owned by that user), copies the file there as `runner.toml` (the runner's key and status are created beside it: `runner.key`,
+`runner.status.json`), writes `/etc/systemd/system/agent-gate-runner.service`, runs `daemon-reload` and `enable --now`. The unit is
+hardened (no capabilities, `ProtectSystem=strict`, only the data directory writable, system calls filtered); the same text is in
+[`packaging/systemd/agent-gate-runner.service`](../packaging/systemd/agent-gate-runner.service) for installing by hand. The binary must
+not be under `/home` or `/tmp` (the unit cannot run it there). The log is the journal: `journalctl -u agent-gate-runner`; set `log_file`
+in the file (§1) for a copy the gate cannot erase, under the data directory.
+Options: `--name`, `--data`, `--account <user>`, `--no-start`.
 
-The gate side needs WebSockets passed through by whatever terminates TLS in front of it ([deploy.md](deploy.md) §4).
+*Not run on a systemd machine from this repository: the unit text is generated and tested, the commands (`useradd`, `systemctl`) are not.*
+
+**Windows**
+
+From an **elevated** PowerShell (the command refuses otherwise):
+
+```powershell
+$V = "v1.0.0"
+$base = "https://github.com/jetsoft-cz/agent-gate/releases/download/$V"
+New-Item -ItemType Directory "C:\Program Files\agent-gate" -Force
+Invoke-WebRequest "$base/agent-gate_${V}_windows_amd64.exe" -OutFile "$env:TEMP\agent-gate.exe"
+Invoke-WebRequest "$base/SHA256SUMS" -OutFile "$env:TEMP\SHA256SUMS"
+# the hash in SHA256SUMS for the file must equal this one:
+(Get-FileHash "$env:TEMP\agent-gate.exe" -Algorithm SHA256).Hash.ToLower()
+Select-String "windows_amd64" "$env:TEMP\SHA256SUMS"
+Move-Item "$env:TEMP\agent-gate.exe" "C:\Program Files\agent-gate\agent-gate.exe" -Force
+& "C:\Program Files\agent-gate\agent-gate.exe" service install --mode runner --config .\runner.toml
+& "C:\Program Files\agent-gate\agent-gate.exe" service status --mode runner
+```
+
+Keep the binary in a directory only administrators can write (`C:\Program Files` is): the service runs it.
+`install` creates the service `agent-gate-runner` (automatic, delayed start; restarts after a failure after 5 s, 30 s and 2 min),
+the account `NT SERVICE\agent-gate-runner` (a virtual account that exists for this service alone – not LocalSystem, no password),
+the directory `%ProgramData%\agent-gate-runner` closed to **Administrators, SYSTEM and that account** (permissions not inherited; read
+back and checked after they are set) and copies the file there as `runner.toml`. The key (`runner.key`), the status file and the
+service's log (`logs\agent-gate-runner.log`, 8 MB, three older files kept) live in that directory; start errors are also in the Windows
+Event Log (source `agent-gate`). Options: `--name`, `--data`, `--account` (e.g. a domain service account for a destination that needs
+one – then give the account the right *Log on as a service*), `--no-start`.
+
+**Updating the binary:** download and verify the new one as above, then `service stop --mode runner`, replace the file,
+`service start --mode runner` (Linux: `sudo systemctl restart agent-gate-runner` after replacing it). The key, the id and the approval stay.
+
+**Uninstalling:** `agent-gate service uninstall --mode runner` stops and removes the service (and the Linux unit). The data directory,
+with the runner's key, is left: delete it yourself, and remove the runner on the gate's Runners page.
+
+`agent-gate service status --mode runner` prints the service's state and then the runner's own status (§3) read from its status file.
+On Windows the state needs no elevation; the runner's part reads the data directory and therefore does.

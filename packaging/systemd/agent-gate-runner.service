@@ -1,0 +1,45 @@
+# agent-gate as a service (docs/deploy.md §4.4, docs/runner.md §6). Written by `agent-gate service install`;
+# packaging/systemd/ holds the same text for installing by hand.
+[Unit]
+Description=agent-gate runner
+Documentation=https://github.com/jetsoft-cz/agent-gate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent-gate-runner
+Group=agent-gate-runner
+ExecStart=/usr/local/bin/agent-gate runner --config /var/lib/agent-gate-runner/runner.toml
+Restart=on-failure
+RestartSec=5
+
+# The state directory holds the encrypted store, the passkeys, the policy and the audit (or the runner's key).
+ReadWritePaths=/var/lib/agent-gate-runner
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

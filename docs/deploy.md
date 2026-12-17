@@ -198,6 +198,119 @@ publicly trusted certificate and key, name them in a bootstrap file (`[server] t
 change (checked every minute), so renew them in place with certbot or lego; no restart. The name must be reachable by every
 client; the certificate may come from a DNS-01 challenge if the gate is not exposed to the internet.
 
+### 4.4 On your own server (Linux or Windows) as a service
+
+The same binary runs the full gate as a service: `agent-gate service install --mode gate`. (`--mode runner` is the runner,
+[runner.md §7](runner.md).) Releases carry ready binaries and `SHA256SUMS` (download and verify as in runner.md §7); put the
+binary where only administrators can write (`/usr/local/bin`, `C:\Program Files\agent-gate`). Where to host, who can reach it
+and where the certificate comes from is §4.5 – decide that first: the host name is fixed by the first passkey.
+
+**Settings.** The same bootstrap as the container (§3): `AGENT_GATE_URL`, `AGENT_GATE_ENTRA_TENANT_ID`, `AGENT_GATE_ENTRA_CLIENT_ID`,
+`AGENT_GATE_MCP_CLIENT_IDS`, `AGENT_GATE_LISTEN` (e.g. `0.0.0.0:443`), and the TLS files. They reach the service in one of two ways:
+
+- **`--env KEY=VALUE` (repeatable) and `--env-file <file>`** at install – kept by the service: on Windows in the service's `Environment` registry
+  value (read by the SCM and put into the process's environment; the service key is readable by any signed-in user, so only bootstrap
+  values, **no secrets**, belong there – the gate has none in its bootstrap), on Linux in `/etc/agent-gate/<name>.env` (root, 0600;
+  the unit reads it with `EnvironmentFile=-`). Only `AGENT_GATE_*`, `PORT`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` and
+  `SSL_CERT_DIR` are accepted. Change them later by editing that file / value and restarting the service.
+- **`--config <bootstrap file>`** (`agent-gate.toml`, only the `[server]`/`[entra]` bootstrap, as in §3). **`tls_cert` and `tls_key` can be
+  given in a file only**, so a gate with its own certificate needs a file; the environment (higher precedence than the file) can still
+  override single values.
+
+Without `--config`, `service install` also sets `AGENT_GATE_STATE_DIR` and `AGENT_GATE_AUDIT_DIR` to `state` and `audit` under the data
+directory; with a file it does not (the environment would override the file's directories), so name them in the file.
+`install` warns when the bootstrap as the service will see it does not load.
+
+```powershell
+# Windows, elevated
+agent-gate service install --mode gate --config C:\ProgramData\agent-gate\agent-gate.toml `
+    --env AGENT_GATE_URL=https://gate.example.com
+agent-gate service status --mode gate
+```
+```sh
+# Linux, root
+sudo agent-gate service install --mode gate --config /etc/agent-gate/agent-gate.toml
+```
+
+**What install creates.**
+
+| | Windows | Linux |
+|---|---|---|
+| service | `agent-gate` (`--name`), automatic delayed start, restart after failure after 5 s / 30 s / 2 min | `/etc/systemd/system/agent-gate.service`, `Restart=on-failure`, `RestartSec=5`, enabled and started (`--no-start` to skip) |
+| account | `NT SERVICE\agent-gate`, a virtual account of this service alone (no password, not LocalSystem; `--account` for another) | system user `agent-gate`, created if missing, no login shell (`--account`) |
+| data directory | `%ProgramData%\agent-gate` (`--data`): `state`, `audit`, `logs`; only Administrators, SYSTEM and the account, not inherited | `/var/lib/agent-gate` (`--data`), 0700, owned by the user; the only writable path of the unit |
+| log | `<data>\logs\agent-gate.log` (8 MB, 3 old files), start errors also in the Event Log (source `agent-gate`) | the journal: `journalctl -u agent-gate` |
+| hardening | – (the account has no rights beyond its directory) | no new privileges, `ProtectSystem=strict`, `ProtectHome`, private `/tmp` and devices, kernel and clock protections, address families IP and Unix, no namespaces, `MemoryDenyWriteExecute`, `SystemCallFilter=@system-service`, empty capability set (`CAP_NET_BIND_SERVICE` only if the gate listens below 1024), `LimitMEMLOCK=infinity` |
+
+By hand on Linux: copy [`packaging/systemd/agent-gate.service`](../packaging/systemd/agent-gate.service) (a test keeps it equal to what `install`
+writes with the defaults), create the user and the 0700 directory, write `/etc/agent-gate/agent-gate.env`. `uninstall` stops and removes
+the service and leaves the data directory (it is the gate's state; see §15 for backup), the user and the environment file.
+
+**The data directory is the gate's state** – the encrypted store, the passkey registry, the policy and the audit. Only Administrators, SYSTEM and
+the service account may read it (Windows: checked by reading the permissions back after they are set); keep backups equally closed. Files
+in the certificate path must be readable by the service account too (Linux: not under `/home`, which the unit hides; give the `agent-gate` group
+read access to the key, e.g. in a certbot deploy hook).
+
+**Firewall.** Open the listen port (443 or the port in `AGENT_GATE_URL`) inbound – Windows: `New-NetFirewallRule -DisplayName agent-gate
+-Direction Inbound -Protocol TCP -LocalPort 443 -Action Allow` (the installer does not touch the firewall); Linux: `ufw allow 443/tcp` or the
+equivalent. The DNS name must be **stable**: passkeys are bound to it (§15); a changed name locks everybody out until `recover`.
+
+**Updating:** replace the binary and restart (`service stop`, copy, `service start`; Linux `systemctl restart agent-gate`). Every restart ends
+all activations (§11). **Memory:** on Linux the gate locks its memory (`mlockall`, `LimitMEMLOCK=infinity`); **on Windows there is no
+`mlock`**: the gate logs the warning of §11/H10 and its memory may be paged out – put the page file on an encrypted volume (BitLocker) or
+disable paging on a machine used only for this. **The security model is the container's** (0006 H1, H2): whoever administers the machine
+(a local administrator, whoever can replace the binary or read the process memory, a hypervisor or backup operator) owns the next unlock,
+and a copy of the data directory plus one person's passkey opens every secret. The service account and the directory permissions keep
+*other* local users and services out; they do not stop an administrator.
+
+**Not verified:** the Windows service (install, start, stop, recovery, the permissions on a real machine, `service run` under the SCM) and
+the systemd unit were not run for this section – the argument handling, the unit text, the service state machine (with a fake request
+channel) and the permissions check are unit-tested; see §16.
+
+### 4.5 Where to host and how the certificate is obtained – options, not decided
+
+Hosting and visibility are **not decided**; nothing below beyond §4.3 and §4.4 is built. What every option shares: **one certificate for
+the one host name that serves `/admin`, `/mcp` and `/runner`**, and it must be **publicly trusted** (or trusted by every browser, MCP
+client and runner that connects). **A self-signed certificate does not work**: WebAuthn refuses a page with a certificate error, so no
+passkey can be registered, and runners and clients would reject it as well. Runners always need the gate's URL **outbound on 443**
+(or its port), with a trusted certificate.
+
+| | 1. App Service / container behind the platform's TLS | 2. Own server on the internet, 443 open | 3. Own server, not reachable from the internet |
+|---|---|---|---|
+| certificate | the platform's (managed certificate / custom domain) | Let's Encrypt: external ACME client **or** built-in issuance (possible addition, not built) | Let's Encrypt **DNS-01** via an external client, or a company CA |
+| who renews | the platform | the ACME client (renewal written in place) | the ACME client, or the company's PKI |
+| restart on renewal | none (the platform) | none (see below) | none (see below) |
+| claude.ai / cloud MCP connector | yes | yes | **no** – the connector calls from the internet |
+| Claude Code, other clients on the network | yes | yes | yes |
+| runners | outbound 443 | outbound 443 | outbound 443 to the internal name |
+| built | the image (§4.1, §4.2, unverified) | the service (§4.4, unverified) + a client | the service (§4.4, unverified) + a client |
+
+**1. App Service or a container behind the platform's TLS.** §4.1/§4.2: plain HTTP behind the platform, `AGENT_GATE_TLS=off`,
+`trusted_proxy_hops` set; certificates are the platform's business. Reachable from the internet, so every client (cloud connectors
+included) can use it.
+
+**2. Own server, reachable from the internet on 443.** Certificate, either way:
+- *An external ACME client* (certbot or lego on Linux, win-acme on Windows) writing `tls_cert` and `tls_key`. With the HTTP-01 challenge the
+  client needs port 80 of this host for itself (the gate does not use it); TLS-ALPN-01 would need 443, which the gate holds, so it is not an option
+  for an external client; DNS-01 (option 3) needs no open port at all.
+- *Built-in issuance in the gate* – **NOT built.** A possible addition: a setting `tls = "acme"` using `golang.org/x/crypto/acme/autocert`
+  (TLS-ALPN-01 on 443; certificates cached in the state directory). It adds a dependency, needs 443 reachable from Let's Encrypt, and **cannot do
+  DNS-01**, so it would not help option 3. Until someone decides it is wanted, use an external client.
+
+**3. Own server not reachable from the internet** (internal name such as `gate.corp.example.com`). Either **Let's Encrypt with DNS-01**
+through an external client that can edit the zone (win-acme with a DNS plugin on Windows; certbot with a DNS plugin or lego on Linux) –
+the public CA signs a name in a public zone without reaching the host – or a **company CA** for domain-joined machines (the CA must be
+trusted by every client, browser and runner; **not usable with cloud MCP connectors**, which trust public CAs only, and in any case cannot
+reach an internal address). Clients: Claude Code and other MCP clients on a machine inside the network; a cloud connector needs option 1
+or 2 (a public address *and* a publicly trusted certificate). Runners and people must resolve the internal name.
+
+**Are the certificate files re-read without a restart? Yes.** `pki.FileCert` (`GetCertificate`, `internal/pki/reload.go:66-83`, set up by `pki.LoadFileCert` in `cmd/agent-gate/serve.go`)
+checks the modification time of both files (the later of the two, `reload.go:37-50`) at most once a minute, on a TLS handshake, and loads the new
+pair when it changed (`reload.go:75-76`, `reload()` at `:52`). A pair that does not load (certificate and key replaced one after the other,
+a broken file) keeps the previous certificate, is logged (`reload.go:77`) and is retried at the next check; so replace both files in one
+step in the renewal hook (write, then rename). No service restart is needed. At the *start* a missing or unreadable file is fatal. Not tried
+here against a real ACME client (win-acme, certbot, lego), nor has a renewal been waited for.
+
 ## 5. First run: the first administrator, the passkey, the secret store
 
 A new gate has an empty policy: no targets, nothing assigned, and **no secret store**. In the log: "the secret store … does not
@@ -477,6 +590,11 @@ From 0006 and the code's own limits; check these at the first deployment:
   refusal after more than 5 minutes). PRF is known to work in Chrome with Google Password Manager and Edge with a phone; not tested:
   Windows Hello, Firefox, Safari, hardware keys.
 - Runners were tested in-process, not across a real network, a proxy or the platform.
+- `agent-gate service` (§4.4, runner.md §7): the Windows service (install, start, stop, recovery actions, the permissions on a real directory, running under
+  the SCM, Event Log) and the systemd unit (`useradd`, `systemctl`, whether the hardening list lets the gate start, `EnvironmentFile` after `Environment`
+  precedence, `mlockall` under `MemoryDenyWriteExecute`) were **never run** – only the argument handling, the unit text, the service state machine with a
+  fake request channel, the log rotation and the permission check on a temporary directory are unit-tested. The release workflow was not run on GitHub.
+  A real ACME client renewing the certificate files (§4.5) was not tried.
 - Azure and GitHub minted credentials were tested against fakes, not live services; `put_file` against a fake GitHub and an in-process
   sshd, not BusyBox, OpenWrt or a real Home Assistant.
 - The race detector could not be run on the development machine (no C toolchain for cgo); the tests were run repeatedly instead.

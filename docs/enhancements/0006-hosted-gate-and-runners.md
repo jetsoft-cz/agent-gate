@@ -720,3 +720,20 @@ registered a passkey but does not hold the store cannot approve.
 
 To verify by hand: a real browser with a real passkey (PRF on every gesture: approve, policy change, secret change,
 removals), the gate on App Service behind its proxy, and a real runner (approval, an imposter gate, a shared address).
+
+## 16. As built: services and releases (2026-12-17)
+
+`agent-gate service install|uninstall|start|stop|status --mode gate|runner` runs the gate (`serve`) or a runner as one mechanism on both
+OSes: a Windows service (the binary speaks the SCM protocol itself, `golang.org/x/sys/windows/svc`; account `NT SERVICE\<name>`, data directory
+closed to Administrators, SYSTEM and that account and read back; logs in a size-capped file and the Event Log; recovery actions restart it) and a hardened
+systemd unit generated from one template (copies in `packaging/systemd/`, kept equal by a test). `serve` and `runner` now end on a context
+(`serveRun`, `runnerRun`), which the service handler cancels on Stop and Shutdown; a server that stops by itself now exits 1 (it exited 0 before, which
+`Restart=on-failure` would not restart). `.github/workflows/release.yml` builds four static binaries and `SHA256SUMS` from a tag `v*`
+(`agent-gate version`); `ci.yml` vets, tests and cross-builds. Operator text: [deploy.md §4.4](../deploy.md), [runner.md §7](../runner.md).
+**Not run:** the Windows service and the systemd unit on real machines, and the workflow on GitHub – unit tests and local cross-builds only.
+
+**Hosting: options recorded, decision open.** Where the gate runs and who can reach it is not decided: (1) App Service / a container behind
+the platform's TLS; (2) an own server reachable on 443 – a certificate from an external ACME client, or issuance built into the gate
+(`tls = "acme"`, `autocert` with TLS-ALPN-01; **not built**, cannot do DNS-01); (3) an own server not reachable from the internet – Let's Encrypt
+DNS-01 through an external client (win-acme, certbot, lego) writing `tls_cert`/`tls_key`, or a company CA. A cloud MCP connector needs (1) or (2);
+a self-signed certificate works in none (WebAuthn); runners need the gate's URL outbound on 443. Comparison: [deploy.md §4.5](../deploy.md).

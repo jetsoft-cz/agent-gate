@@ -3,12 +3,25 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"os"
 
 	"golang.org/x/term"
 
 	"github.com/jetsoft-cz/agent-gate/internal/config"
 )
+
+// version is set by the release build (-ldflags "-X main.version=v1.2.3").
+var version = "dev"
+
+// releaseVersion is the version for the runner's hello: empty for a build
+// that has none (the runner then reports what the build information says).
+func releaseVersion() string {
+	if version == "dev" {
+		return ""
+	}
+	return version
+}
 
 const defaultConfig = "/etc/agent-gate/agent-gate.toml"
 
@@ -45,6 +58,13 @@ const usage = `usage:
       offline, on a copy of secrets.json: give the store to a person's enrolled passkeys
       with the recovery key (asked for) – when no passkey that unlocks is left
 
+  agent-gate service install|uninstall|start|stop|status --mode gate|runner [--name n] [--config file]
+                [--data dir] [--account a] [--env KEY=VALUE]... [--env-file f] [--no-start]
+      run the gate (serve) or a runner as a service of this machine: a Windows service or a
+      systemd unit; needs an elevated prompt or root (docs/deploy.md §4.4, docs/runner.md §6)
+
+  agent-gate version
+
  Secrets are entered on the settings page (Settings → Secrets), with an administrator's
  passkey; there is no command for them.
 `
@@ -53,7 +73,12 @@ func main() {
 	if len(os.Args) < 2 {
 		fail(2, usage)
 	}
+	maybeRunAsWindowsService()
 	switch os.Args[1] {
+	case "version", "--version":
+		fmt.Println("agent-gate", version)
+	case "service":
+		serviceCmd(os.Args[2:])
 	case "check-config":
 		if len(os.Args) != 3 {
 			fail(2, usage)
@@ -86,9 +111,26 @@ func prompt(label string) []byte {
 	return b
 }
 
+// fatalHook, when set (a Windows service has no console), also receives
+// every message that ends the process.
+var fatalHook func(msg string)
+
 func fail(code int, msg string) {
 	fmt.Fprintln(os.Stderr, msg)
+	if fatalHook != nil {
+		fatalHook(msg)
+	}
 	os.Exit(code)
+}
+
+// die ends the process with err (what log.Fatal did, but visible to the
+// service manager's log as well).
+func die(err error) {
+	log.Print(err)
+	if fatalHook != nil {
+		fatalHook(err.Error())
+	}
+	os.Exit(1)
 }
 
 // checkConfig validates a policy document offline, as an import would read

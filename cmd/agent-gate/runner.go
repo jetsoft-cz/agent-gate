@@ -16,10 +16,34 @@ const defaultRunnerConfig = "/etc/agent-gate/runner.toml"
 
 // runnerCmd is `agent-gate runner [status] --config <file>`.
 func runnerCmd(args []string) {
-	status := len(args) > 0 && args[0] == "status"
-	if status {
-		args = args[1:]
+	if len(args) > 0 && args[0] == "status" {
+		runnerCmdStatus(args[1:])
+		return
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	runnerRun(ctx, args)
+}
+
+// runnerRun is the runner until ctx ends (a signal in the foreground, the
+// service manager's stop request under a service). Errors end the process
+// through fail.
+func runnerRun(ctx context.Context, args []string) {
+	cfg := runnerConfigFromArgs(args)
+	r, err := runner.New(cfg, runner.Options{Version: releaseVersion()})
+	if err != nil {
+		fail(1, err.Error())
+	}
+	fmt.Printf("runner id %s, public key %s\n(compare the id with the pending runner on the gate's Settings → Runners page before approving it)\n", r.ID(), r.PublicKey())
+	r.Run(ctx)
+}
+
+// runnerCmdStatus is `agent-gate runner status --config <file>`.
+func runnerCmdStatus(args []string) {
+	runnerStatus(runnerConfigFromArgs(args))
+}
+
+func runnerConfigFromArgs(args []string) *runner.Config {
 	fs := flag.NewFlagSet("runner", flag.ExitOnError)
 	path := fs.String("config", defaultRunnerConfig, "the runner's configuration file")
 	fs.Parse(args)
@@ -30,18 +54,7 @@ func runnerCmd(args []string) {
 	if err != nil {
 		fail(1, err.Error())
 	}
-	if status {
-		runnerStatus(cfg)
-		return
-	}
-	r, err := runner.New(cfg, runner.Options{})
-	if err != nil {
-		fail(1, err.Error())
-	}
-	fmt.Printf("runner id %s, public key %s\n(compare the id with the pending runner on the gate's Settings → Runners page before approving it)\n", r.ID(), r.PublicKey())
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	r.Run(ctx)
+	return cfg
 }
 
 func runnerStatus(cfg *runner.Config) {

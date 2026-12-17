@@ -75,7 +75,7 @@ The screenshots come from the UI preview with fixture data (`go test ./internal/
 
 ## Deployment
 
-One container image ([Dockerfile](Dockerfile)), one instance, always on, with a persistent volume. [docs/deploy.md](docs/deploy.md) is the guide for a first installation, in order: the Entra registrations ([scripts/entra-setup.ps1](scripts/entra-setup.ps1)), the container's settings, running it (an Azure App Service checklist, plain Docker), the first administrator's passkey and the secret store with its recovery key, the policy, secrets, runners, backup and recovery. The policy reference (targets, accounts on targets, filters, cloud APIs, file deploys) is [docs/policy.md](docs/policy.md); how credentials are stored: [docs/credentials.md](docs/credentials.md).
+Releases carry ready binaries (linux and windows, amd64 and arm64, with `SHA256SUMS`), and the gate or a runner can run as a Windows service or a systemd unit (`agent-gate service install --mode gate|runner`, [docs/deploy.md §4.4](docs/deploy.md), [docs/runner.md §7](docs/runner.md)); the packaged form is one container image ([Dockerfile](Dockerfile)), one instance, always on, with a persistent volume. [docs/deploy.md](docs/deploy.md) is the guide for a first installation, in order: the Entra registrations ([scripts/entra-setup.ps1](scripts/entra-setup.ps1)), the container's settings, running it (an Azure App Service checklist, plain Docker), the first administrator's passkey and the secret store with its recovery key, the policy, secrets, runners, backup and recovery. The policy reference (targets, accounts on targets, filters, cloud APIs, file deploys) is [docs/policy.md](docs/policy.md); how credentials are stored: [docs/credentials.md](docs/credentials.md).
 
 ## Status
 
