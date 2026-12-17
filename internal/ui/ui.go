@@ -133,6 +133,7 @@ type Gate interface {
 	ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, ttl time.Duration, opening gate.Opening) (int, error)
 	BeginVaultEnroll(ctx context.Context, p access.Principal) (options, pending []byte, err error)
 	FinishVaultEnroll(ctx context.Context, p access.Principal, proof *gate.VaultProof) (gate.VaultEnrolled, error)
+	RecoveryKeyStored(ctx context.Context, p access.Principal)
 	BeginVaultGrant(ctx context.Context, p access.Principal, toOID string) (options, pending []byte, err error)
 	FinishVaultGrant(ctx context.Context, p access.Principal, toOID string, proof *gate.VaultProof) (int, error)
 	VaultPeople(p access.Principal) ([]gate.VaultPerson, error)
@@ -198,10 +199,14 @@ type session struct {
 
 	// Passkey ceremony state – only here, in the server-side session, never
 	// in anything sent to the browser (passkeys.go).
-	approval      *ceremony      // the one approval ceremony in flight (a new begin replaces it)
-	vault         *vaultCeremony // the one vault ceremony in flight (vault.go)
-	registration  []byte         // pending blob of the registration ceremony in flight
-	stepUp        string         // token of a started step-up sign-in (in the sealed login cookie)
+	approval *ceremony      // the one approval ceremony in flight (a new begin replaces it)
+	vault    *vaultCeremony // the one vault ceremony in flight (vault.go)
+	// recoveryShown: this session was shown the recovery key of the secret
+	// store it created and has not confirmed storing it (vault.go). The key
+	// itself is never kept here.
+	recoveryShown bool
+	registration  []byte // pending blob of the registration ceremony in flight
+	stepUp        string // token of a started step-up sign-in (in the sealed login cookie)
 	stepUpExpires time.Time
 	mayRegister   time.Time // until when one registration may begin (after a fresh sign-in)
 }

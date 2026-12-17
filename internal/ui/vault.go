@@ -26,7 +26,9 @@ import (
 // flash message, a log or an error page.
 //
 //	UNLOCK        POST /activate/begin                → POST /activate/passkey
-//	enrol         POST /passkeys/vault/enroll/begin   → POST /passkeys/vault/enroll    (the first administrator gets the store with it)
+//	enrol         POST /passkeys/vault/enroll/begin   → POST /passkeys/vault/enroll    (the first administrator creates the store with it:
+//	                                                                                 the response shows the recovery key once)
+//	              POST /passkeys/vault/recovery         (field stored=yes: the recovery key was stored offline)
 //	grant         POST /passkeys/vault/grant/begin    → POST /passkeys/vault/grant     (field oid)
 //	remove person POST /passkeys/vault/remove                                        (administrators)
 
@@ -44,6 +46,7 @@ func (s *Server) vaultRoutes() []route {
 		{"POST " + path("/activate/passkey"), s.withSession(s.activatePasskey)},
 		{"POST " + path("/passkeys/vault/enroll/begin"), s.withSession(s.vaultEnrollBegin)},
 		{"POST " + path("/passkeys/vault/enroll"), s.withSession(s.vaultEnroll)},
+		{"POST " + path("/passkeys/vault/recovery"), s.withSession(s.vaultRecoveryConfirm)},
 		{"POST " + path("/passkeys/vault/grant/begin"), s.withSession(s.vaultGrantBegin)},
 		{"POST " + path("/passkeys/vault/grant"), s.withSession(s.vaultGrant)},
 		{"POST " + path("/passkeys/vault/remove"), s.withSession(s.vaultRemove)},
@@ -130,12 +133,54 @@ func (s *Server) vaultEnroll(w http.ResponseWriter, r *http.Request, ss *session
 		s.setFlash(ss, toneDanger, "no enrolment in progress – start again")
 	} else if res, err := s.gate.FinishVaultEnroll(r.Context(), ss.p, proof); err != nil {
 		s.setFlash(ss, toneDanger, "passkey not enrolled: "+errMsg(err))
-	} else if res.First {
-		s.setFlash(ss, toneSuccess, "passkey enrolled and given the secret store – you are its first administrator: you can UNLOCK now and grant the store to other people here")
+	} else if res.Created {
+		s.showRecoveryKey(w, ss, res)
+		return
 	} else if res.Already {
 		s.setFlash(ss, toneSuccess, "this passkey is already enrolled for unlocking")
 	} else {
 		s.setFlash(ss, toneSuccess, "passkey enrolled for unlocking – it opens the secret store once it is granted")
+	}
+	http.Redirect(w, r, path("/passkeys"), http.StatusSeeOther)
+}
+
+// showRecoveryKey answers the enrolment that created the secret store with
+// the recovery key – the only time it is ever shown. It is rendered straight
+// into the response of that POST (no redirect, no copy in the session, on
+// disk or in a log; every UI response is Cache-Control: no-store). A reload
+// would repeat the POST, whose ceremony is already gone from the session:
+// it shows an error, never the key again. The session remembers only that
+// a confirmation is due, for the confirmation step.
+func (s *Server) showRecoveryKey(w http.ResponseWriter, ss *session, res gate.VaultEnrolled) {
+	s.mu.Lock()
+	ss.recoveryShown = true
+	s.mu.Unlock()
+	d := struct {
+		header
+		Key, StoreKey, Recovery string
+	}{header: s.header(ss, "Recovery key", "passkeys"), Key: res.RecoveryKey, StoreKey: res.StoreKey, Recovery: res.Recovery}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	recoveryTmpl.Execute(w, d)
+}
+
+// vaultRecoveryConfirm is the confirmation that the recovery key was stored
+// offline: audited, and the end of the show-once step. Without a key shown in
+// this session there is nothing to confirm.
+func (s *Server) vaultRecoveryConfirm(w http.ResponseWriter, r *http.Request, ss *session) {
+	s.mu.Lock()
+	shown := ss.recoveryShown
+	if shown && r.PostFormValue("stored") == "yes" {
+		ss.recoveryShown = false
+	}
+	s.mu.Unlock()
+	switch {
+	case !shown:
+		s.setFlash(ss, toneDanger, "no recovery key was shown in this session – there is nothing to confirm")
+	case r.PostFormValue("stored") != "yes":
+		s.setFlash(ss, toneDanger, "the recovery key cannot be shown again – if you did not store it, say so to the other administrators: a lost passkey can then not be recovered")
+	default:
+		s.gate.RecoveryKeyStored(r.Context(), ss.p)
+		s.setFlash(ss, toneSuccess, "secret store created – you hold it with this passkey: you can UNLOCK now and grant the store to other people here")
 	}
 	http.Redirect(w, r, path("/passkeys"), http.StatusSeeOther)
 }

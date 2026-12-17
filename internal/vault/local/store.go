@@ -1,19 +1,20 @@
 // Package local is the gate's own secret store: the vault backend that needs
-// no password manager (docs/enhancements/0004).
+// no password manager (docs/enhancements/0004, key hierarchy as amended by
+// docs/enhancements/0006 §5).
 //
 // The secrets are in one file, secrets.json in the state directory, each
 // encrypted to the store's public key. The store's private key S is not on
 // the gate in a usable form:
 //
-//	person's passkey --PRF--> 32 bytes --HKDF(+ gate key)--> KEK
+//	person's passkey --PRF--> 32 bytes --HKDF--> KEK
 //	KEK  opens  P = the person's private key  (per passkey)
 //	P    opens  S = the store's private key
 //	S    opens  every record
 //
 // The PRF output exists only while the person's authenticator answers a
-// user-verified WebAuthn assertion; the gate key is sealed to the gate VM's
-// vTPM. A copy of the file, root on the VM without a passkey, or a PRF
-// output without the VM – none of them opens a record.
+// user-verified WebAuthn assertion. Nothing on the server takes part: a copy
+// of the file without a passkey opens nothing, a copy of the file together
+// with one granted passkey opens everything (0006 §9, H2).
 //
 // What needs no secret, only the file: adding or replacing a record (it is
 // encrypted to the store's public key – Seal, Import), removing records and
@@ -22,15 +23,12 @@
 // passkey (Grant by a person who has it, GrantWithRecovery with the offline
 // recovery key).
 //
-// The first access. A new store has no person who could grant. Init therefore
-// leaves S once more in the file, encrypted to a public key derived from the
-// gate key (store.first_access): with it the gate – and only the gate, it
-// needs the gate key – gives the store to the first person (Claim; the gate
-// lets only an administrator do it). The first grant of any kind removes that
-// entry for good. Until then the gate VM alone can open the store; that is
-// the window in which the operator who set it up holds the recovery key
-// anyway. Afterwards a passkey is needed again, and the recovery key is the
-// only way back when no passkey opens the store.
+// Creation. There is no store until the first administrator enrols a passkey
+// (Create, called by the gate): S, the PRF salt and a recovery key pair are
+// generated then, S is granted to that one passkey, and the recovery private
+// key is handed back once for the person to keep offline. Everybody after
+// that is granted by a person, or with the recovery key when no passkey
+// opens the store any more.
 //
 // The file is not confidential but integrity-relevant, like passkeys.json:
 // who can write it can replace a record or the store's public key (not read
@@ -38,8 +36,7 @@
 //
 // Limitation, as for the whole gate: Go cannot wipe the private key objects
 // of crypto/ecdh; the raw key bytes this package handles are wiped after use,
-// copies inside the standard library live until garbage collected. The gate
-// VM runs without swap and with mlock.
+// copies inside the standard library live until garbage collected.
 package local
 
 import (
@@ -67,11 +64,13 @@ import (
 const (
 	// FileName is the store file in the state directory.
 	FileName = "secrets.json"
-	// GatePublicFile is where the gate writes the public key derived from its
-	// gate key (GatePublicKey) when it starts, for Init to read.
-	GatePublicFile = "gate-key.pub"
-	// FileVersion is the version of the file format.
-	FileVersion = 1
+	// FileVersion is the version of the file format. Version 1 (0004) mixed
+	// the gate key into every KEK; its passkey entries cannot be opened
+	// without it, so such a file is refused (nothing was deployed with it).
+	FileVersion = 2
+	// BundleVersion is the version of an import file (Bundle); unchanged by
+	// version 2 of the store file.
+	BundleVersion = 1
 
 	// MaxFileSize bounds secrets.json (read and write).
 	MaxFileSize = 8 << 20
@@ -93,15 +92,17 @@ const (
 	// GrantedByRecovery is recorded as the granter when the recovery key was
 	// used.
 	GrantedByRecovery = "recovery"
-	// GrantedByFirst is recorded as the granter of the first access (Claim).
-	GrantedByFirst = "first-access"
+	// GrantedByCreation is recorded as the granter of the passkey that
+	// created the store (Create).
+	GrantedByCreation = "creation"
 )
 
 // Errors of the package; every error wraps exactly one of them.
 var (
-	// ErrNoStore: secrets.json does not exist yet (agent-gate secrets init).
-	ErrNoStore = errors.New("the secret store is not initialised")
-	// ErrExists: Init found a store already there.
+	// ErrNoStore: secrets.json does not exist yet (the first administrator's
+	// enrolment creates it).
+	ErrNoStore = errors.New("the secret store does not exist yet")
+	// ErrExists: Create found a store already there.
 	ErrExists = errors.New("the secret store already exists")
 	// ErrFileProblem: secrets.json cannot be read, parsed, locked or written.
 	ErrFileProblem = errors.New("secret store file problem")
@@ -111,14 +112,10 @@ var (
 	ErrNotEnrolled = errors.New("the passkey is not enrolled for unlocking")
 	// ErrNotGranted: the passkey is enrolled but nobody granted it the store.
 	ErrNotGranted = errors.New("the passkey was not granted the secret store yet")
-	// ErrWrongKey: the key derived from the PRF output and the gate key does
-	// not open the passkey's entry (another passkey, another gate key, a
-	// changed entry), or the recovery key is not one of the store's.
+	// ErrWrongKey: the key derived from the PRF output does not open the
+	// passkey's entry (another passkey's or salt's output, a changed entry),
+	// or the recovery key is not one of the store's.
 	ErrWrongKey = errors.New("the key does not open the secret store")
-	// ErrNoFirstAccess: the store's first access is not there to take – it
-	// was taken, somebody already holds the store, or the store was created
-	// without it.
-	ErrNoFirstAccess = errors.New("the first access to the secret store is not available")
 	// ErrNothingToGrant: the person has no enrolled passkey waiting.
 	ErrNothingToGrant = errors.New("the person has no enrolled passkey waiting for a grant")
 	// ErrNotFound: no such record or person.
@@ -144,9 +141,6 @@ type fileStore struct {
 	PublicKey string    `json:"public_key"`
 	PRFSalt   string    `json:"prf_salt"`
 	CreatedAt time.Time `json:"created_at"`
-	// FirstAccess is S encrypted to the public key derived from the gate key;
-	// removed by the first grant.
-	FirstAccess string `json:"first_access,omitempty"`
 }
 
 type fileRecovery struct {
@@ -173,6 +167,21 @@ type fileRecord struct {
 }
 
 func parseDoc(data []byte) (*fileDoc, error) {
+	// The version first, leniently: a file of another version may have
+	// fields this one does not know, and deserves a message about its
+	// version, not about a field.
+	var v struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return nil, err
+	}
+	switch {
+	case v.Version == 1:
+		return nil, fmt.Errorf("version 1 is not supported: its passkey entries need the gate key of a gate VM, which this gate no longer has (docs/enhancements/0006 §5.1) – move the file away and let the first administrator create the store again by enrolling a passkey")
+	case v.Version != FileVersion:
+		return nil, fmt.Errorf("version %d is not supported (this gate writes version %d)", v.Version, FileVersion)
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var d fileDoc
@@ -182,19 +191,11 @@ func parseDoc(data []byte) (*fileDoc, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("trailing data after the object")
 	}
-	if d.Version != FileVersion {
-		return nil, fmt.Errorf("version %d is not supported (this gate writes version %d)", d.Version, FileVersion)
-	}
 	if b, err := unb64(d.Store.PublicKey, "store.public_key", KeySize); err != nil || len(b) != KeySize {
 		return nil, errors.New("store.public_key must be 32 bytes in base64url")
 	}
 	if b, err := unb64(d.Store.PRFSalt, "store.prf_salt", KeySize); err != nil || len(b) != KeySize {
 		return nil, errors.New("store.prf_salt must be 32 bytes in base64url")
-	}
-	if d.Store.FirstAccess != "" {
-		if _, err := unb64(d.Store.FirstAccess, "store.first_access", 1024); err != nil {
-			return nil, err
-		}
 	}
 	if len(d.Recovery) > MaxRecovery {
 		return nil, fmt.Errorf("at most %d recovery keys", MaxRecovery)
@@ -303,7 +304,12 @@ type Store struct {
 }
 
 // Open returns the store of stateDir. The file need not exist yet.
-func Open(stateDir string) *Store { return &Store{path: filepath.Join(stateDir, FileName)} }
+func Open(stateDir string) *Store { return OpenFile(filepath.Join(stateDir, FileName)) }
+
+// OpenFile returns the store kept in the file path – a copy of secrets.json
+// taken away from the gate (agent-gate recover). The lock file is created
+// next to it.
+func OpenFile(path string) *Store { return &Store{path: path} }
 
 // Path returns the file's path.
 func (s *Store) Path() string { return s.path }
@@ -311,7 +317,7 @@ func (s *Store) Path() string { return s.path }
 func (s *Store) read() (*fileDoc, error) {
 	f, err := os.Open(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("%w: %s does not exist – run `agent-gate secrets init`", ErrNoStore, s.path)
+		return nil, fmt.Errorf("%w: %s does not exist – the first administrator creates it by enrolling a passkey in the UI", ErrNoStore, s.path)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrFileProblem, err)
@@ -436,18 +442,25 @@ func (s *Store) mutate(f func(d *fileDoc) error) error {
 
 // ── creation ────────────────────────────────────────────────────────────────
 
-// Init creates the store: a new store key, a new PRF salt and one recovery
-// key. With recoveryPub nil a recovery key pair is generated and its private
-// half returned – the caller shows it to the operator once and wipes it;
-// otherwise recoveryPub (32 bytes, generated offline) is used and nil
-// returned. ErrExists if secrets.json is already there.
-//
-// gatePub is the public key derived from the gate key (GatePublicKey, read
-// with ReadGatePublic): the store key is encrypted to it for the first
-// access (Claim). With gatePub nil there is none, and the first grant needs
-// the recovery key.
-func Init(stateDir string, recoveryPub, gatePub []byte, now time.Time) (recoveryPriv []byte, err error) {
-	s := Open(stateDir)
+// Create creates the store with the first administrator's passkey
+// (docs/enhancements/0006 §5.2): a new store key S, the PRF salt the passkey
+// answered with (prfSalt, 32 bytes – the gate chose it for the ceremony) and
+// a new recovery key pair. The passkey credentialID of oid is enrolled with
+// its PRF output prf and granted S at once; the recovery private key is
+// returned – the caller shows it to the person once and wipes it.
+// ErrExists if secrets.json is already there. The caller has verified the
+// assertion that came with prf and decides who may (the gate: an
+// administrator).
+func (s *Store) Create(oid string, credentialID, prf, prfSalt []byte, now time.Time) (recoveryPriv []byte, err error) {
+	if err := checkOID(oid); err != nil {
+		return nil, err
+	}
+	if len(credentialID) == 0 || len(credentialID) > maxCredentialIDLen {
+		return nil, fmt.Errorf("%w: credential id", ErrInvalid)
+	}
+	if len(prfSalt) != KeySize {
+		return nil, fmt.Errorf("%w: the PRF salt must be %d bytes", ErrInvalid, KeySize)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	unlock, err := s.lockFile()
@@ -460,32 +473,30 @@ func Init(stateDir string, recoveryPub, gatePub []byte, now time.Time) (recovery
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("%w: %v", ErrFileProblem, err)
 	}
-	if recoveryPub == nil {
-		recoveryPriv, recoveryPub = keyPair()
-	} else if len(recoveryPub) != KeySize {
-		return nil, fmt.Errorf("%w: the recovery public key must be %d bytes", ErrInvalid, KeySize)
+	entry, err := newEntry(oid, credentialID, prf, now)
+	if err != nil {
+		return nil, err
 	}
+	recoveryPriv, recoveryPub := keyPair()
 	sPriv, sPub := keyPair()
 	defer wipe(sPriv)
-	forRecovery, err := sealTo(recoveryPub, labelRecovery, sPriv)
-	if err != nil {
-		wipe(recoveryPriv)
-		return nil, fmt.Errorf("%w: recovery public key: %v", ErrInvalid, err)
-	}
-	d := &fileDoc{Version: FileVersion,
-		Store:    fileStore{PublicKey: b64(sPub), PRFSalt: b64(random(KeySize)), CreatedAt: now.UTC()},
-		Recovery: []fileRecovery{{PublicKey: b64(recoveryPub), StoreKey: b64(forRecovery)}}}
-	if gatePub != nil {
-		forGate, err := sealTo(gatePub, labelFirst+b64(sPub), sPriv)
-		if err != nil {
-			wipe(recoveryPriv)
-			return nil, fmt.Errorf("%w: gate public key: %v", ErrInvalid, err)
-		}
-		d.Store.FirstAccess = b64(forGate)
-	}
-	if err := s.write(d); err != nil {
+	fail := func(err error) ([]byte, error) {
 		wipe(recoveryPriv)
 		return nil, err
+	}
+	forRecovery, err := sealTo(recoveryPub, labelRecovery, sPriv)
+	if err != nil {
+		return fail(err)
+	}
+	d := &fileDoc{Version: FileVersion,
+		Store:    fileStore{PublicKey: b64(sPub), PRFSalt: b64(prfSalt), CreatedAt: now.UTC()},
+		Recovery: []fileRecovery{{PublicKey: b64(recoveryPub), StoreKey: b64(forRecovery)}},
+		People:   map[string][]filePerson{oid: {entry}}}
+	if _, err := grant(d, sPriv, oid, GrantedByCreation, credentialID, now); err != nil {
+		return fail(err)
+	}
+	if err := s.write(d); err != nil {
+		return fail(err)
 	}
 	return recoveryPriv, nil
 }
@@ -527,11 +538,8 @@ type Info struct {
 	PRFSalt   []byte // the PRF input of every unlock ceremony
 	CreatedAt time.Time
 	Recovery  []string // fingerprints of the recovery public keys
-	// FirstAccess: nobody holds the store yet and the gate can give it to
-	// the first person (Claim).
-	FirstAccess bool
-	People      []Person // sorted by oid
-	Records     []Record // sorted by name
+	People    []Person // sorted by oid
+	Records   []Record // sorted by name
 }
 
 // Person returns the entry of oid (zero if not enrolled).
@@ -544,7 +552,7 @@ func (i *Info) Person(oid string) Person {
 	return Person{OID: oid}
 }
 
-// Info reads the store's public content. ErrNoStore before Init.
+// Info reads the store's public content. ErrNoStore before Create.
 func (s *Store) Info() (*Info, error) {
 	d, err := s.read()
 	if err != nil {
@@ -570,7 +578,6 @@ func (s *Store) Info() (*Info, error) {
 		in.People = append(in.People, p)
 	}
 	sort.Slice(in.People, func(a, b int) bool { return in.People[a].OID < in.People[b].OID })
-	in.FirstAccess = d.Store.FirstAccess != "" && !anyGranted(d)
 	for name, r := range d.Records {
 		in.Records = append(in.Records, Record{Name: name, Username: r.Username, URI: r.URI, Description: r.Description, UpdatedAt: r.UpdatedAt})
 	}
@@ -580,16 +587,6 @@ func (s *Store) Info() (*Info, error) {
 
 // ── keys ────────────────────────────────────────────────────────────────────
 
-// anyGranted reports whether any passkey of anybody holds the store key.
-func anyGranted(d *fileDoc) bool {
-	for _, ps := range d.People {
-		if slices.ContainsFunc(ps, func(p filePerson) bool { return p.StoreKey != "" }) {
-			return true
-		}
-	}
-	return false
-}
-
 func findPasskey(d *fileDoc, oid string, credentialID []byte) int {
 	id := b64(credentialID)
 	return slices.IndexFunc(d.People[oid], func(p filePerson) bool { return p.Credential == id })
@@ -597,13 +594,13 @@ func findPasskey(d *fileDoc, oid string, credentialID []byte) int {
 
 // personKey opens the private key P of an enrolled passkey. The caller wipes
 // it.
-func personKey(d *fileDoc, oid string, credentialID, prf, gateKey []byte) (priv []byte, entry *filePerson, err error) {
+func personKey(d *fileDoc, oid string, credentialID, prf []byte) (priv []byte, entry *filePerson, err error) {
 	i := findPasskey(d, oid, credentialID)
 	if i < 0 {
 		return nil, nil, fmt.Errorf("%w: person %s, credential %s", ErrNotEnrolled, oid, b64(credentialID))
 	}
 	entry = &d.People[oid][i]
-	k, err := kek(prf, gateKey, credentialID, oid)
+	k, err := kek(prf, credentialID, oid)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -611,15 +608,15 @@ func personKey(d *fileDoc, oid string, credentialID, prf, gateKey []byte) (priv 
 	box, _ := unb64(entry.PrivateKey, "", 1024)
 	priv, err = unwrap(k, personAAD(oid, credentialID), box)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: person %s, credential %s: the passkey's entry does not open (another gate key, or the entry was changed) – enrol the passkey again", ErrWrongKey, oid, b64(credentialID))
+		return nil, nil, fmt.Errorf("%w: person %s, credential %s: the passkey's entry does not open (other key material than at the enrolment, or the entry was changed) – enrol the passkey again", ErrWrongKey, oid, b64(credentialID))
 	}
 	return priv, entry, nil
 }
 
 // storeKey opens S through an enrolled and granted passkey. The caller wipes
 // it.
-func storeKey(d *fileDoc, oid string, credentialID, prf, gateKey []byte) ([]byte, error) {
-	pPriv, entry, err := personKey(d, oid, credentialID, prf, gateKey)
+func storeKey(d *fileDoc, oid string, credentialID, prf []byte) ([]byte, error) {
+	pPriv, entry, err := personKey(d, oid, credentialID, prf)
 	if err != nil {
 		return nil, err
 	}
@@ -653,12 +650,12 @@ func checkStoreKey(d *fileDoc, sPriv []byte) error {
 // assertion that came with it; a PRF output that did not come from the
 // enrolled passkey fails here anyway (ErrWrongKey). The caller wipes the
 // values (vault.Wipe) – the vault does when it takes them.
-func (s *Store) Unlock(ctx context.Context, oid string, credentialID, prf, gateKey []byte) (map[string]vault.Resource, error) {
+func (s *Store) Unlock(ctx context.Context, oid string, credentialID, prf []byte) (map[string]vault.Resource, error) {
 	d, err := s.read()
 	if err != nil {
 		return nil, err
 	}
-	sPriv, err := storeKey(d, oid, credentialID, prf, gateKey)
+	sPriv, err := storeKey(d, oid, credentialID, prf)
 	if err != nil {
 		return nil, err
 	}
@@ -696,14 +693,15 @@ func (s *Store) Unlock(ctx context.Context, oid string, credentialID, prf, gateK
 
 // Enroll makes a passkey of a person able to hold the store key: it creates
 // the person's key pair P for that passkey, the private half wrapped by the
-// key derived from prf and the gate key. It opens nothing until somebody
-// grants it (Grant, GrantWithRecovery). The caller has verified the
-// assertion that came with prf.
+// key derived from prf. It opens nothing until somebody grants it (Grant,
+// GrantWithRecovery). The caller has verified the assertion that came with
+// prf.
 //
 // A passkey that is already enrolled and whose entry opens with this key is
 // left as it is (already true, also when it was granted). An entry that does
-// not open – the gate key changed – is replaced, and needs a new grant.
-func (s *Store) Enroll(oid string, credentialID, prf, gateKey []byte, now time.Time) (already bool, err error) {
+// not open – it was changed, or made from other key material – is replaced,
+// and needs a new grant.
+func (s *Store) Enroll(oid string, credentialID, prf []byte, now time.Time) (already bool, err error) {
 	if err := checkOID(oid); err != nil {
 		return false, err
 	}
@@ -711,25 +709,17 @@ func (s *Store) Enroll(oid string, credentialID, prf, gateKey []byte, now time.T
 		return false, fmt.Errorf("%w: credential id", ErrInvalid)
 	}
 	err = s.mutate(func(d *fileDoc) error {
-		if priv, _, perr := personKey(d, oid, credentialID, prf, gateKey); perr == nil {
+		if priv, _, perr := personKey(d, oid, credentialID, prf); perr == nil {
 			wipe(priv)
 			already = true
 			return nil
 		} else if !errors.Is(perr, ErrNotEnrolled) && !errors.Is(perr, ErrWrongKey) {
 			return perr
 		}
-		k, err := kek(prf, gateKey, credentialID, oid)
+		entry, err := newEntry(oid, credentialID, prf, now)
 		if err != nil {
 			return err
 		}
-		defer wipe(k)
-		pPriv, pPub := keyPair()
-		defer wipe(pPriv)
-		box, err := wrap(k, personAAD(oid, credentialID), pPriv)
-		if err != nil {
-			return err
-		}
-		entry := filePerson{Credential: b64(credentialID), PublicKey: b64(pPub), PrivateKey: b64(box), EnrolledAt: now.UTC()}
 		if i := findPasskey(d, oid, credentialID); i >= 0 {
 			d.People[oid][i] = entry
 			return nil
@@ -749,9 +739,25 @@ func (s *Store) Enroll(oid string, credentialID, prf, gateKey []byte, now time.T
 	return already, err
 }
 
+// newEntry makes a new key pair P for a passkey, the private half wrapped by
+// the key derived from prf; not granted.
+func newEntry(oid string, credentialID, prf []byte, now time.Time) (filePerson, error) {
+	k, err := kek(prf, credentialID, oid)
+	if err != nil {
+		return filePerson{}, err
+	}
+	defer wipe(k)
+	pPriv, pPub := keyPair()
+	defer wipe(pPriv)
+	box, err := wrap(k, personAAD(oid, credentialID), pPriv)
+	if err != nil {
+		return filePerson{}, err
+	}
+	return filePerson{Credential: b64(credentialID), PublicKey: b64(pPub), PrivateKey: b64(box), EnrolledAt: now.UTC()}, nil
+}
+
 // grant encrypts S to every enrolled passkey of toOID that does not hold it
-// yet (only: just that credential). Once somebody holds the store the first
-// access is over: its entry is removed.
+// yet (only: just that credential).
 func grant(d *fileDoc, sPriv []byte, toOID, by string, only []byte, now time.Time) (int, error) {
 	n := 0
 	for i := range d.People[toOID] {
@@ -772,88 +778,19 @@ func grant(d *fileDoc, sPriv []byte, toOID, by string, only []byte, now time.Tim
 	if n == 0 {
 		return 0, fmt.Errorf("%w: %s", ErrNothingToGrant, toOID)
 	}
-	d.Store.FirstAccess = ""
 	return n, nil
-}
-
-// Claim is the first access to a new store: it gives the store to the
-// enrolled passkey credentialID of oid, with the store key opened by the
-// gate key. It works once, and only while nobody holds the store
-// (ErrNoFirstAccess otherwise); the entry it uses is removed. The caller
-// decides who may (the gate: an administrator, right after the ceremony that
-// enrolled the passkey).
-func (s *Store) Claim(oid string, credentialID, gateKey []byte, now time.Time) error {
-	if err := checkOID(oid); err != nil {
-		return err
-	}
-	return s.mutate(func(d *fileDoc) error {
-		if d.Store.FirstAccess == "" || anyGranted(d) {
-			return fmt.Errorf("%w: the store was already given to its first person, or was created without a first access – use a grant", ErrNoFirstAccess)
-		}
-		if findPasskey(d, oid, credentialID) < 0 {
-			return fmt.Errorf("%w: person %s, credential %s", ErrNotEnrolled, oid, b64(credentialID))
-		}
-		priv, err := gateFirstKey(gateKey)
-		if err != nil {
-			return err
-		}
-		defer wipe(priv)
-		box, _ := unb64(d.Store.FirstAccess, "", 1024)
-		sPriv, err := openWith(priv, labelFirst+d.Store.PublicKey, box)
-		if err != nil {
-			return fmt.Errorf("%w: the first access does not open with this gate's key (the store was created for another gate key) – use `agent-gate secrets grant` with the recovery key", ErrWrongKey)
-		}
-		defer wipe(sPriv)
-		if err := checkStoreKey(d, sPriv); err != nil {
-			return err
-		}
-		_, err = grant(d, sPriv, oid, GrantedByFirst, credentialID, now)
-		return err
-	})
-}
-
-// WriteGatePublic writes the public key derived from gateKey into stateDir
-// (GatePublicFile), for Init. The gate does it when it starts.
-func WriteGatePublic(stateDir string, gateKey []byte) error {
-	pub, err := GatePublicKey(gateKey)
-	if err != nil {
-		return err
-	}
-	path := filepath.Join(stateDir, GatePublicFile)
-	if old, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(old)) == b64(pub) {
-		return nil
-	}
-	if err := writeAtomic(path, []byte(b64(pub)+"\n")); err != nil {
-		return fmt.Errorf("%w: %v", ErrFileProblem, err)
-	}
-	return nil
-}
-
-// ReadGatePublic reads what WriteGatePublic wrote. The error wraps
-// fs.ErrNotExist when the gate has not written it yet.
-func ReadGatePublic(stateDir string) ([]byte, error) {
-	path := filepath.Join(stateDir, GatePublicFile)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrFileProblem, err)
-	}
-	pub, err := unb64(strings.TrimSpace(string(data)), GatePublicFile, KeySize)
-	if err != nil || len(pub) != KeySize {
-		return nil, fmt.Errorf("%w: %s must hold a %d-byte key in base64url", ErrFileProblem, path, KeySize)
-	}
-	return pub, nil
 }
 
 // Grant gives the store to every enrolled passkey of toOID that does not
 // hold it yet, with the store key opened through the granter's own passkey
 // (which must be enrolled and granted). The caller has verified the
 // granter's assertion. It returns how many passkeys were granted.
-func (s *Store) Grant(granterOID string, credentialID, prf, gateKey []byte, toOID string, now time.Time) (n int, err error) {
+func (s *Store) Grant(granterOID string, credentialID, prf []byte, toOID string, now time.Time) (n int, err error) {
 	if err := checkOID(toOID); err != nil {
 		return 0, err
 	}
 	err = s.mutate(func(d *fileDoc) error {
-		sPriv, err := storeKey(d, granterOID, credentialID, prf, gateKey)
+		sPriv, err := storeKey(d, granterOID, credentialID, prf)
 		if err != nil {
 			return err
 		}
@@ -866,8 +803,8 @@ func (s *Store) Grant(granterOID string, credentialID, prf, gateKey []byte, toOI
 
 // GrantWithRecovery is Grant with the store key opened by a recovery private
 // key: the way back when no passkey opens the store any more (lost passkeys,
-// a new gate VM with a new gate key), and the first grant of a store created
-// without a first access.
+// a new host name that invalidated every passkey). It runs offline, on a
+// copy of the file (agent-gate recover, docs/enhancements/0006 §5.4).
 func (s *Store) GrantWithRecovery(recoveryPriv []byte, toOID string, now time.Time) (n int, err error) {
 	if err := checkOID(toOID); err != nil {
 		return 0, err
@@ -963,7 +900,7 @@ func Seal(storeKey []byte, records []Plain) (*Bundle, error) {
 	if len(storeKey) != KeySize {
 		return nil, fmt.Errorf("%w: the store key must be %d bytes", ErrInvalid, KeySize)
 	}
-	b := &Bundle{Version: FileVersion, Store: b64(storeKey)}
+	b := &Bundle{Version: BundleVersion, Store: b64(storeKey)}
 	seen := map[string]bool{}
 	for _, p := range records {
 		r := BundleRecord{Name: p.Name, Username: strings.TrimSpace(p.Username), URI: strings.TrimSpace(p.URI), Description: strings.TrimSpace(p.Description)}
@@ -995,7 +932,7 @@ func ParseBundle(data []byte) (*Bundle, error) {
 	if err := dec.Decode(&b); err != nil {
 		return nil, fmt.Errorf("%w: import file: %v", ErrInvalid, err)
 	}
-	if b.Version != FileVersion {
+	if b.Version != BundleVersion {
 		return nil, fmt.Errorf("%w: import file version %d is not supported", ErrInvalid, b.Version)
 	}
 	return &b, nil
@@ -1058,43 +995,4 @@ func (s *Store) RemoveRecord(name string) error {
 		delete(d.Records, name)
 		return nil
 	})
-}
-
-// ── the gate key ────────────────────────────────────────────────────────────
-
-// GateKeyFile is the content of the gate's sealed credential for the local
-// store: the gate key. On the gate VM it exists only encrypted by
-// systemd-creds (vTPM) and is decrypted by systemd into
-// $CREDENTIALS_DIRECTORY when the service starts.
-type GateKeyFile struct {
-	GateKey string `json:"gate_key"`
-}
-
-// EncodeGateKey renders a gate key for `systemd-creds encrypt`.
-func EncodeGateKey(key []byte) ([]byte, error) {
-	if len(key) != KeySize {
-		return nil, fmt.Errorf("%w: the gate key must be %d bytes", ErrInvalid, KeySize)
-	}
-	return json.Marshal(GateKeyFile{GateKey: b64(key)})
-}
-
-// LoadGateKey reads the gate key from a systemd credentials directory.
-func LoadGateKey(credsDir, credential string) ([]byte, error) {
-	if credential == "" || strings.ContainsAny(credential, `/\.`) {
-		return nil, fmt.Errorf("%w: credential name %q", ErrInvalid, credential)
-	}
-	data, err := os.ReadFile(filepath.Join(credsDir, credential))
-	if err != nil {
-		return nil, fmt.Errorf("%w: loading the sealed gate key: %v", ErrFileProblem, err)
-	}
-	defer wipe(data)
-	var f GateKeyFile
-	if err := json.Unmarshal(data, &f); err != nil {
-		return nil, fmt.Errorf("%w: sealed gate key %q: %v", ErrFileProblem, credential, err)
-	}
-	key, err := unb64(f.GateKey, "gate_key", KeySize)
-	if err != nil || len(key) != KeySize {
-		return nil, fmt.Errorf("%w: sealed gate key %q: gate_key must be %d bytes in base64url", ErrFileProblem, credential, KeySize)
-	}
-	return key, nil
 }

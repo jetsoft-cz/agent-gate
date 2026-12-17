@@ -2,11 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jetsoft-cz/agent-gate/internal/vault/local"
 )
@@ -24,7 +28,7 @@ func localConfig(t *testing.T) (cfgPath, stateDir string) {
 	if !re.Match(b) {
 		t.Fatal("no [passbolt] section in the example")
 	}
-	src := re.ReplaceAll(b, []byte("[vault]\nbackend = \"local\"\ncredential = \"agent-gate-key\"\n\n"))
+	src := re.ReplaceAll(b, []byte("[vault]\nbackend = \"local\"\n\n"))
 	if err := os.WriteFile(cfgPath, src, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -41,28 +45,10 @@ func TestSecretsCLI(t *testing.T) {
 	if _, err := run("list"); err == nil {
 		t.Fatal("list without a store")
 	}
-	_, recPub := local.NewRecoveryKey()
-	// Before the gate ran there is no gate-key.pub: init says what to do.
-	if _, err := run("init", "--recovery-public", encodeKey(recPub)); err == nil || !strings.Contains(err.Error(), "--no-first-access") {
-		t.Fatalf("init before the gate wrote its public key: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(state, local.FileName)); err == nil {
-		t.Fatal("the refused init created a store")
-	}
-	if err := local.WriteGatePublic(state, local.NewGateKey()); err != nil {
+	store := local.Open(state)
+	if _, err := store.Create(adminOID, randomBytes(16), randomBytes(local.KeySize), randomBytes(local.KeySize), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	out, err := run("init", "--recovery-public", encodeKey(recPub))
-	if err != nil || !strings.Contains(out, "secret store created") || !strings.Contains(out, "first administrator") {
-		t.Fatalf("init: %q %v", out, err)
-	}
-	if out, err := run("list"); err != nil || !strings.Contains(out, "first access: open") {
-		t.Fatalf("list of a new store: %q %v", out, err)
-	}
-	if _, err := run("init", "--recovery-public", encodeKey(recPub)); err == nil {
-		t.Fatal("a second init must not replace the store")
-	}
-	store := local.Open(state)
 	info, err := store.Info()
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +76,7 @@ func TestSecretsCLI(t *testing.T) {
 		t.Fatalf("second import: %q %v", out, err)
 	}
 	// a bundle for another store is refused
-	_, otherPub := local.NewRecoveryKey()
+	otherPub := randomBytes(local.KeySize)
 	bundle.Reset()
 	if err := runSecrets([]string{"seal", "--store-key", encodeKey(otherPub), "--in", recs}, &bundle); err != nil {
 		t.Fatal(err)
@@ -105,7 +91,7 @@ func TestSecretsCLI(t *testing.T) {
 		}
 	}
 
-	out, err = run("list")
+	out, err := run("list")
 	if err != nil || !strings.Contains(out, "token:api") || !strings.Contains(out, "svc") || !strings.Contains(out, "ssh:box") ||
 		!strings.Contains(out, encodeKey(info.StoreKey)) || strings.Contains(out, "TOP-SECRET-VALUE") {
 		t.Fatalf("list: %q %v", out, err)
@@ -130,7 +116,7 @@ func TestSecretsCLI(t *testing.T) {
 		t.Fatalf("audit files: %v", logs)
 	}
 	al, _ := os.ReadFile(logs[0])
-	for _, want := range []string{"secret store created", "2 record(s) added", "record ssh:box removed", `"type":"vault"`} {
+	for _, want := range []string{"2 record(s) added", "record ssh:box removed", `"type":"vault"`} {
 		if !strings.Contains(string(al), want) {
 			t.Errorf("audit log lacks %q:\n%s", want, al)
 		}
@@ -140,8 +126,8 @@ func TestSecretsCLI(t *testing.T) {
 	}
 }
 
-// The secrets commands are refused on a Passbolt gate, and the gate key is
-// key is not involved.
+// The secrets commands are refused on a Passbolt gate; the commands of the
+// gate key and of creating the store are gone.
 func TestSecretsCLIOnlyLocal(t *testing.T) {
 	cfg, _ := cliConfig(t)
 	err := runSecrets([]string{"--config", cfg, "list"}, &bytes.Buffer{})
@@ -151,16 +137,75 @@ func TestSecretsCLIOnlyLocal(t *testing.T) {
 	if err := runSecrets(nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "usage") {
 		t.Fatalf("no command: %v", err)
 	}
+	lcfg, _ := localConfig(t)
+	for _, gone := range []string{"init", "grant", "gate-key", "recovery-key"} {
+		if err := runSecrets([]string{"--config", lcfg, gone}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "usage") {
+			t.Errorf("%s: %v", gone, err)
+		}
+	}
 }
 
-func TestSecretsInitNoFirstAccess(t *testing.T) {
-	cfg, state := localConfig(t)
-	var out bytes.Buffer
-	_, recPub := local.NewRecoveryKey()
-	if err := runSecrets([]string{"--config", cfg, "init", "--no-first-access", "--recovery-public", encodeKey(recPub)}, &out); err != nil {
+const adminOID = "00000000-0000-0000-0000-0000000000ad"
+
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// recover works offline on a copy of secrets.json, with nothing but the
+// recovery key, which never comes from the command line.
+func TestRecover(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secrets-copy.json")
+	store := local.OpenFile(path)
+	rec, err := store.Create(adminOID, randomBytes(16), randomBytes(local.KeySize), randomBytes(local.KeySize), time.Now())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if info, err := local.Open(state).Info(); err != nil || info.FirstAccess || !strings.Contains(out.String(), "recovery key") {
-		t.Fatalf("store without a first access: %+v %v %q", info, err, out.String())
+	key := local.FormatRecoveryKey(rec)
+	const oid = "00000000-0000-0000-0000-0000000000a1"
+	cred, prf := randomBytes(16), randomBytes(local.KeySize)
+	asked := 0
+	keyIs := func(s string) func() ([]byte, error) {
+		return func() ([]byte, error) { asked++; return []byte(s + "\n"), nil }
+	}
+	run := func(read func() ([]byte, error), args ...string) (string, error) {
+		var out bytes.Buffer
+		err := runRecover(args, read, &out)
+		return out.String(), err
+	}
+
+	for _, bad := range [][]string{nil, {path}, {path, oid, key}, {"--key", key}} {
+		if _, err := run(keyIs(key), bad...); err == nil || !strings.Contains(err.Error(), "usage") {
+			t.Errorf("%v: %v", bad, err)
+		}
+	}
+	// Nobody waiting: refused before the key is asked for.
+	if _, err := run(keyIs(key), path, oid); err == nil || !strings.Contains(err.Error(), "no enrolled passkey waiting") || asked != 0 {
+		t.Fatalf("nothing to grant: %v (asked %d)", err, asked)
+	}
+	if _, err := store.Enroll(oid, cred, prf, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// Not this store's recovery key, or not a recovery key at all.
+	other := local.FormatRecoveryKey(randomBytes(local.KeySize))
+	if _, err := run(keyIs(other), path, oid); !errors.Is(err, local.ErrWrongKey) {
+		t.Fatalf("another recovery key: %v", err)
+	}
+	if _, err := run(keyIs("hunter2"), path, oid); !errors.Is(err, local.ErrInvalid) {
+		t.Fatalf("not a recovery key: %v", err)
+	}
+	out, err := run(keyIs(key), path, oid)
+	if err != nil || !strings.Contains(out, "granted to 1 passkey") || strings.Contains(out, key) {
+		t.Fatalf("recover: %q %v", out, err)
+	}
+	if _, err := store.Unlock(context.Background(), oid, cred, prf); err != nil {
+		t.Fatalf("unlock after the recovery: %v", err)
+	}
+	if line, err := readLine(strings.NewReader(key + "\nrest")); err != nil || strings.TrimSpace(string(line)) != key {
+		t.Fatalf("readLine: %q %v", line, err)
 	}
 }

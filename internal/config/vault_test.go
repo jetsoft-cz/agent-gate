@@ -47,11 +47,11 @@ func TestVaultDefaultsToPassbolt(t *testing.T) {
 }
 
 func TestVaultLocal(t *testing.T) {
-	c, err := loadWithVault(t, "[vault]\nbackend = \"local\"\ncredential = \"vault-gate\"\n")
+	c, err := loadWithVault(t, "[vault]\nbackend = \"local\"\n")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.LocalVault() || c.Vault.Credential != "vault-gate" {
+	if !c.LocalVault() {
 		t.Fatalf("vault %+v", c.Vault)
 	}
 }
@@ -59,12 +59,11 @@ func TestVaultLocal(t *testing.T) {
 func TestVaultInvalid(t *testing.T) {
 	for name, tt := range map[string]struct{ section, want string }{
 		"unknown backend":       {"[vault]\nbackend = \"bitwarden\"\n" + examplePassbolt, `vault.backend must be "passbolt" or "local"`},
-		"local without key":     {"[vault]\nbackend = \"local\"\n", "vault.credential"},
-		"local bad key name":    {"[vault]\nbackend = \"local\"\ncredential = \"../x\"\n", "vault.credential"},
-		"local with passbolt":   {"[vault]\nbackend = \"local\"\ncredential = \"vault-gate\"\n" + examplePassbolt, "[passbolt] is set but vault.backend"},
-		"passbolt with key":     {"[vault]\ncredential = \"vault-gate\"\n" + examplePassbolt, "vault.credential is the gate key"},
+		"local with gate key":   {"[vault]\nbackend = \"local\"\ncredential = \"vault-gate\"\n", "vault.credential is no longer used"},
+		"local with passbolt":   {"[vault]\nbackend = \"local\"\n" + examplePassbolt, "[passbolt] is set but vault.backend"},
+		"passbolt with key":     {"[vault]\ncredential = \"vault-gate\"\n" + examplePassbolt, "vault.credential is no longer used"},
 		"passbolt without sect": {"[vault]\nbackend = \"passbolt\"\n", "passbolt.url"},
-		"unknown key":           {"[vault]\nbackend = \"local\"\ncredential = \"vault-gate\"\nfolder_id = \"x\"\n", "unknown keys"},
+		"unknown key":           {"[vault]\nbackend = \"local\"\nfolder_id = \"x\"\n", "unknown keys"},
 	} {
 		_, err := loadWithVault(t, tt.section)
 		if err == nil || !strings.Contains(err.Error(), tt.want) {

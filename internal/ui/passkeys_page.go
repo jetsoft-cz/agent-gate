@@ -14,15 +14,14 @@ var passkeysTmpl = parse("passkeys", `{{template "start" .}}
 {{if $.Vault.Local}}<td>{{template "badge" (badge "vault" .Vault)}}</td>{{end}}
 <td><form method="post" action="{{path "/passkeys/remove"}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn-danger-outline btn-small">{{icon "trash"}}Remove</button></form></td></tr>{{end}}
 </tbody></table></div>{{else}}<p class="empty">{{icon "info"}}You have no passkey registered.</p>{{end}}
-{{if and .Vault.Local .Creds}}{{if .Vault.Problem}}<div class="alert alert-danger" role="alert">{{icon "alert-octagon"}}<div class="alert-body"><strong>The secret store cannot be used</strong><p>{{.Vault.Problem}}</p></div></div>{{else}}
+{{if and .Vault.Local .Creds}}{{if .Vault.Problem}}<div class="alert alert-danger" role="alert">{{icon "alert-octagon"}}<div class="alert-body"><strong>The secret store cannot be used</strong><p>{{.Vault.Problem}}</p></div></div>{{else if and .Vault.NoStore (not .Vault.MayCreate)}}<div class="alert alert-info" role="status">{{icon "info"}}<div class="alert-body"><strong>The secret store does not exist yet</strong><p>An administrator creates it by enrolling the first passkey. Enrol yours after that; then an administrator grants the store to it.</p></div></div>{{else}}
 <form id="pk-enroll" class="form-row" method="post" action="{{path "/passkeys/vault/enroll"}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="response" value=""><input type="hidden" name="prf" value="">
-<button type="button" class="{{if .Vault.First}}btn-primary{{else}}btn-info{{end}}" data-passkey-unlock data-form="pk-enroll" data-begin="{{path "/passkeys/vault/enroll/begin"}}">{{icon "key"}}{{if .Vault.First}}Enrol a passkey and take the secret store{{else}}Enrol a passkey for unlocking{{end}}</button>
+<button type="button" class="{{if .Vault.MayCreate}}btn-primary{{else}}btn-info{{end}}" data-passkey-unlock data-form="pk-enroll" data-begin="{{path "/passkeys/vault/enroll/begin"}}">{{icon "key"}}{{if .Vault.MayCreate}}Enrol a passkey and create the secret store{{else}}Enrol a passkey for unlocking{{end}}</button>
 <span class="status-line" data-status role="status" aria-live="polite"></span></form>
 {{if and .Vault.Waiting .Vault.CanUnlock}}<form id="pk-grant-self" class="form-row" method="post" action="{{path "/passkeys/vault/grant"}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="oid" value="{{.OID}}"><input type="hidden" name="response" value=""><input type="hidden" name="prf" value="">
 <button type="button" class="btn-primary" data-passkey-unlock data-form="pk-grant-self" data-begin="{{path "/passkeys/vault/grant/begin"}}">{{icon "unlock"}}Grant the store to my waiting passkey</button>
 <span class="status-line" data-status role="status" aria-live="polite"></span></form>{{end}}
-{{if .Vault.First}}<div class="alert alert-info" role="status">{{icon "info"}}<div class="alert-body"><strong>Nobody holds the secret store yet</strong><p>You are an administrator: the passkey you enrol now gets the store at once, and you become the person who grants it to everybody else. This happens once, for one passkey – choose the one you will keep. Enrol it also if it is already shown as waiting.</p></div></div>
-{{else if .Vault.Unclaimed}}<div class="alert alert-info" role="status">{{icon "info"}}<div class="alert-body"><strong>Nobody holds the secret store yet</strong><p>An administrator has to enrol a passkey first; then they can grant the store to yours.</p></div></div>{{end}}
+{{if .Vault.MayCreate}}<div class="alert alert-info" role="status">{{icon "info"}}<div class="alert-body"><strong>The secret store does not exist yet</strong><p>You are an administrator: the passkey you enrol now creates the store and holds it at once, and you become the person who grants it to everybody else. Choose the passkey you will keep. Right after the enrolment the gate shows the store's <b>recovery key, once</b> – have a safe place ready to store it offline.</p></div></div>{{end}}
 <p class="help">This gate keeps its secrets in its own store, and UNLOCK is done with a passkey. Enrol the passkey you want to unlock with (it must support the WebAuthn PRF extension – current Windows Hello, Google Password Manager, iCloud Keychain and most security keys do). An enrolled passkey opens nothing until it is granted the store: by an administrator, or by you with another passkey of yours that already unlocks.</p>{{end}}{{end}}
 {{if .MayRegister}}<form id="pk-register" class="form-row" method="post" action="{{path "/passkeys/register"}}">
 <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="response" value="">
@@ -51,5 +50,21 @@ var passkeysTmpl = parse("passkeys", `{{template "start" .}}
 <td>{{if $v.Waiting}}<form id="pk-grant-{{$i}}" class="form-row" method="post" action="{{path "/passkeys/vault/grant"}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="oid" value="{{$v.OID}}"><input type="hidden" name="response" value=""><input type="hidden" name="prf" value="">
 <button type="button" class="btn-primary btn-small" data-passkey-unlock data-form="pk-grant-{{$i}}" data-begin="{{path "/passkeys/vault/grant/begin"}}">{{icon "unlock"}}Grant</button><span class="status-line" data-status role="status" aria-live="polite"></span></form>{{end}}
 <form method="post" action="{{path "/passkeys/vault/remove"}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="oid" value="{{$v.OID}}"><button class="btn-danger-outline btn-small">{{icon "trash"}}Remove</button></form></td></tr>{{end}}
-</tbody></table></div>{{else if not .VaultUnavailable}}<p class="empty">{{icon "info"}}Nobody has enrolled a passkey for unlocking yet.{{if .Vault.First}} Enrol yours above: as the first administrator you get the store with it.{{else if not .Vault.CanUnlock}} Nobody can grant: the operator gives the store to a person on the gate, with the recovery key (<code>agent-gate secrets grant &lt;oid&gt;</code>).{{end}}</p>{{end}}</section>{{end}}
+</tbody></table></div>{{else if not .VaultUnavailable}}<p class="empty">{{icon "info"}}Nobody has enrolled a passkey for unlocking yet.{{if not .Vault.CanUnlock}} Nobody who can unlock is left to grant: the holder of the recovery key gives the store to a person offline, on a copy of <code>secrets.json</code> (<code>agent-gate recover</code>).{{end}}</p>{{end}}</section>{{end}}
 {{scripts}}{{template "end"}}`)
+
+// The recovery key of a new secret store (vault.go, showRecoveryKey): shown
+// once, in the response of the enrolment that created the store.
+var recoveryTmpl = parse("recovery", `{{template "start" .}}
+<div class="page-head"><h1>Recovery key of the secret store</h1></div>
+<section class="card" aria-labelledby="rk-h">
+<div class="card-head"><h2 id="rk-h">{{icon "key"}}Store this offline now</h2></div>
+<div class="alert alert-warning alert-banner" role="alert">{{icon "alert-triangle"}}<div class="alert-body"><strong>It is shown only once</strong><p>The gate does not keep this key and cannot show it again – not after a reload, not to anybody. Write it down or print it and keep it in a safe place, away from this computer and from the gate.</p></div></div>
+<p>Your passkey created the gate's secret store and holds it. The recovery key opens the store without any passkey: it is the way back when every passkey that unlocks is lost (<code>agent-gate recover</code>, run offline on a copy of <code>secrets.json</code>). Whoever has it and a copy of that file can read every secret.</p>
+<pre class="code">{{.Key}}</pre>
+<dl class="facts"><dt>Store key fingerprint</dt><dd class="mono">{{.StoreKey}}</dd><dt>Recovery key fingerprint</dt><dd class="mono">{{.Recovery}}</dd></dl>
+<form class="form-row" method="post" action="{{path "/passkeys/vault/recovery"}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<div class="field"><label><input type="checkbox" name="stored" value="yes" required> I have stored the recovery key offline</label></div>
+<button class="btn-primary">{{icon "check"}}Done</button></form>
+</section>
+{{template "end"}}`)

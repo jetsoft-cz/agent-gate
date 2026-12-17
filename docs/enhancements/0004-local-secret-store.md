@@ -5,6 +5,14 @@
 PRF verified by the PoC (§7); **implemented** as described in §9 (what was built, and what of this proposal was not)
 **Builds on:** [design.md](../design.md), [0001](0001-generalization.md) §3.4, [0003](0003-vault-backends.md) (the backend interface), `internal/passkey`
 
+> **Superseded in part (2026-12-17) by [0006](0006-hosted-gate-and-runners.md) §5, implemented:** the **gate key** is
+> gone – the KEK is derived from the passkey's PRF output alone (store file version 2; a version 1 file is refused),
+> with no `[vault] credential`, no systemd credential and no `gate-key.pub`. The **first access** of §9
+> (`secrets init`, `store.first_access`, `Claim`) is gone too: the store is created by the first administrator's
+> passkey enrolment, which shows the recovery key once, and recovery is `agent-gate recover`, offline on a copy of
+> `secrets.json` (`secrets init`, `secrets grant`, `secrets gate-key` and `secrets recovery-key` are removed). The
+> rest of this document is kept as it was written.
+
 ## 1. Why
 
 Today the gate needs a password manager (Passbolt) only for two things: to keep the secrets, and to check the OTP of

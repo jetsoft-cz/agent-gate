@@ -1,12 +1,15 @@
 package gate
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jetsoft-cz/agent-gate/internal/access"
@@ -25,11 +28,10 @@ import (
 // ceremony of its own kind (passkey.BeginVault): an assertion with user
 // verification, bound to the person and to what it is for, that also makes
 // the authenticator evaluate its PRF. The gate verifies the assertion and
-// only then uses the PRF output – together with the gate key sealed to the
-// vTPM – as the key to that passkey's entry in the store. The check and the
-// key are two separate things on purpose: a mistake in the check does not
-// open the store, because without the right PRF output the key does not
-// exist.
+// only then uses the PRF output as the key to that passkey's entry in the
+// store (nothing on the server takes part, 0006 §5.1). The check and the key
+// are two separate things on purpose: a mistake in the check does not open
+// the store, because without the right PRF output the key does not exist.
 //
 // Three ceremonies:
 //
@@ -38,36 +40,58 @@ import (
 //     Passbolt; everything after that (personal, time-limited, per target,
 //     wiped at the end) is unchanged.
 //   - enroll: makes one of the person's registered passkeys able to hold the
-//     store key. It opens nothing yet; anybody who may sign in can do it.
+//     store key. It opens nothing yet; anybody who may sign in can do it
+//     once the store exists.
 //   - grant: gives the store to the enrolled passkeys of a person, with the
 //     granter's own passkey. Administrators grant to anybody; everybody may
 //     grant to themselves (a second passkey of a person who already has the
 //     store).
 //
-// The first access. Nobody holds a new store, so nobody could grant. The
-// first administrator who enrols a passkey gets the store with that same
-// ceremony: the gate opens the store key with its gate key (the store's
-// first-access entry, local.Store.Claim) and gives it to the passkey that
-// just answered. It happens once – the entry is removed – and everybody
-// after that is granted by a person. The recovery key (agent-gate secrets
-// grant, on the gate VM) is the way back when no passkey opens the store.
+// Creation (0006 §5.2). There is no store until an administrator enrols the
+// first passkey: that enrolment creates it (local.Store.Create) – the store
+// key, the PRF salt the ceremony was begun with and a recovery key pair –
+// and gives the store to the passkey that just answered. The recovery
+// private key goes back to that administrator once, in the result of the
+// enrolment (VaultEnrolled.RecoveryKey), and is not kept anywhere by the
+// gate. Members cannot enrol before the store exists. Everybody after the
+// first administrator is granted by a person; the recovery key (agent-gate
+// recover, offline on a copy of secrets.json) is the way back when no
+// passkey opens the store.
 //
 // One-time use of a ceremony and the pending state are handled as for
 // approvals (verifyVault, the UI's server-side session). The PRF output is a
 // long-lived key: it is never logged, never put into an audit record or an
 // error, and wiped after use.
 
-// localVault is the gate's own secret store and the gate key.
+// localVault is the gate's own secret store.
 type localVault struct {
-	store   *local.Store
-	gateKey []byte
+	store *local.Store
+
+	mu sync.Mutex
+	// salt is the PRF salt of the enrolment that creates the store, chosen
+	// when the first such enrolment begins (not secret). Every enrolment
+	// before the store exists uses it, so that the store is created with the
+	// salt its creator's passkey answered to, whoever finishes first.
+	salt []byte
 }
 
-// SetLocalVault makes the gate keep its secrets in store, whose keys are
-// bound to gateKey (32 bytes, sealed to the vTPM; the gate keeps the slice).
-// Call it once, before the gate is used, when [vault] backend is "local".
-func (g *Gate) SetLocalVault(store *local.Store, gateKey []byte) {
-	g.lv = &localVault{store: store, gateKey: gateKey}
+// creationSalt returns the PRF salt the store will be created with.
+func (lv *localVault) creationSalt() []byte {
+	lv.mu.Lock()
+	defer lv.mu.Unlock()
+	if lv.salt == nil {
+		lv.salt = make([]byte, local.KeySize)
+		if _, err := rand.Read(lv.salt); err != nil {
+			panic(err) // crypto/rand does not fail on supported systems
+		}
+	}
+	return slices.Clone(lv.salt)
+}
+
+// SetLocalVault makes the gate keep its secrets in store. Call it once,
+// before the gate is used, when [vault] backend is "local".
+func (g *Gate) SetLocalVault(store *local.Store) {
+	g.lv = &localVault{store: store}
 	g.pk.mu.Lock()
 	g.pk.svc = nil // reopened with PRF at registration
 	g.pk.mu.Unlock()
@@ -118,15 +142,13 @@ func (g *Gate) vaultError(err error) *Error {
 	case errors.Is(err, local.ErrNotGranted):
 		return &Error{Code: CodeForbidden, err: err, Msg: "this passkey is enrolled but was not granted the secret store yet – ask an administrator to grant it"}
 	case errors.Is(err, local.ErrWrongKey):
-		return &Error{Code: CodePasskeyFailed, err: err, Msg: "this passkey does not open its entry in the secret store (the gate's key changed, or the entry was changed) – enrol it again on " + g.passkeyPage()}
-	case errors.Is(err, local.ErrNoFirstAccess):
-		return &Error{Code: CodeForbidden, err: err, Msg: "the first access to the secret store was already taken – ask an administrator who can unlock to grant your passkey"}
+		return &Error{Code: CodePasskeyFailed, err: err, Msg: "this passkey does not open its entry in the secret store (the browser returned other key material than at the enrolment, or the entry was changed) – enrol it again on " + g.passkeyPage()}
 	case errors.Is(err, local.ErrNothingToGrant):
 		return &Error{Code: CodeBadRequest, err: err, Msg: "that person has no enrolled passkey waiting for a grant"}
 	case errors.Is(err, local.ErrLimit):
 		return &Error{Code: CodeBadRequest, err: err, Msg: "the secret store's limit is reached: " + err.Error()}
 	case errors.Is(err, local.ErrNoStore):
-		return &Error{Code: CodeUnavailable, err: err, Msg: "the secret store is not initialised – the operator runs `agent-gate secrets init` on the gate"}
+		return &Error{Code: CodeUnavailable, err: err, Msg: "the secret store does not exist yet – the first administrator creates it by enrolling a passkey on " + g.passkeyPage()}
 	case errors.Is(err, local.ErrNotFound):
 		return &Error{Code: CodeNotFound, err: err, Msg: "no such person in the secret store"}
 	case errors.Is(err, vault.ErrLockedWhileActivating):
@@ -277,7 +299,7 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 	wasActive, _, _ := g.vault.Status(p.OID)
 	start := time.Now()
 	n, err := g.vault.ActivateWith(ctx, p.OID, ttl, func(ctx context.Context) (map[string]vault.Resource, error) {
-		return g.lv.store.Unlock(ctx, p.OID, credentialID, prf, g.lv.gateKey)
+		return g.lv.store.Unlock(ctx, p.OID, credentialID, prf)
 	})
 	g.activated(ctx, p, opening, wasActive, n, ttl, time.Since(start), err,
 		fmt.Sprintf(", with passkey %q (%s)", use.Label, shortID(use.CredentialID)))
@@ -306,71 +328,122 @@ func (g *Gate) beginVaultEnroll(p access.Principal) (options, pending []byte, er
 	if !access.MaySignIn(p) {
 		return nil, nil, errSignIn()
 	}
-	info, err := g.lv.store.Info()
+	salt, exists, err := g.enrolSalt()
 	if err != nil {
 		return nil, nil, g.vaultError(err)
 	}
-	return g.beginVault(p, vaultBinding(vaultEnroll, ""), info.PRFSalt, nil)
+	if !exists && !access.IsAdmin(p) {
+		return nil, nil, errNoStoreYet()
+	}
+	return g.beginVault(p, enrolBinding(salt), salt, nil)
+}
+
+// enrolSalt is the PRF salt of an enrolment: the store's, or – while there
+// is no store – the one the first administrator's enrolment creates it with.
+func (g *Gate) enrolSalt() (salt []byte, exists bool, err error) {
+	info, err := g.lv.store.Info()
+	switch {
+	case err == nil:
+		return info.PRFSalt, true, nil
+	case errors.Is(err, local.ErrNoStore):
+		return g.lv.creationSalt(), false, nil
+	}
+	return nil, false, err
+}
+
+// enrolBinding binds an enrolment to the PRF salt it was begun with: a
+// ceremony begun for one salt does not finish against a store with another.
+func enrolBinding(salt []byte) passkey.Binding {
+	return vaultBinding(vaultEnroll, base64.RawURLEncoding.EncodeToString(salt))
+}
+
+func errNoStoreYet() *Error {
+	return errf(CodeForbidden, "the secret store does not exist yet – an administrator creates it by enrolling the first passkey; enrol yours after that")
 }
 
 // VaultEnrolled is the outcome of an enrolment.
 type VaultEnrolled struct {
 	Already bool // the passkey was enrolled before (the enrolment changed nothing)
-	// First: the passkey got the store with this ceremony – the first access,
-	// taken by an administrator while nobody held the store.
-	First bool
+	// Created: this enrolment created the secret store (the first
+	// administrator's), and the passkey holds it.
+	Created bool
+	// RecoveryKey is the store's recovery private key in its text form, set
+	// only when Created. It exists nowhere else: the caller shows it to the
+	// person once and does not keep, log or store it.
+	RecoveryKey string
+	// StoreKey and Recovery are the fingerprints of the store's public key
+	// and of the recovery public key (when Created), for the person to note.
+	StoreKey, Recovery string
 }
 
 // FinishVaultEnroll verifies the ceremony and enrols the passkey that
-// answered. If nobody holds the store yet and p is an administrator, the
-// passkey is given the store at once (the first access).
+// answered. If there is no store yet and p is an administrator, this
+// enrolment creates it: the passkey holds the store at once and the result
+// carries the recovery key, once.
 func (g *Gate) FinishVaultEnroll(ctx context.Context, p access.Principal, proof *VaultProof) (VaultEnrolled, error) {
-	if g.lv == nil {
-		err := errNotLocal()
-		g.vaultDenied(ctx, p, "vault_enroll", err)
-		return VaultEnrolled{}, err
-	}
-	if !access.MaySignIn(p) {
-		err := errSignIn()
-		g.vaultDenied(ctx, p, "vault_enroll", err)
-		return VaultEnrolled{}, err
-	}
-	use, credentialID, prf, err := g.verifyVault(ctx, p, vaultBinding(vaultEnroll, ""), proof)
+	out, err := g.finishVaultEnroll(ctx, p, proof)
 	if err != nil {
 		g.vaultDenied(ctx, p, "vault_enroll", err)
+	}
+	return out, err
+}
+
+func (g *Gate) finishVaultEnroll(ctx context.Context, p access.Principal, proof *VaultProof) (VaultEnrolled, error) {
+	if g.lv == nil {
+		return VaultEnrolled{}, errNotLocal()
+	}
+	if !access.MaySignIn(p) {
+		return VaultEnrolled{}, errSignIn()
+	}
+	salt, exists, err := g.enrolSalt()
+	if err != nil {
+		return VaultEnrolled{}, g.vaultError(err)
+	}
+	if !exists && !access.IsAdmin(p) {
+		return VaultEnrolled{}, errNoStoreYet()
+	}
+	use, credentialID, prf, err := g.verifyVault(ctx, p, enrolBinding(salt), proof)
+	if err != nil {
 		return VaultEnrolled{}, err
 	}
 	defer vault.Wipe(prf)
 	var out VaultEnrolled
-	out.Already, err = g.lv.store.Enroll(p.OID, credentialID, prf, g.lv.gateKey, g.now())
+	if !exists {
+		rec, err := g.lv.store.Create(p.OID, credentialID, prf, salt, g.now())
+		switch {
+		case err == nil:
+			defer vault.Wipe(rec)
+			out.Created, out.RecoveryKey = true, local.FormatRecoveryKey(rec)
+			if info, err := g.lv.store.Info(); err == nil {
+				out.StoreKey = local.Fingerprint(info.StoreKey)
+				out.Recovery = strings.Join(info.Recovery, ", ")
+			}
+			g.record(ctx, p, audit.Event{Type: audit.TypeVault, Code: "created", Message: fmt.Sprintf(
+				"secret store created by the first administrator's enrolment: passkey %q (credential %s) holds it; store key fingerprint %s, recovery key fingerprint %s – the recovery key was shown to this administrator once and is not kept by the gate",
+				use.Label, shortID(use.CredentialID), out.StoreKey, out.Recovery)})
+			return out, nil
+		case errors.Is(err, local.ErrExists):
+			// Another administrator's enrolment was faster. It used the same
+			// salt unless the file came from elsewhere; then this ceremony's
+			// key material does not fit the store.
+			info, ierr := g.lv.store.Info()
+			if ierr != nil {
+				return VaultEnrolled{}, g.vaultError(ierr)
+			}
+			if !bytes.Equal(info.PRFSalt, salt) {
+				return VaultEnrolled{}, errf(CodeConflict, "the secret store was created meanwhile – enrol again")
+			}
+		default:
+			return VaultEnrolled{}, g.vaultError(err)
+		}
+	}
+	out.Already, err = g.lv.store.Enroll(p.OID, credentialID, prf, g.now())
 	if err != nil {
-		ge := g.vaultError(err)
-		g.vaultDenied(ctx, p, "vault_enroll", ge)
-		return VaultEnrolled{}, ge
+		return VaultEnrolled{}, g.vaultError(err)
 	}
 	if !out.Already {
 		g.record(ctx, p, audit.Event{Type: audit.TypeVault, Code: "enrolled", Message: fmt.Sprintf(
 			"passkey %q (credential %s) enrolled for unlocking the secret store; it opens nothing until it is granted",
-			use.Label, shortID(use.CredentialID))})
-	}
-	// The first access: only an administrator, only while nobody holds the
-	// store, only for the passkey that answered this ceremony.
-	if !access.IsAdmin(p) {
-		return out, nil
-	}
-	if info, err := g.lv.store.Info(); err != nil || !info.FirstAccess {
-		return out, nil
-	}
-	switch err := g.lv.store.Claim(p.OID, credentialID, g.lv.gateKey, g.now()); {
-	case errors.Is(err, local.ErrNoFirstAccess): // another administrator was faster
-	case err != nil:
-		ge := &Error{Code: CodeUnavailable, err: err, Msg: "the passkey is enrolled, but the first access to the secret store could not be taken – the operator must look at it (the audit log has the detail)"}
-		g.vaultDenied(ctx, p, "vault_first_access", ge)
-		return out, ge
-	default:
-		out.First = true
-		g.record(ctx, p, audit.Event{Type: audit.TypeVault, Code: "granted", Message: fmt.Sprintf(
-			"first access: the secret store given to passkey %q (credential %s) of the administrator who enrolled first; the first access is closed",
 			use.Label, shortID(use.CredentialID))})
 	}
 	return out, nil
@@ -446,7 +519,7 @@ func (g *Gate) finishVaultGrant(ctx context.Context, p access.Principal, toOID s
 		return 0, err
 	}
 	defer vault.Wipe(prf)
-	n, err := g.lv.store.Grant(p.OID, credentialID, prf, g.lv.gateKey, toOID, g.now())
+	n, err := g.lv.store.Grant(p.OID, credentialID, prf, toOID, g.now())
 	if err != nil {
 		return 0, g.vaultError(err)
 	}
@@ -471,18 +544,18 @@ const (
 // VaultAccess is what p can do with the gate's own secret store.
 type VaultAccess struct {
 	Local bool // the gate keeps its secrets in its own store (else Passbolt: everything below is zero)
-	// Problem is set when the store cannot be used at all (not initialised,
-	// unreadable); it is meant for the operator.
+	// Problem is set when the store cannot be used at all (unreadable,
+	// damaged); it is meant for the operator.
 	Problem string
 	// Passkeys maps the IDString of p's enrolled passkeys to their state
 	// (VaultPasskey…). A registered passkey that is not in it is not enrolled.
 	Passkeys  map[string]string
 	CanUnlock bool // at least one passkey of p opens the store
 	Waiting   bool // p has an enrolled passkey waiting for a grant
-	// Unclaimed: nobody holds the store yet – the first administrator who
-	// enrols a passkey gets it. First: p is that administrator.
-	Unclaimed bool
-	First     bool
+	// NoStore: the store does not exist yet – the first administrator who
+	// enrols a passkey creates it. MayCreate: p is an administrator and would.
+	NoStore   bool
+	MayCreate bool
 }
 
 // VaultAccess reports p's own state in the secret store.
@@ -495,12 +568,14 @@ func (g *Gate) VaultAccess(p access.Principal) VaultAccess {
 		return va
 	}
 	info, err := g.lv.store.Info()
+	if errors.Is(err, local.ErrNoStore) {
+		va.NoStore, va.MayCreate = true, access.IsAdmin(p)
+		return va
+	}
 	if err != nil {
 		va.Problem = g.vaultError(err).Msg
 		return va
 	}
-	va.Unclaimed = info.FirstAccess
-	va.First = info.FirstAccess && access.IsAdmin(p)
 	for _, e := range info.Person(p.OID).Passkeys {
 		id := base64.RawURLEncoding.EncodeToString(e.CredentialID)
 		if e.Granted {
@@ -590,4 +665,14 @@ func (g *Gate) vaultForget(ctx context.Context, p access.Principal, oid string, 
 	if err != nil && !errors.Is(err, local.ErrNotFound) && !errors.Is(err, local.ErrNoStore) {
 		g.record(ctx, p, audit.Event{Type: audit.TypeError, Code: "vault_forget", Message: clipText(err.Error(), maxAuditText)})
 	}
+}
+
+// RecoveryKeyStored records that p confirmed having stored the recovery key
+// that the creation of the secret store showed them (the UI's confirmation
+// step). It is the person's statement, nothing the gate can check.
+func (g *Gate) RecoveryKeyStored(ctx context.Context, p access.Principal) {
+	if g.lv == nil || !access.IsAdmin(p) {
+		return
+	}
+	g.record(ctx, p, audit.Event{Type: audit.TypeVault, Code: "recovery_stored", Message: "the administrator who created the secret store confirmed storing its recovery key offline"})
 }

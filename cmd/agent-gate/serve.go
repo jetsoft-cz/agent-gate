@@ -50,9 +50,11 @@ func serve(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Only the Passbolt backend has a sealed credential: the key of the
+	// gate's Passbolt account. The gate's own store needs none (0006 §5.1).
 	credsDir := os.Getenv("CREDENTIALS_DIRECTORY")
-	if credsDir == "" {
-		log.Fatal("CREDENTIALS_DIRECTORY is not set – run under systemd with LoadCredentialEncrypted= for the sealed Passbolt key (or, with [vault] backend = \"local\", the sealed gate key)")
+	if credsDir == "" && !cfg.LocalVault() {
+		log.Fatal("CREDENTIALS_DIRECTORY is not set – run under systemd with LoadCredentialEncrypted= for the sealed Passbolt key")
 	}
 	if err := lockMemory(); err != nil {
 		log.Printf("warning: could not lock memory (secrets may be swapped): %v", err)
@@ -86,26 +88,13 @@ func serve(args []string) {
 	if cfg.LocalVault() {
 		// The gate's own secret store: no password manager, no OTP. The
 		// vault has no source – a person's passkey opens secrets.json
-		// (gate.ActivateWithPasskey). The gate key is the half of every
-		// passkey's key that never leaves this VM.
-		gateKey, err := local.LoadGateKey(credsDir, cfg.Vault.Credential)
-		if err != nil {
-			log.Fatal(err)
-		}
+		// (gate.ActivateWithPasskey); nothing on this host takes part.
 		store := local.Open(cfg.Server.StateDir)
 		g = gate.New(cfg, vault.New(nil, cfg.Unlock.MaxTTL.Duration), decider)
-		g.SetLocalVault(store, gateKey)
-		// The public half of the gate key's pair, for `agent-gate secrets
-		// init`: a new store is created so that this gate can give it to its
-		// first administrator.
-		if err := local.WriteGatePublic(cfg.Server.StateDir, gateKey); err != nil {
-			log.Printf("warning: %v – `agent-gate secrets init` cannot prepare the first access", err)
-		}
+		g.SetLocalVault(store)
 		switch info, err := store.Info(); {
 		case errors.Is(err, local.ErrNoStore):
-			log.Printf("warning: the secret store does not exist yet – nobody can unlock until `agent-gate secrets init` has run (%s)", store.Path())
-		case err == nil && info.FirstAccess:
-			log.Printf("agent-gate: the secret store (%s) is not held by anybody yet: the first administrator who enrols a passkey in the UI gets it", store.Path())
+			log.Printf("agent-gate: the secret store (%s) does not exist yet: the first administrator who enrols a passkey in the UI creates it", store.Path())
 		case err != nil:
 			log.Printf("warning: the secret store cannot be used: %v", err)
 		default:

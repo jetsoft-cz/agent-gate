@@ -15,8 +15,8 @@ import (
 
 // Sizes of the key material.
 const (
-	// KeySize is the size of an X25519 key (public or private), of the gate
-	// key and of a PRF output, in bytes.
+	// KeySize is the size of an X25519 key (public or private) and of a PRF
+	// output, in bytes.
 	KeySize = 32
 	// maxCredentialIDLen: WebAuthn credential ids are at most 1023 bytes.
 	maxCredentialIDLen = 1023
@@ -26,35 +26,18 @@ const (
 // its purpose and to what it belongs to (a record's name, a person and
 // credential) through the HPKE info or the AEAD's additional data, so a
 // ciphertext moved to another place in the file does not open there.
+//
+// Version 2 of the file (0006) changed only the KEK: it is derived from the
+// PRF output alone, without the gate key of version 1. Its label says so, so
+// that a version 1 entry can never be taken for a version 2 one; the other
+// constructions are unchanged and keep their labels.
 const (
 	labelRecord   = "agent-gate local v1 record\x00"
 	labelStoreKey = "agent-gate local v1 store key\x00"
 	labelRecovery = "agent-gate local v1 recovery\x00"
 	labelPerson   = "agent-gate local v1 person key\x00"
-	labelKEK      = "agent-gate local v1 kek\x00"
-	labelFirst    = "agent-gate local v1 first access\x00"
+	labelKEK      = "agent-gate local v2 kek\x00"
 )
-
-// gateFirstKey derives the X25519 private key the gate key stands for in the
-// first access to a new store (Store.Claim). The caller wipes it.
-func gateFirstKey(gateKey []byte) ([]byte, error) {
-	if len(gateKey) != KeySize {
-		return nil, fmt.Errorf("%w: the gate key must be %d bytes", ErrInvalid, KeySize)
-	}
-	return hkdf.Key(sha256.New, gateKey, nil, labelFirst, KeySize)
-}
-
-// GatePublicKey is the public half of the key pair derived from the gate key
-// for the first access. It is not a secret: the gate writes it next to the
-// store (GatePublicFile) and Init encrypts the store key to it.
-func GatePublicKey(gateKey []byte) ([]byte, error) {
-	priv, err := gateFirstKey(gateKey)
-	if err != nil {
-		return nil, err
-	}
-	defer wipe(priv)
-	return publicOf(priv)
-}
 
 func wipe(b []byte) {
 	for i := range b {
@@ -119,23 +102,17 @@ func openWith(priv []byte, info string, ciphertext []byte) ([]byte, error) {
 
 // kek derives the key that wraps a person's private key:
 //
-//	HKDF-SHA256( ikm = PRF output || gate key, salt = credential id,
-//	             info = "agent-gate local v1 kek" || 0x00 || oid )
+//	HKDF-SHA256( ikm = PRF output, salt = credential id,
+//	             info = "agent-gate local v2 kek" || 0x00 || oid )
 //
-// Both halves are needed: the PRF output exists only while the person's
-// authenticator answers (after user verification), the gate key only on the
-// gate VM (sealed to its vTPM). The caller wipes the result.
-func kek(prf, gateKey, credentialID []byte, oid string) ([]byte, error) {
+// The PRF output exists only while the person's authenticator answers (after
+// user verification); nothing on the server takes part (0006 §5.1). The
+// caller wipes the result.
+func kek(prf, credentialID []byte, oid string) ([]byte, error) {
 	if len(prf) != KeySize {
 		return nil, fmt.Errorf("%w: the PRF output must be %d bytes", ErrInvalid, KeySize)
 	}
-	if len(gateKey) != KeySize {
-		return nil, fmt.Errorf("%w: the gate key must be %d bytes", ErrInvalid, KeySize)
-	}
-	ikm := make([]byte, 0, 2*KeySize)
-	ikm = append(append(ikm, prf...), gateKey...)
-	defer wipe(ikm)
-	return hkdf.Key(sha256.New, ikm, credentialID, labelKEK+oid, KeySize)
+	return hkdf.Key(sha256.New, prf, credentialID, labelKEK+oid, KeySize)
 }
 
 func personAAD(oid string, credentialID []byte) []byte {
@@ -219,11 +196,3 @@ func ParseRecoveryKey(s string) ([]byte, error) {
 	}
 	return b, nil
 }
-
-// NewRecoveryKey returns a new recovery key pair, for an operator who makes
-// it away from the gate (Init then gets only the public half). The caller
-// wipes priv.
-func NewRecoveryKey() (priv, pub []byte) { return keyPair() }
-
-// NewGateKey returns a new random gate key (to be sealed to the vTPM).
-func NewGateKey() []byte { return random(KeySize) }

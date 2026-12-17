@@ -43,8 +43,8 @@ type fixtureState struct {
 	Empty          bool // no requests, no events, no targets
 	NoPending      bool // none of the fixture requests is pending (requests added later are shown)
 	// Vault: the gate's own secret store ("" = Passbolt and the OTP form):
-	// granted | waiting | none (no passkey enrolled) | first (nobody holds
-	// the store yet) | problem.
+	// granted | waiting | none (no passkey enrolled) | first (the store does
+	// not exist yet) | problem.
 	Vault string
 }
 
@@ -60,9 +60,9 @@ func (f *fakeGate) VaultAccess(p access.Principal) gate.VaultAccess {
 	case "waiting":
 		va.Passkeys[fixCred1], va.Waiting = gate.VaultPasskeyWaiting, true
 	case "first":
-		va.Unclaimed, va.First = true, access.IsAdmin(p)
+		va.NoStore, va.MayCreate = true, access.IsAdmin(p)
 	case "problem":
-		va.Problem = "the secret store is not initialised – the operator runs `agent-gate secrets init` on the gate"
+		va.Problem = "the secret store cannot be used – the operator must look at it (the audit log has the detail)"
 	}
 	return va
 }
@@ -81,6 +81,7 @@ func (f *fakeGate) BeginVaultEnroll(context.Context, access.Principal) ([]byte, 
 func (f *fakeGate) FinishVaultEnroll(context.Context, access.Principal, *gate.VaultProof) (gate.VaultEnrolled, error) {
 	return gate.VaultEnrolled{}, errPreviewVault
 }
+func (f *fakeGate) RecoveryKeyStored(context.Context, access.Principal) {}
 func (f *fakeGate) BeginVaultGrant(context.Context, access.Principal, string) ([]byte, []byte, error) {
 	return nil, nil, errPreviewVault
 }

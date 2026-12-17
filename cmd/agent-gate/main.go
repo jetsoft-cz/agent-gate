@@ -22,8 +22,8 @@ const usage = `usage:
   agent-gate serve [--config /etc/agent-gate/agent-gate.toml]
       serve MCP at <url>/mcp (Entra access tokens) and the UI at <url>/admin (Entra sign-in)
       on one address;
-      needs CREDENTIALS_DIRECTORY (systemd) with the sealed Passbolt key, or with
-      [vault] backend = "local" the sealed gate key
+      with Passbolt: needs CREDENTIALS_DIRECTORY (systemd) with the sealed Passbolt key;
+      with [vault] backend = "local": nothing sealed, people unlock with a passkey
 
   agent-gate check-config <file>
       validate a configuration file
@@ -42,8 +42,12 @@ const usage = `usage:
       write the sealed-key JSON to stdout – only into a pipe, never a terminal
 
   agent-gate secrets …
-      the gate's own secret store ([vault] backend = "local", no Passbolt): gate key,
-      init, add / seal / import / remove / list, grant, revoke – "agent-gate secrets" lists them
+      the gate's own secret store ([vault] backend = "local", no Passbolt): add / seal /
+      import / remove / list, revoke – "agent-gate secrets" lists them
+
+  agent-gate recover <secrets.json> <oid>
+      offline, on a copy of secrets.json: give the store to a person's enrolled passkeys
+      with the recovery key (asked for) – when no passkey that unlocks is left
 `
 
 func main() {
@@ -66,6 +70,8 @@ func main() {
 		enroll(os.Args[2:])
 	case "secrets":
 		secretsCmd(os.Args[2:])
+	case "recover":
+		recoverCmd(os.Args[2:])
 	case "serve":
 		serve(os.Args[2:])
 	default:

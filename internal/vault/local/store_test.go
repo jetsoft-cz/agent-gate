@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,23 +22,28 @@ const (
 	bob   = "22222222-2222-2222-2222-222222222222"
 )
 
-// fixture is a new store with a recovery key, a gate key and one record.
+// fixture is a new store, created by the passkey creator of the person
+// admin, with its recovery key and one record.
 type fixture struct {
 	t        *testing.T
 	dir      string
 	s        *Store
 	recovery []byte
-	gateKey  []byte
+	creator  passkey
 }
+
+const admin = "00000000-0000-0000-0000-00000000000a"
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	dir := t.TempDir()
-	rec, err := Init(dir, nil, nil, t0)
+	s := Open(dir)
+	creator := newPasskey()
+	rec, err := s.Create(admin, creator.id, creator.prf, random(KeySize), t0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{t: t, dir: dir, s: Open(dir), recovery: rec, gateKey: NewGateKey()}
+	f := &fixture{t: t, dir: dir, s: s, recovery: rec, creator: creator}
 	f.importPlain(Plain{Name: "token:api", Username: "svc", URI: "https://api.example.com", Description: "agent-gate:read-only", Secret: []byte("TOP-SECRET-TOKEN")})
 	return f
 }
@@ -65,7 +71,7 @@ func newPasskey() passkey { return passkey{id: random(16), prf: random(KeySize)}
 func (f *fixture) enrolled(oid string) passkey {
 	f.t.Helper()
 	pk := newPasskey()
-	if already, err := f.s.Enroll(oid, pk.id, pk.prf, f.gateKey, t0); err != nil || already {
+	if already, err := f.s.Enroll(oid, pk.id, pk.prf, t0); err != nil || already {
 		f.t.Fatalf("enroll: already %v, err %v", already, err)
 	}
 	return pk
@@ -81,7 +87,7 @@ func (f *fixture) granted(oid string) passkey {
 }
 
 func (f *fixture) unlock(oid string, pk passkey) (map[string]vault.Resource, error) {
-	return f.s.Unlock(context.Background(), oid, pk.id, pk.prf, f.gateKey)
+	return f.s.Unlock(context.Background(), oid, pk.id, pk.prf)
 }
 
 func TestLifecycle(t *testing.T) {
@@ -92,14 +98,14 @@ func TestLifecycle(t *testing.T) {
 	if _, err := f.unlock(alice, pk); !errors.Is(err, ErrNotEnrolled) {
 		t.Fatalf("unlock before enrolling: %v", err)
 	}
-	if _, err := f.s.Enroll(alice, pk.id, pk.prf, f.gateKey, t0); err != nil {
+	if _, err := f.s.Enroll(alice, pk.id, pk.prf, t0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.unlock(alice, pk); !errors.Is(err, ErrNotGranted) {
 		t.Fatalf("unlock before the grant: %v", err)
 	}
 	// enrolling the same passkey again changes nothing
-	if already, err := f.s.Enroll(alice, pk.id, pk.prf, f.gateKey, t0); err != nil || !already {
+	if already, err := f.s.Enroll(alice, pk.id, pk.prf, t0); err != nil || !already {
 		t.Fatalf("second enroll: already %v, err %v", already, err)
 	}
 
@@ -119,7 +125,7 @@ func TestLifecycle(t *testing.T) {
 		t.Fatalf("record: %+v", r)
 	}
 	// a granted passkey that enrols again keeps its grant
-	if already, err := f.s.Enroll(alice, pk.id, pk.prf, f.gateKey, t0); err != nil || !already {
+	if already, err := f.s.Enroll(alice, pk.id, pk.prf, t0); err != nil || !already {
 		t.Fatalf("enroll of a granted passkey: already %v, err %v", already, err)
 	}
 	if _, err := f.unlock(alice, pk); err != nil {
@@ -128,10 +134,10 @@ func TestLifecycle(t *testing.T) {
 
 	// alice grants bob with her own passkey
 	bpk := f.enrolled(bob)
-	if _, err := f.s.Grant(bob, bpk.id, bpk.prf, f.gateKey, bob, t0); !errors.Is(err, ErrNotGranted) {
+	if _, err := f.s.Grant(bob, bpk.id, bpk.prf, bob, t0); !errors.Is(err, ErrNotGranted) {
 		t.Fatalf("bob granting himself: %v", err)
 	}
-	if n, err := f.s.Grant(alice, pk.id, pk.prf, f.gateKey, bob, t0.Add(time.Hour)); err != nil || n != 1 {
+	if n, err := f.s.Grant(alice, pk.id, pk.prf, bob, t0.Add(time.Hour)); err != nil || n != 1 {
 		t.Fatalf("grant: n %d, err %v", n, err)
 	}
 	if got, err := f.unlock(bob, bpk); err != nil || string(got["token:api"].Value) != "TOP-SECRET-TOKEN" {
@@ -162,41 +168,37 @@ func TestLifecycle(t *testing.T) {
 	if removed, err := f.s.RemovePasskey(alice, pk.id); err != nil || !removed {
 		t.Fatalf("remove passkey: %v %v", removed, err)
 	}
-	if in, _ := f.s.Info(); len(in.People) != 0 {
+	if in, _ := f.s.Info(); len(in.People) != 1 || in.People[0].OID != admin {
 		t.Fatalf("people left: %+v", in.People)
 	}
 }
 
-// S1: neither the file, nor the file with the gate key, nor a PRF output
-// with another gate key opens anything.
+// S1: neither the file nor a PRF output of another passkey opens anything.
 func TestWrongKeys(t *testing.T) {
 	f := newFixture(t)
 	pk := f.granted(alice)
 
 	other := newPasskey()
-	if _, err := f.s.Unlock(context.Background(), alice, pk.id, other.prf, f.gateKey); !errors.Is(err, ErrWrongKey) {
+	if _, err := f.s.Unlock(context.Background(), alice, pk.id, other.prf); !errors.Is(err, ErrWrongKey) {
 		t.Fatalf("another PRF output: %v", err)
-	}
-	if _, err := f.s.Unlock(context.Background(), alice, pk.id, pk.prf, NewGateKey()); !errors.Is(err, ErrWrongKey) {
-		t.Fatalf("another gate key: %v", err)
 	}
 	// the entry is bound to the person: the same passkey and key under
 	// another oid does not open
-	if _, err := f.s.Unlock(context.Background(), bob, pk.id, pk.prf, f.gateKey); !errors.Is(err, ErrNotEnrolled) {
+	if _, err := f.s.Unlock(context.Background(), bob, pk.id, pk.prf); !errors.Is(err, ErrNotEnrolled) {
 		t.Fatalf("another person: %v", err)
 	}
-	if _, err := f.s.Unlock(context.Background(), alice, pk.id, pk.prf[:16], f.gateKey); !errors.Is(err, ErrInvalid) {
+	if _, err := f.s.Unlock(context.Background(), alice, pk.id, pk.prf[:16]); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("short PRF output: %v", err)
 	}
 	if _, err := f.s.GrantWithRecovery(random(KeySize), alice, t0); !errors.Is(err, ErrWrongKey) {
 		t.Fatalf("another recovery key: %v", err)
 	}
-	// a new gate key (a new VM): the passkey enrols again and needs a new grant
-	newKey := NewGateKey()
-	if already, err := f.s.Enroll(alice, pk.id, pk.prf, newKey, t0); err != nil || already {
-		t.Fatalf("enroll under a new gate key: already %v, err %v", already, err)
+	// other key material for the same passkey (another PRF salt): the
+	// passkey enrols again and needs a new grant
+	if already, err := f.s.Enroll(alice, pk.id, other.prf, t0); err != nil || already {
+		t.Fatalf("enroll with other key material: already %v, err %v", already, err)
 	}
-	if _, err := f.s.Unlock(context.Background(), alice, pk.id, pk.prf, newKey); !errors.Is(err, ErrNotGranted) {
+	if _, err := f.s.Unlock(context.Background(), alice, pk.id, other.prf); !errors.Is(err, ErrNotGranted) {
 		t.Fatalf("after re-enrolling: %v", err)
 	}
 }
@@ -209,7 +211,7 @@ func TestNothingReadableOnDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	for what, secret := range map[string][]byte{"the record's secret": []byte("TOP-SECRET-TOKEN"), "the PRF output": pk.prf,
-		"the gate key": f.gateKey, "the recovery key": f.recovery} {
+		"the creator's PRF output": f.creator.prf, "the recovery key": f.recovery} {
 		for _, form := range [][]byte{secret, []byte(b64(secret))} {
 			if bytes.Contains(data, form) {
 				t.Errorf("secrets.json contains %s", what)
@@ -351,42 +353,106 @@ func TestSealRefuses(t *testing.T) {
 	}
 }
 
-func TestInit(t *testing.T) {
+// Create: the store comes into being with the passkey that creates it,
+// which holds it at once; the recovery key opens it too; it happens once.
+func TestCreate(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := Open(dir).Info(); !errors.Is(err, ErrNoStore) {
-		t.Fatalf("before init: %v", err)
-	}
-	// a recovery key generated elsewhere: nothing private is returned
-	recPriv, recPub := keyPair()
-	if priv, err := Init(dir, recPub, nil, t0); err != nil || priv != nil {
-		t.Fatalf("init: %v %v", priv, err)
-	}
-	if _, err := Init(dir, nil, nil, t0); !errors.Is(err, ErrExists) {
-		t.Fatalf("second init: %v", err)
-	}
 	s := Open(dir)
+	if _, err := s.Info(); !errors.Is(err, ErrNoStore) {
+		t.Fatalf("before create: %v", err)
+	}
+	pk, salt := newPasskey(), random(KeySize)
+	for name, try := range map[string]func() error{
+		"short salt":    func() error { _, err := s.Create(alice, pk.id, pk.prf, salt[:16], t0); return err },
+		"short PRF":     func() error { _, err := s.Create(alice, pk.id, pk.prf[:16], salt, t0); return err },
+		"no credential": func() error { _, err := s.Create(alice, nil, pk.prf, salt, t0); return err },
+		"bad oid":       func() error { _, err := s.Create("a b", pk.id, pk.prf, salt, t0); return err },
+	} {
+		if err := try(); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(s.Path()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("a refused create left a file")
+	}
+	rec, err := s.Create(alice, pk.id, pk.prf, salt, t0)
+	if err != nil || len(rec) != KeySize {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := s.Create(bob, newPasskey().id, newPasskey().prf, salt, t0); !errors.Is(err, ErrExists) {
+		t.Fatalf("second create: %v", err)
+	}
 	in, err := s.Info()
-	if err != nil || len(in.Recovery) != 1 || in.Recovery[0] != Fingerprint(recPub) {
+	if err != nil || !bytes.Equal(in.PRFSalt, salt) || len(in.Recovery) != 1 {
 		t.Fatalf("info: %+v %v", in, err)
 	}
-	gk := NewGateKey()
-	pk := newPasskey()
-	if _, err := s.Enroll(alice, pk.id, pk.prf, gk, t0); err != nil {
-		t.Fatal(err)
+	if p := in.Person(alice); !p.Granted() || p.Passkeys[0].GrantedBy != GrantedByCreation {
+		t.Fatalf("the creator: %+v", p)
 	}
-	// the recovery key round-trips through its text form
-	parsed, err := ParseRecoveryKey(FormatRecoveryKey(recPriv))
+	if got, err := s.Unlock(context.Background(), alice, pk.id, pk.prf); err != nil || len(got) != 0 {
+		t.Fatalf("unlock of an empty store: %v %v", got, err)
+	}
+	// the recovery key round-trips through its text form and opens S
+	parsed, err := ParseRecoveryKey(FormatRecoveryKey(rec))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.GrantWithRecovery(parsed, alice, t0); err != nil {
+	bpk := newPasskey()
+	if _, err := s.Enroll(bob, bpk.id, bpk.prf, t0); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.Unlock(context.Background(), alice, pk.id, pk.prf, gk); err != nil || len(got) != 0 {
-		t.Fatalf("unlock of an empty store: %v %v", got, err)
+	if n, err := s.GrantWithRecovery(parsed, bob, t0); err != nil || n != 1 {
+		t.Fatalf("grant with the recovery key: %d %v", n, err)
+	}
+	if _, err := s.Unlock(context.Background(), bob, bpk.id, bpk.prf); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := ParseRecoveryKey("AGENT-GATE-RECOVERY-1-abc"); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("short recovery key: %v", err)
+	}
+}
+
+// A store file of version 1 (with the gate key of 0004) is refused with a
+// message that says why, not with a complaint about a field.
+func TestOldFormatRefused(t *testing.T) {
+	dir := t.TempDir()
+	s := Open(dir)
+	v1 := `{"version": 1, "store": {"public_key": "x", "prf_salt": "y", "created_at": "2026-12-01T00:00:00Z", "first_access": "z"}, "recovery": []}`
+	if err := os.WriteFile(s.Path(), []byte(v1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Info()
+	if !errors.Is(err, ErrFileProblem) || !strings.Contains(err.Error(), "version 1 is not supported") || !strings.Contains(err.Error(), "gate key") {
+		t.Fatalf("version 1: %v", err)
+	}
+	if _, err := s.Create(alice, random(16), random(KeySize), random(KeySize), t0); !errors.Is(err, ErrExists) {
+		t.Fatalf("create over an old file: %v", err)
+	}
+}
+
+// Recovery works on a copy of the file anywhere (OpenFile), with nothing
+// but the recovery key.
+func TestRecoveryOnACopy(t *testing.T) {
+	f := newFixture(t)
+	pk := f.enrolled(alice)
+	data, err := os.ReadFile(f.s.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := filepath.Join(t.TempDir(), "copy-of-secrets.json")
+	if err := os.WriteFile(cp, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := OpenFile(cp)
+	if n, err := c.GrantWithRecovery(f.recovery, alice, t0); err != nil || n != 1 {
+		t.Fatalf("recovery on the copy: %d %v", n, err)
+	}
+	got, err := c.Unlock(context.Background(), alice, pk.id, pk.prf)
+	if err != nil || string(got["token:api"].Value) != "TOP-SECRET-TOKEN" {
+		t.Fatalf("unlock of the copy: %v", err)
+	}
+	if _, err := os.Stat(cp + ".lock"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("the lock file was left behind")
 	}
 }
 
@@ -396,7 +462,7 @@ func TestFileProblems(t *testing.T) {
 	for name, content := range map[string]string{
 		"not json":      "{",
 		"unknown field": strings.Replace(string(good), `"version"`, `"extra": 1, "version"`, 1),
-		"other version": strings.Replace(string(good), `"version": 1`, `"version": 2`, 1),
+		"other version": strings.Replace(string(good), `"version": 2`, `"version": 3`, 1),
 		"trailing data": string(good) + "{}",
 	} {
 		if err := os.WriteFile(f.s.Path(), []byte(content), 0o600); err != nil {
@@ -406,7 +472,7 @@ func TestFileProblems(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 		// a bad file is never replaced
-		if _, err := f.s.Enroll(alice, random(16), random(KeySize), f.gateKey, t0); !errors.Is(err, ErrFileProblem) {
+		if _, err := f.s.Enroll(alice, random(16), random(KeySize), t0); !errors.Is(err, ErrFileProblem) {
 			t.Errorf("%s: enroll: %v", name, err)
 		}
 		if now, _ := os.ReadFile(f.s.Path()); string(now) != content {
@@ -421,126 +487,7 @@ func TestLimits(t *testing.T) {
 		f.enrolled(alice)
 	}
 	pk := newPasskey()
-	if _, err := f.s.Enroll(alice, pk.id, pk.prf, f.gateKey, t0); !errors.Is(err, ErrLimit) {
+	if _, err := f.s.Enroll(alice, pk.id, pk.prf, t0); !errors.Is(err, ErrLimit) {
 		t.Fatalf("one passkey too many: %v", err)
-	}
-}
-
-func TestGateKeyFile(t *testing.T) {
-	dir := t.TempDir()
-	key := NewGateKey()
-	data, err := EncodeGateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(dir+"/vault-gate", data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err := LoadGateKey(dir, "vault-gate")
-	if err != nil || !bytes.Equal(got, key) {
-		t.Fatalf("load: %v", err)
-	}
-	if _, err := LoadGateKey(dir, "../vault-gate"); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("path in the name: %v", err)
-	}
-	if _, err := LoadGateKey(dir, "missing"); !errors.Is(err, ErrFileProblem) {
-		t.Fatalf("missing: %v", err)
-	}
-	os.WriteFile(dir+"/short", []byte(`{"gate_key":"YWJj"}`), 0o600)
-	if _, err := LoadGateKey(dir, "short"); !errors.Is(err, ErrFileProblem) {
-		t.Fatalf("short key: %v", err)
-	}
-}
-
-// The first access: the gate key alone gives a new store to one enrolled
-// passkey, once.
-func TestClaim(t *testing.T) {
-	dir := t.TempDir()
-	gateKey := NewGateKey()
-	if _, err := ReadGatePublic(dir); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("no gate public key yet: %v", err)
-	}
-	if err := WriteGatePublic(dir, gateKey); err != nil {
-		t.Fatal(err)
-	}
-	gatePub, err := ReadGatePublic(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Init(dir, nil, gatePub, t0); err != nil {
-		t.Fatal(err)
-	}
-	f := &fixture{t: t, dir: dir, s: Open(dir), gateKey: gateKey}
-	f.importPlain(Plain{Name: "token:api", Secret: []byte("TOP-SECRET-TOKEN")})
-	if in, _ := f.s.Info(); !in.FirstAccess {
-		t.Fatal("a new store offers the first access")
-	}
-
-	a1, a2 := f.enrolled(alice), f.enrolled(alice)
-	if err := f.s.Claim(alice, random(16), gateKey, t0); !errors.Is(err, ErrNotEnrolled) {
-		t.Fatalf("claim for a passkey that is not enrolled: %v", err)
-	}
-	if err := f.s.Claim(alice, a1.id, NewGateKey(), t0); !errors.Is(err, ErrWrongKey) {
-		t.Fatalf("claim with another gate key: %v", err)
-	}
-	if in, _ := f.s.Info(); !in.FirstAccess {
-		t.Fatal("failed claims leave the first access")
-	}
-	if err := f.s.Claim(alice, a1.id, gateKey, t0); err != nil {
-		t.Fatal(err)
-	}
-	res, err := f.s.Unlock(context.Background(), alice, a1.id, a1.prf, gateKey)
-	if err != nil || string(res["token:api"].Value) != "TOP-SECRET-TOKEN" {
-		t.Fatalf("unlock after the claim: %v", err)
-	}
-	// Only the passkey that claimed got the store, and nobody can claim again.
-	if _, err := f.s.Unlock(context.Background(), alice, a2.id, a2.prf, gateKey); !errors.Is(err, ErrNotGranted) {
-		t.Fatalf("the other passkey: %v", err)
-	}
-	in, _ := f.s.Info()
-	if in.FirstAccess || in.Person(alice).Passkeys[0].GrantedBy != GrantedByFirst {
-		t.Fatalf("after the claim: %+v", in)
-	}
-	b := f.enrolled(bob)
-	if err := f.s.Claim(bob, b.id, gateKey, t0); !errors.Is(err, ErrNoFirstAccess) {
-		t.Fatalf("second claim: %v", err)
-	}
-	// Not even after the first person is gone: then it is the recovery key.
-	if _, err := f.s.RemovePerson(alice); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.s.Claim(bob, b.id, gateKey, t0); !errors.Is(err, ErrNoFirstAccess) {
-		t.Fatalf("claim after everybody left: %v", err)
-	}
-	data, _ := os.ReadFile(f.s.Path())
-	if strings.Contains(string(data), "first_access") {
-		t.Fatal("the first access entry must be gone from the file")
-	}
-}
-
-// A grant with the recovery key ends the first access too; a store created
-// without it never offers it.
-func TestClaimNotOffered(t *testing.T) {
-	f := newFixture(t)
-	pk := f.enrolled(alice)
-	if in, _ := f.s.Info(); in.FirstAccess {
-		t.Fatal("a store created without a gate public key offers no first access")
-	}
-	if err := f.s.Claim(alice, pk.id, f.gateKey, t0); !errors.Is(err, ErrNoFirstAccess) {
-		t.Fatalf("claim: %v", err)
-	}
-
-	dir := t.TempDir()
-	gateKey := NewGateKey()
-	gatePub, _ := GatePublicKey(gateKey)
-	rec, err := Init(dir, nil, gatePub, t0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g := &fixture{t: t, dir: dir, s: Open(dir), recovery: rec, gateKey: gateKey}
-	g.granted(alice)
-	b := g.enrolled(bob)
-	if err := g.s.Claim(bob, b.id, gateKey, t0); !errors.Is(err, ErrNoFirstAccess) {
-		t.Fatalf("claim after a recovery grant: %v", err)
 	}
 }

@@ -37,10 +37,11 @@ credential = "passbolt-gate"                           # systemd-creds name of t
 folder_id  = "00000000-0000-0000-0000-000000000001"
 
 # Alternative to Passbolt: the gate keeps its secrets itself (<state_dir>/secrets.json, encrypted) and a person
-# unlocks with a passkey instead of an OTP. Then there is no [passbolt] section at all. docs/deploy.md §3a.
+# unlocks with a passkey instead of an OTP. Then there is no [passbolt] section at all, and nothing is sealed: the
+# first administrator who enrols a passkey in the UI creates the store and is shown its recovery key once.
+# docs/deploy.md §3a.
 # [vault]
-# backend    = "local"                                   # default "passbolt"
-# credential = "agent-gate-key"                          # systemd-creds name of the sealed gate key
+# backend = "local"                                      # default "passbolt"
 
 [unlock]
 default_ttl = "8h"                                     # how long an activation opens a target without unlock_ttl

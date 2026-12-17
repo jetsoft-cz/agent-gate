@@ -85,54 +85,41 @@ shred -u ./gate.asc
 ## 3a. Alternative: the gate's own secret store (no Passbolt)
 
 Instead of §3 the gate can keep its secrets itself: encrypted in `<state_dir>/secrets.json`, unlocked by a person
-with a **passkey** instead of an OTP. No password manager, no shared TOTP. Background and the security trade-offs:
-[enhancements/0004](enhancements/0004-local-secret-store.md). Choose it in the configuration – without `[vault]` the
-gate uses Passbolt:
+with a **passkey** instead of an OTP. No password manager, no shared TOTP, and nothing sealed on the VM: the key
+that opens the store comes from a person's passkey alone. Background and the security trade-offs:
+[enhancements/0004](enhancements/0004-local-secret-store.md), key hierarchy as amended by
+[enhancements/0006](enhancements/0006-hosted-gate-and-runners.md) §5. Choose it in the configuration – without
+`[vault]` the gate uses Passbolt:
 
 ```toml
 [vault]
-backend    = "local"
-credential = "agent-gate-key"      # systemd-creds name of the sealed gate key; no [passbolt] section
+backend = "local"                  # no [passbolt] section, no LoadCredentialEncrypted= in the unit
 ```
 
-The gate's URL must be a DNS name (passkeys do not work on an IP address), and the passkeys people use must support
-the WebAuthn **PRF** extension (current Windows Hello, Google Password Manager, iCloud Keychain, most security keys).
+The gate's URL must be a DNS name (passkeys do not work on an IP address, and changing the host name later makes
+every passkey – and with it every grant of the store – unusable), and the passkeys people use must support the
+WebAuthn **PRF** extension (current Windows Hello, Google Password Manager, iCloud Keychain, most security keys).
 
-**Set up** (on the gate VM, as the service user where a file in `state_dir` is written):
+**The first administrator creates the store.** Start the gate; there is no store yet. An administrator signs in to
+the UI, *My passkeys* → *Add a passkey*, then *Enrol a passkey and create the secret store*. That one enrolment
+creates the store, gives it to that passkey and shows the store's **recovery key once**, on a page of its own: write
+it down or print it and keep it offline (a safe), then tick *I have stored the recovery key offline*. The gate does
+not keep the key and cannot show it again; a reload does not show it either. Audited as `vault` / `created` (and
+`recovery_stored` for the confirmation), never with the key. Members cannot enrol before the store exists.
+
+**Secrets** (on the gate VM, as the service user; same names and fields as in Passbolt, credentials.md – the secret is
+asked for, never an argument; no key is needed to add one):
 
 ```
-# 1. the gate key: half of every passkey's key, sealed to this VM's vTPM
-agent-gate secrets gate-key \
-  | sudo systemd-creds encrypt --with-key=tpm2 --name=agent-gate-key - /etc/credstore.encrypted/agent-gate-key
-#    unit: LoadCredentialEncrypted=agent-gate-key:/etc/credstore.encrypted/agent-gate-key   (instead of passbolt-gate)
-
-# 2. start the gate once with the configuration above: it writes <state_dir>/gate-key.pub (not a secret),
-#    with which step 3 prepares the store for its first administrator
-sudo systemctl restart agent-gate
-
-# 3. the store; prints the RECOVERY KEY once – write it down and keep it offline (a safe)
-sudo -u agent-gate agent-gate secrets init
-
-# 4. secrets: same names and fields as in Passbolt (credentials.md) – the secret is asked for, never an argument
 sudo -u agent-gate agent-gate secrets add --name token:ha --uri https://ha.example.net
 sudo -u agent-gate agent-gate secrets add --name ssh:router --username gate --uri ssh://router.example.net --secret-file ./router.key
 sudo -u agent-gate agent-gate secrets list
 ```
 
-**The first person is the first administrator**: an administrator signs in to the UI, *My passkeys* → *Add a
-passkey*, then *Enrol a passkey and take the secret store*. Nobody holds a new store, so this one enrolment gets it
-at once – no grant, no recovery key. It works once, for one passkey of one administrator (audited as `vault` /
-`granted`, "first access"); `agent-gate secrets list` shows `first access: open` until then. Do it right after
-`init`, ideally before step 4: while the first access is open the gate VM alone (its sealed gate key) can open the
-store; afterwards a passkey is always needed. A member who enrols earlier just waits.
-
-A store created with `secrets init --no-first-access` has no such thing: its first person is granted on the VM with
-`sudo -u agent-gate agent-gate secrets grant <the person's oid>` (asks for the recovery key).
-
-From then on the dashboard shows **UNLOCK** with the passkey. **Further people** enrol the same way and are granted
-the store in the UI by an administrator who can already unlock (*My passkeys* → *Secret store – who can unlock* →
-*Grant*; it asks for the administrator's own passkey). A person grants their own second passkey themselves. Check
-with the person, outside the gate, that a waiting enrolment is theirs before granting it.
+From then on the dashboard shows **UNLOCK** with the passkey. **Further people** enrol on *My passkeys* and are
+granted the store in the UI by an administrator who can already unlock (*Secret store – who can unlock* → *Grant*;
+it asks for the administrator's own passkey). A person grants their own second passkey themselves. Check with the
+person, outside the gate, that a waiting enrolment is theirs before granting it.
 
 **Day to day**
 
@@ -142,16 +129,16 @@ with the person, outside the gate, that a waiting enrolment is theirs before gra
 - Removing a person: *Remove* in the UI (locks them at once) or `agent-gate secrets revoke <oid>`.
 - Every change is in the audit log (type `vault`; the CLI's in `audit-cli-*.jsonl`), names only.
 
-**Backup and recovery** – the gate is now the only place the secrets exist:
+**Backup and recovery** – the gate is the only place the secrets exist:
 
-- Back up `secrets.json` (it holds nothing readable) **and** keep the recovery key. Together they restore everything.
-- New VM / lost vTPM: seal a new gate key (step 1), restore `secrets.json`; the old enrolments no longer open (their
-  keys were bound to the old gate key) – people enrol again and the first one is granted with the recovery key
-  (`agent-gate secrets grant <oid>`; the first access of step 3 exists only in a new store, once).
-- All passkeys lost, or the only person who could unlock removed: the same – enrol a new one, grant with the
-  recovery key.
-- Recovery key lost while somebody can still unlock: nothing is lost yet, but there is no way back; create a new
-  store (`init` in an empty `state_dir`) and enter the secrets again.
+- Back up `secrets.json` (it holds nothing readable without a passkey) **and** keep the recovery key. Together they
+  restore everything. A copy of the file plus one granted passkey also opens everything – protect backups like that.
+- All passkeys that unlock lost (or the host name changed): the person enrols a new passkey in the UI (it waits),
+  then, **offline** on an administrator's machine, `agent-gate recover <copy of secrets.json> <oid>` (asks for the
+  recovery key – terminal or stdin, never an argument) grants the store to that person's waiting passkeys; put the
+  file back as `<state_dir>/secrets.json`. Do not change the store on the gate in between.
+- Recovery key lost while somebody can still unlock: nothing is lost yet, but there is no way back; move
+  `secrets.json` away (the next administrator's enrolment creates a new store) and enter the secrets again.
 - Recommend two passkeys per person.
 
 ## 4. Certificate (Let's Encrypt, DNS challenge)
@@ -477,7 +464,7 @@ Wants=network-online.target
 User=agent-gate
 Group=agent-gate
 ExecStart=/usr/local/bin/agent-gate serve --config /etc/agent-gate/agent-gate.toml
-# the name matches [passbolt] credential (with [vault] backend = "local": the sealed gate key, §3a)
+# the name matches [passbolt] credential (with [vault] backend = "local": leave this line out, §3a)
 LoadCredentialEncrypted=passbolt-gate:/etc/credstore.encrypted/passbolt-gate
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_IPC_LOCK
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_IPC_LOCK

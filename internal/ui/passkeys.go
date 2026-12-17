@@ -288,7 +288,7 @@ func (s *Server) passkeysPage(w http.ResponseWriter, r *http.Request, ss *sessio
 			d.Creds[i].Vault = d.Vault.Passkeys[d.Creds[i].ID]
 		}
 	}
-	if d.Admin && d.Vault.Local {
+	if d.Admin && d.Vault.Local && !d.Vault.NoStore {
 		vp, err := s.gate.VaultPeople(ss.p)
 		var ge *gate.Error
 		if !(errors.As(err, &ge) && ge.Code == gate.CodeForbidden) {

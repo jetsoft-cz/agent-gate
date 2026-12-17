@@ -142,8 +142,9 @@ type Vault struct {
 	// activation with an OTP) or "local" (the gate's own encrypted store in
 	// state_dir, activation with a passkey – internal/vault/local).
 	Backend string `toml:"backend"`
-	// Credential is the systemd-creds name of the sealed gate key of the
-	// local store (backend "local" only).
+	// Credential was the systemd-creds name of the sealed gate key of the
+	// local store. Since 0006 the store opens with a person's passkey alone;
+	// the key is still parsed only to refuse it with a clear message.
 	Credential string `toml:"credential"`
 }
 
@@ -682,11 +683,11 @@ func (c *Config) Validate() error {
 	if c.Vault.Backend == "" {
 		c.Vault.Backend = VaultPassbolt
 	}
+	if c.Vault.Credential != "" {
+		add("vault.credential is no longer used: the local store opens with a person's passkey alone (no sealed gate key), and the Passbolt key is passbolt.credential – remove it")
+	}
 	switch c.Vault.Backend {
 	case VaultPassbolt:
-		if c.Vault.Credential != "" {
-			add("vault.credential is the gate key of backend \"local\"; the Passbolt key is passbolt.credential")
-		}
 		if u, err := url.Parse(c.Passbolt.URL); err != nil || u.Scheme != "https" || u.Host == "" {
 			add("passbolt.url must be an https URL, got %q", c.Passbolt.URL)
 		}
@@ -697,9 +698,6 @@ func (c *Config) Validate() error {
 			add("passbolt.folder_id is required (the folder's ID)")
 		}
 	case VaultLocal:
-		if !reName.MatchString(c.Vault.Credential) {
-			add("vault.credential: the systemd-creds name of the sealed gate key is required for backend \"local\", got %q", c.Vault.Credential)
-		}
 		if c.Passbolt != (Passbolt{}) {
 			add("[passbolt] is set but vault.backend is \"local\": remove the section (the gate would not use it)")
 		}
