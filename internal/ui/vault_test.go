@@ -78,14 +78,20 @@ func TestVaultUnlockInUI(t *testing.T) {
 	b := e.signedIn(t, alice)
 	rec := b.recorded()
 
-	// No OTP form on this gate, and the OTP route opens nothing.
+	// No OTP step on this gate (no Passbolt), and nothing opens without an
+	// enrolled passkey: the ceremony is not even offered.
 	_, page := b.get(t, "/")
 	if strings.Contains(page, `name="otp"`) || strings.Contains(page, "Passbolt") || !strings.Contains(page, "unlocked with a passkey") {
 		t.Fatalf("dashboard without an enrolled passkey: %s", page)
 	}
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
-	if _, page := b.get(t, "/"); !strings.Contains(page, "refused") || strings.Contains(page, "active until") {
-		t.Fatalf("OTP activation on a passkey gate: %s", page)
+	if resp, body := b.do(t, "POST", "/activate/begin", b.form(), nil); resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "enrol") {
+		t.Fatalf("unlock without an enrolled passkey: %d %s", resp.StatusCode, body)
+	}
+	if resp := b.action(t, "/activate/passkey", url.Values{"otp": {gatetest.OTP}, "response": {"{}"}, "prf": {"x"}}); resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("finish without a ceremony: %d", resp.StatusCode)
+	}
+	if _, page := b.get(t, "/"); strings.Contains(page, "active until") {
+		t.Fatalf("activation without a passkey: %s", page)
 	}
 
 	b.registerPasskey(t, alice, a, "Laptop")
@@ -263,4 +269,58 @@ func (m *memEvents) contains(s string) bool {
 		}
 	}
 	return false
+}
+
+// Passbolt behind the passkey (0006 §5.5): the unlock form has the OTP step,
+// hidden and disabled until the passkey gesture is done (ui.js); without
+// Passbolt it has none. A missing account key is told before any gesture –
+// to administrators with the command that adds it. The OTP of the form goes
+// with the passkey response to one activation.
+func TestPassboltUnlockStepInUI(t *testing.T) {
+	f := newFixtureUI()
+	member, admin := f.client(t, &fixMember), f.client(t, &fixAdmin)
+	card := func(c *fixtureClient) string {
+		_, page := c.get(t, path("/"))
+		i := strings.Index(page, `<section class="card access`)
+		if i < 0 {
+			t.Fatalf("no access card: %s", page)
+		}
+		page = page[i:]
+		return page[:strings.Index(page, "</section>")]
+	}
+
+	f.gate.set(fixtureState{Forward: "up", Locked: true})
+	c := card(member)
+	for _, want := range []string{`id="pk-unlock"`, `data-passkey-unlock`, `<div class="field" data-otp-step hidden>`, `name="otp"`, `autocomplete="one-time-code"`, `data-otp-step hidden disabled>`} {
+		if !strings.Contains(c, want) {
+			t.Errorf("Passbolt unlock form lacks %q", want)
+		}
+	}
+	if strings.Contains(c, "Unlocking is not possible yet") {
+		t.Error("account key reported missing")
+	}
+
+	f.gate.set(fixtureState{Forward: "up", Locked: true, Vault: "granted"})
+	if c := card(member); strings.Contains(c, "data-otp-step") || strings.Contains(c, `name="otp"`) || !strings.Contains(c, "data-passkey-unlock") {
+		t.Errorf("passkey-only unlock form: %s", c)
+	}
+
+	f.gate.set(fixtureState{Forward: "up", Locked: true, Vault: "passbolt-missing"})
+	if c := card(member); !strings.Contains(c, "Unlocking is not possible yet") || !strings.Contains(c, "An administrator has to add it") || strings.Contains(c, "passbolt-key") {
+		t.Errorf("member, account key missing: %s", c)
+	}
+	if c := card(admin); !strings.Contains(c, "agent-gate secrets passbolt-key --key") {
+		t.Errorf("administrator, account key missing: %s", c)
+	}
+
+	// the OTP travels with the passkey response: the fake rejects "000000"
+	f.gate.set(fixtureState{Forward: "up", Locked: true})
+	fixtureUnlock(t, f, member, "000000")
+	if _, page := member.get(t, path("/")); !strings.Contains(page, "wrong OTP") {
+		t.Error("the OTP of the form did not reach the activation")
+	}
+	fixtureUnlock(t, f, member, "123456")
+	if _, page := member.get(t, path("/")); !strings.Contains(page, "activated (") {
+		t.Error("activation with the OTP not confirmed")
+	}
 }

@@ -11,11 +11,8 @@ This document describes the tool as built. Where it is heading is described in [
 2. Full read access (SSH and HTTPS) for diagnostics without prompts; the guarantee that a read is only a read comes **from the target or the gate**, never from the agent.
 3. Generic writes (no catalogue of operations); every write is held, approved by a human over its verbatim content, and executed exactly as approved.
 4. Secrets live only in Passbolt; a person activates their own, time-limited access by entering an OTP in the UI.
-   (Alternative chosen in the configuration, `[vault] backend = "local"`: the secrets live encrypted in the gate's
-   own store and the person unlocks with a passkey alone – [enhancements/0004](enhancements/0004-local-secret-store.md)
-   as amended by [0006](enhancements/0006-hosted-gate-and-runners.md) §5,
-   [deploy.md](deploy.md) §3a. Everything after the activation is the same; the rest of this document describes the
-   default, Passbolt.)
+   (Changed 2026-12-17 by [0006](enhancements/0006-hosted-gate-and-runners.md) §5: the secrets live encrypted in the
+   gate's own store, unlocked with a passkey; Passbolt is an optional additional source behind the passkey – §4 below.)
 5. People sign in with Microsoft Entra ID – in the UI and from MCP clients – and reach exactly the targets their Entra app roles allow.
 6. A general-purpose tool – nothing specific to one infrastructure in the code.
 
@@ -71,6 +68,15 @@ This document describes the tool as built. Where it is heading is described in [
 **UI sessions** carry the roles of the sign-in and last at most 12 h; cookie `Secure`, `HttpOnly`, `SameSite=Strict`, CSRF token on every action.
 
 ## 4. Vault and activation
+
+> **Changed 2026-12-17** ([0006](enhancements/0006-hosted-gate-and-runners.md) §5.5, decision 6): the gate always
+> has its own secret store and the passkey is the only way to unlock. Passbolt is optional (`[passbolt]`): the
+> account key and passphrase are one record of the store (`passbolt:account`, added with
+> `agent-gate secrets passbolt-key`), nothing is sealed with `systemd-creds` and `agent-gate enroll` is gone. An unlock
+> then takes the passkey **and** an OTP in one step: the store opens, the key in it logs in with the OTP as described
+> below (same OTP limits, error classes, logout and wipe), and the records of both sources are served together; a
+> name in both refuses the unlock ([credentials.md](credentials.md)). §4.1 and §4.2 below describe the former
+> Passbolt-only gate and hold for the Passbolt step only.
 
 ### 4.1 What is stored on the gate VM
 **Only the private key of the gate's one Passbolt account** – no separate password is ever typed:
@@ -442,9 +448,8 @@ client_id = "…"
 mcp_client_ids = ["…"]                                # required: the Claude client registration(s)
 mcp_scope = "mcp"
 
-[passbolt]
+[passbolt]                                            # optional (0006 §5.5); the account key is a store record
 url        = "https://passbolt.example.net"
-credential = "passbolt-gate"                          # sealed key of the gate's one account
 folder_id  = "…"
 
 [unlock]
@@ -603,7 +608,7 @@ No other outbound call (Entra discovery, Passbolt) can be triggered without a va
 - Config: TOML (`github.com/BurntSushi/toml`)
 - UI: `html/template`
 
-Deployment: systemd service with `ProtectSystem=strict`, `NoNewPrivileges`, `MemoryDenyWriteExecute`, `LoadCredentialEncrypted=` for the sealed Passbolt key (the UI sign-in needs no Entra client secret).
+Deployment: systemd service with `ProtectSystem=strict`, `NoNewPrivileges`, `MemoryDenyWriteExecute`, nothing sealed (since 0006: the Passbolt account key, if used, is a record of the gate's secret store; the UI sign-in needs no Entra client secret).
 
 ## 14. Repository layout
 

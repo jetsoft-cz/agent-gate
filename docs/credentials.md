@@ -1,10 +1,11 @@
 # Credential records
 
-How a credential the gate uses is stored in the vault: the record's name, which field holds what, and the metadata
-the gate reads. Written for Passbolt, but the layout is the gate's contract: the gate's own secret store
-(`[vault] backend = "local"`, [deploy.md](deploy.md) §3a) has the same names and fields – `agent-gate secrets add
---name <kind>:<name> [--username …] [--uri …] [--description …]`, where "the gate's folder" below is the store and
-the secret field is the secret asked for.
+How a credential the gate uses is stored: the record's name, which field holds what, and the metadata the gate
+reads. The gate always has its own secret store, unlocked with a passkey; with `[passbolt]` in the configuration it
+also loads the resources of one Passbolt folder in the same unlock (0006 §5.5). Both sources use the same names and
+fields: in the store a record is added with `agent-gate secrets add --name <kind>:<name> [--username …] [--uri …]
+[--description …]` (the secret field is the secret asked for); in Passbolt it is a resource of the gate's folder
+(the secret field is the password). "The gate's folder" below means either.
 
 The config refers to a record by `credential = "<name>"` only; the record's kind prefix comes from how it is used.
 
@@ -51,5 +52,18 @@ them; filling the metadata anyway costs nothing and keeps a record usable from a
 
 ## Changing a record
 
-The gate reads the vault at activation: after changing or renaming a record, activate again. Renaming a record
+The gate reads both sources at unlock: after changing or renaming a record, unlock again. Renaming a record
 means changing `credential` in the config (or the UI target) to match.
+
+## Two sources
+
+- A credential name may be in only one source. If the same `<kind>:<name>` is in the store and in the Passbolt
+  folder, the unlock is refused for everybody and names the record – no guess which one is meant, as their
+  username, URI or read-only line may differ. Remove one of the two.
+- The Passbolt account key and its passphrase are one record of the store, `passbolt:account`, added (or replaced)
+  with `agent-gate secrets passbolt-key --key <private-key.asc>` – the passphrase is asked for on the terminal (or
+  `--passphrase-file`), the key is checked offline and sealed to the store; it is never a credential of a target.
+  Without it, a gate with `[passbolt]` cannot be unlocked: the UI says so to those who may unlock and gives
+  administrators the command.
+- Unlocking then takes the passkey and a one-time password of the Passbolt account; a wrong OTP opens nothing
+  (neither source) and counts towards the OTP limits.

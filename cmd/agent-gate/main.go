@@ -2,18 +2,12 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
-	"flag"
 	"fmt"
 	"os"
-	"strings"
-	"time"
 
 	"golang.org/x/term"
 
 	"github.com/jetsoft-cz/agent-gate/internal/config"
-	"github.com/jetsoft-cz/agent-gate/internal/vault"
 )
 
 const defaultConfig = "/etc/agent-gate/agent-gate.toml"
@@ -30,9 +24,8 @@ func configDefault() string {
 const usage = `usage:
   agent-gate serve [--config /etc/agent-gate/agent-gate.toml]   (default: $AGENT_GATE_CONFIG)
       serve MCP at <url>/mcp (Entra access tokens) and the UI at <url>/admin (Entra sign-in)
-      on one address;
-      with Passbolt: needs CREDENTIALS_DIRECTORY (systemd) with the sealed Passbolt key;
-      with [vault] backend = "local": nothing sealed, people unlock with a passkey
+      on one address; people unlock with a passkey (the gate's own secret store in
+      <state_dir>/secrets.json), followed by an OTP where [passbolt] is set
 
   agent-gate check-config <file>
       validate a configuration file
@@ -45,14 +38,9 @@ const usage = `usage:
       run as the service user; a running gate applies changes within 30 s
       (bootstrap and scripting – day-to-day editing is in the admin UI)
 
-  agent-gate enroll --url <passbolt-url> --key <private-key.asc> | \
-      systemd-creds encrypt --with-key=tpm2 --name=<cred> - /etc/credstore.encrypted/<cred>
-      verify the gate's Passbolt account (asks for the key passphrase and an OTP) and
-      write the sealed-key JSON to stdout – only into a pipe, never a terminal
-
   agent-gate secrets …
-      the gate's own secret store ([vault] backend = "local", no Passbolt): add / seal /
-      import / remove / list, revoke – "agent-gate secrets" lists them
+      the gate's own secret store: add / seal / import / remove / list, revoke, and
+      passbolt-key (the Passbolt account key) – "agent-gate secrets" lists them
 
   agent-gate recover <secrets.json> <oid>
       offline, on a copy of secrets.json: give the store to a person's enrolled passkeys
@@ -76,7 +64,7 @@ func main() {
 	case "assignments":
 		assignmentsCmd(os.Args[2:])
 	case "enroll":
-		enroll(os.Args[2:])
+		fail(2, "agent-gate enroll is no longer used: nothing is sealed – the Passbolt account key is a record of the gate's secret store, added with `agent-gate secrets passbolt-key`")
 	case "secrets":
 		secretsCmd(os.Args[2:])
 	case "recover":
@@ -86,45 +74,6 @@ func main() {
 	default:
 		fail(2, usage)
 	}
-}
-
-func enroll(args []string) {
-	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
-	url := fs.String("url", "", "Passbolt URL")
-	keyFile := fs.String("key", "", "armored private key of the gate's Passbolt account")
-	fs.Parse(args)
-	if *url == "" || *keyFile == "" {
-		fail(2, usage)
-	}
-	if term.IsTerminal(int(os.Stdout.Fd())) {
-		fail(1, "refusing to print the sealed key to a terminal – pipe it into systemd-creds encrypt")
-	}
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		fail(1, "enroll needs an interactive terminal on stdin")
-	}
-	key, err := os.ReadFile(*keyFile)
-	if err != nil {
-		fail(1, err.Error())
-	}
-	defer vault.Wipe(key)
-
-	pass := prompt("Key passphrase: ")
-	defer vault.Wipe(pass)
-	otp := prompt("OTP: ")
-
-	sk := &vault.SealedKey{PrivateKey: string(key), Passphrase: string(pass)}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	user, err := vault.Verify(ctx, *url, sk, strings.TrimSpace(string(otp)))
-	if err != nil {
-		fail(1, "verification failed: "+err.Error())
-	}
-	fmt.Fprintf(os.Stderr, "ok: logged in to Passbolt as %s\n", user)
-
-	if err := json.NewEncoder(os.Stdout).Encode(sk); err != nil {
-		fail(1, err.Error())
-	}
-	fmt.Fprintf(os.Stderr, "now delete the key file: shred -u %s\n", *keyFile)
 }
 
 func prompt(label string) []byte {

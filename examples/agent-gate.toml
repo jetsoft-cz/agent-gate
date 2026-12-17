@@ -1,6 +1,7 @@
 # Example agent-gate configuration (schema version 2). No secrets here:
-# credentials are names of Passbolt resources ("ssh:<name>", "token:<name>") in
-# the gate's Passbolt folder, or names of systemd credentials.
+# credentials are names of records ("ssh:<name>", "token:<name>", "key:<name>")
+# in the gate's own secret store (<state_dir>/secrets.json) or, with
+# a Passbolt section, resources of the gate's Passbolt folder.
 #
 # Who may use which target is NOT in this file: permission roles (the Entra app
 # roles agent-gate-scope-<name>) are mapped to targets in
@@ -37,17 +38,16 @@ client_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"     # the gate's app registra
 mcp_scope = "mcp"                                      # delegated scope of MCP access tokens
 mcp_client_ids = ["cccccccc-0000-0000-0000-000000000001"]     # required: the MCP client app(s) allowed (the Claude client registration)
 
+# Secrets: the gate always keeps them in its own store (<state_dir>/secrets.json, encrypted), and a person unlocks
+# with a passkey. Nothing is sealed: the first administrator who enrols a passkey in the UI creates the store and is
+# shown its recovery key once (docs/deploy.md §3a).
+#
+# Optional: a Passbolt folder as an additional source of credentials (docs/enhancements/0006 §5.5). The Passbolt
+# account's key and passphrase are one record of the store (agent-gate secrets passbolt-key); unlocking is then the
+# passkey followed by an OTP of that account. Remove the section to keep every credential in the store.
 [passbolt]
 url        = "https://passbolt.example.net"
-credential = "passbolt-gate"                           # systemd-creds name of the sealed key of the gate's account
 folder_id  = "00000000-0000-0000-0000-000000000001"
-
-# Alternative to Passbolt: the gate keeps its secrets itself (<state_dir>/secrets.json, encrypted) and a person
-# unlocks with a passkey instead of an OTP. Then there is no [passbolt] section at all, and nothing is sealed: the
-# first administrator who enrols a passkey in the UI creates the store and is shown its recovery key once.
-# docs/deploy.md §3a.
-# [vault]
-# backend = "local"                                      # default "passbolt"
 
 [unlock]
 default_ttl = "8h"                                     # how long an activation opens a target without unlock_ttl

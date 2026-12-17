@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/ProtonMail/gopenpgp/v3/crypto"
 	"golang.org/x/term"
 
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
@@ -21,7 +22,7 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/vault/local"
 )
 
-const secretsUsage = `usage: agent-gate secrets <command>   (the gate's own secret store, [vault] backend = "local")
+const secretsUsage = `usage: agent-gate secrets <command>   (the gate's own secret store)
 
  The store is created in the UI: the first administrator who enrols a passkey creates it
  and is shown its recovery key once. A lost store is recovered offline (agent-gate recover).
@@ -36,6 +37,13 @@ const secretsUsage = `usage: agent-gate secrets <command>   (the gate's own secr
   agent-gate secrets [--config <file>] remove <kind:name>
   agent-gate secrets [--config <file>] list
       records (names and metadata), people and the store key
+
+ Passbolt ([passbolt] in the configuration – an additional source behind the passkey):
+  agent-gate secrets [--config <file>] passbolt-key --key <private-key.asc> [--passphrase-file <file>]
+      put the gate's Passbolt account key into the store (record passbolt:account, replacing
+      an earlier one): the armored private key from the file, its passphrase asked for; checked
+      offline (the passphrase must open the key), nothing is sent anywhere – delete the key
+      file afterwards
 
  people:
   agent-gate secrets [--config <file>] revoke <oid>
@@ -70,9 +78,6 @@ func runSecrets(args []string, out io.Writer) error {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
-	}
-	if !cfg.LocalVault() {
-		return fmt.Errorf("%s: [vault] backend is %q – the secret store is used only with backend \"local\"", *cfgPath, cfg.Vault.Backend)
 	}
 	dir := cfg.Server.StateDir
 	store := local.Open(dir)
@@ -191,8 +196,98 @@ func runSecrets(args []string, out io.Writer) error {
 			}
 			return fmt.Sprintf("%d passkey(s) of %s removed from the secret store (an activation of theirs that is live now ends on its own; lock it in the UI to end it at once)", n, rest[0]), nil
 		})
+
+	case "passbolt-key":
+		value, fingerprint, err := passboltKey(rest)
+		if err != nil {
+			return err
+		}
+		defer vault.Wipe(value)
+		info, err := store.Info()
+		if err != nil {
+			return err
+		}
+		b, err := local.Seal(info.StoreKey, []local.Plain{{Name: vault.PassboltRecord, Secret: value}})
+		if err != nil {
+			return err
+		}
+		note := ""
+		if !cfg.PassboltEnabled() {
+			note = " – [passbolt] is not set in " + *cfgPath + ", so it is not used until it is"
+		}
+		return audited(func() (string, error) {
+			_, replaced, err := store.Import(b, now)
+			if err != nil {
+				return "", err
+			}
+			what := "added to"
+			if replaced > 0 {
+				what = "replaced in"
+			}
+			return fmt.Sprintf("secret store: the Passbolt account key (OpenPGP fingerprint %s) was %s the store as record %s; used from the next unlock%s",
+				fingerprint, what, vault.PassboltRecord, note), nil
+		})
 	}
 	return errors.New(secretsUsage)
+}
+
+// passboltKey reads the Passbolt account key for the store: the armored
+// private key from --key, its passphrase from the terminal (or
+// --passphrase-file), checked offline – the passphrase must open the key.
+// It returns the record's value (vault.AccountKey as JSON), which the caller
+// wipes, and the key's fingerprint (not secret).
+func passboltKey(args []string) (value []byte, fingerprint string, err error) {
+	fs := flag.NewFlagSet("passbolt-key", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	keyFile := fs.String("key", "", "armored private key of the gate's Passbolt account")
+	passFile := fs.String("passphrase-file", "", "file holding the key's passphrase")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *keyFile == "" {
+		return nil, "", errors.New("passbolt-key needs --key <private-key.asc>\n\n" + secretsUsage)
+	}
+	armored, err := os.ReadFile(*keyFile)
+	if err != nil {
+		return nil, "", err
+	}
+	defer vault.Wipe(armored)
+	var pass []byte
+	switch {
+	case *passFile != "":
+		b, err := os.ReadFile(*passFile)
+		if err != nil {
+			return nil, "", err
+		}
+		pass = trimNewline(b)
+	case term.IsTerminal(int(os.Stdin.Fd())):
+		pass = prompt("Passphrase of the Passbolt account key: ")
+	default:
+		return nil, "", errors.New("the passphrase is asked for on the terminal – run it interactively, or pass --passphrase-file")
+	}
+	defer vault.Wipe(pass)
+	key, err := crypto.NewKeyFromArmored(string(armored))
+	switch {
+	case err != nil:
+		return nil, "", fmt.Errorf("%s is not an armored OpenPGP key: %v", *keyFile, err)
+	case !key.IsPrivate():
+		return nil, "", fmt.Errorf("%s holds a public key – the Passbolt account's private key is needed", *keyFile)
+	}
+	defer key.ClearPrivateParams()
+	if locked, err := key.IsLocked(); err != nil || !locked {
+		return nil, "", fmt.Errorf("%s is not protected by a passphrase – export the Passbolt account key as Passbolt gives it (with its passphrase)", *keyFile)
+	}
+	unlocked, err := key.Unlock(pass)
+	if err != nil {
+		return nil, "", errors.New("the passphrase does not open the key")
+	}
+	unlocked.ClearPrivateParams()
+	value, err = json.Marshal(vault.AccountKey{PrivateKey: string(armored), Passphrase: string(pass)})
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := vault.ParseAccountKey(value); err != nil {
+		vault.Wipe(value)
+		return nil, "", err
+	}
+	return value, key.GetFingerprint(), nil
 }
 
 func importBundle(store *local.Store, b *local.Bundle, now time.Time) (string, error) {
@@ -256,6 +351,20 @@ func sealArgs(args []string) ([]local.Plain, []byte, error) {
 // asked for or read from a file) or, with allowFile, several from a TOML
 // file.
 func plainRecords(args []string, allowFile bool) ([]local.Plain, error) {
+	recs, err := readPlainRecords(args, allowFile)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range recs {
+		if r.Name == vault.PassboltRecord {
+			wipeRecords(recs)
+			return nil, errors.New(vault.PassboltRecord + " is the Passbolt account key: put it into the store with `agent-gate secrets passbolt-key`, which checks it")
+		}
+	}
+	return recs, nil
+}
+
+func readPlainRecords(args []string, allowFile bool) ([]local.Plain, error) {
 	fs := flag.NewFlagSet("record", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	in := fs.String("in", "", "TOML file of records")

@@ -8,7 +8,6 @@ import (
 
 	"github.com/jetsoft-cz/agent-gate/internal/access"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
-	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/exec/httpexec"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey/passkeytest"
 	"github.com/jetsoft-cz/agent-gate/internal/vault/local"
@@ -92,7 +91,7 @@ func (e *lvEnv) unlock(t *testing.T, p access.Principal, a *passkeytest.Authenti
 	t.Helper()
 	ctx := context.Background()
 	proof := vaultProof(t, p, a, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, p) })
-	return e.g.ActivateWithPasskey(ctx, p, proof, 0, OpenAll)
+	return e.g.ActivateWithPasskey(ctx, p, proof, "", 0, OpenAll)
 }
 
 func (e *lvEnv) active(t *testing.T, p access.Principal) bool {
@@ -107,11 +106,11 @@ func (e *lvEnv) active(t *testing.T, p access.Principal) bool {
 func TestLocalVaultLifecycle(t *testing.T) {
 	e := newLocalVaultEnv(t)
 	ctx := context.Background()
-	if e.g.VaultBackend() != config.VaultLocal {
-		t.Fatalf("backend = %q", e.g.VaultBackend())
+	if va := e.g.VaultAccess(alice); !va.Local || va.Passbolt {
+		t.Fatalf("vault access %+v", va)
 	}
 
-	// No OTP on this gate.
+	// No activation without a passkey: the OTP-only test seam is refused.
 	if _, err := e.g.Activate(ctx, alice, goodOTP, 0); code(err) != CodeBadRequest {
 		t.Fatalf("OTP activation: %v", err)
 	}
@@ -188,41 +187,41 @@ func TestLocalVaultRefusals(t *testing.T) {
 
 	// One use per ceremony.
 	proof := vaultProof(t, alice, a, begin)
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, 0, OpenAll); err != nil {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.g.Lock(ctx, alice); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, 0, OpenAll); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll); code(err) != CodePasskeyFailed {
 		t.Fatalf("reused ceremony: %v", err)
 	}
 
 	// A valid assertion with the wrong key material opens nothing.
 	proof = vaultProof(t, alice, a, begin)
 	proof.PRF = other.PRF(t, mustOptions(t, begin))
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, 0, OpenAll); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll); code(err) != CodePasskeyFailed {
 		t.Fatalf("wrong PRF output: %v", err)
 	}
 	// No key material at all.
 	proof = vaultProof(t, alice, a, begin)
 	proof.PRF = ""
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, 0, OpenAll); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll); code(err) != CodePasskeyFailed {
 		t.Fatalf("no PRF output: %v", err)
 	}
 	// Somebody else's ceremony.
 	proof = vaultProof(t, alice, a, begin)
-	if _, err := e.g.ActivateWithPasskey(ctx, erin, proof, 0, OpenAll); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, erin, proof, "", 0, OpenAll); code(err) != CodePasskeyFailed {
 		t.Fatalf("another person's ceremony: %v", err)
 	}
 	// A ceremony of another purpose: an enrolment is not an unlock …
 	proof = vaultProof(t, alice, a, func() ([]byte, []byte, error) { return e.g.BeginVaultEnroll(ctx, alice) })
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, 0, OpenAll); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll); code(err) != CodePasskeyFailed {
 		t.Fatalf("enrolment ceremony as unlock: %v", err)
 	}
 	// … and an approval ceremony is not one either (nor the other way round).
 	ap := e.proofFor(t, alice, vaultBinding(vaultUnlock, ""), a)
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, &VaultProof{Pending: ap.Pending, Response: ap.Response, PRF: a.PRF(t, mustOptions(t, begin))}, 0, OpenAll); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, &VaultProof{Pending: ap.Pending, Response: ap.Response, PRF: a.PRF(t, mustOptions(t, begin))}, "", 0, OpenAll); code(err) != CodePasskeyFailed {
 		t.Fatalf("approval ceremony as unlock: %v", err)
 	}
 	svc, err := e.g.passkeyService()
@@ -340,19 +339,21 @@ func TestLocalVaultGrantAndRemove(t *testing.T) {
 	}
 }
 
-func TestLocalVaultOnlyWithLocalBackend(t *testing.T) {
+// A gate built without its store (only tests build one) unlocks nothing with
+// a passkey.
+func TestLocalVaultNotSetUp(t *testing.T) {
 	e := newPasskeyEnv(t, "")
 	ctx := context.Background()
-	if e.g.VaultBackend() != config.VaultPassbolt || e.g.VaultAccess(alice).Local {
-		t.Fatal("the default backend is Passbolt")
+	if e.g.VaultAccess(alice).Local {
+		t.Fatal("a store without SetLocalVault")
 	}
-	if _, _, err := e.g.BeginVaultUnlock(ctx, alice); code(err) != CodeBadRequest {
+	if _, _, err := e.g.BeginVaultUnlock(ctx, alice); code(err) != CodeUnavailable {
 		t.Fatalf("begin: %v", err)
 	}
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, &VaultProof{}, 0, OpenAll); code(err) != CodeBadRequest {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, &VaultProof{}, "", 0, OpenAll); code(err) != CodeUnavailable {
 		t.Fatalf("activate: %v", err)
 	}
-	if _, _, err := e.g.BeginVaultEnroll(ctx, alice); code(err) != CodeBadRequest {
+	if _, _, err := e.g.BeginVaultEnroll(ctx, alice); code(err) != CodeUnavailable {
 		t.Fatalf("enroll: %v", err)
 	}
 }

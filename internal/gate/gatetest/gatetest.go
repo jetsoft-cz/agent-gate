@@ -87,7 +87,6 @@ mcp_client_ids = ["cccccccc-0000-0000-0000-000000000001"]
 
 [passbolt]
 url = "https://passbolt.test"
-credential = "passbolt-gate"
 folder_id = "f1"
 
 [unlock]

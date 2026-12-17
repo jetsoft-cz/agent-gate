@@ -336,17 +336,21 @@ func TestImport(t *testing.T) {
 func TestSealRefuses(t *testing.T) {
 	_, pub := keyPair()
 	for name, ps := range map[string][]Plain{
-		"unknown kind":   {{Name: "wg:peer", Secret: []byte("x")}},
-		"no kind":        {{Name: "router", Secret: []byte("x")}},
-		"space in name":  {{Name: "ssh:my router", Secret: []byte("x")}},
-		"empty secret":   {{Name: "ssh:r"}},
-		"twice":          {{Name: "ssh:r", Secret: []byte("x")}, {Name: "ssh:r", Secret: []byte("y")}},
-		"control in uri": {{Name: "ssh:r", URI: "ssh://h\x00", Secret: []byte("x")}},
-		"huge secret":    {{Name: "ssh:r", Secret: make([]byte, MaxSecretSize+1)}},
+		"unknown kind":                {{Name: "wg:peer", Secret: []byte("x")}},
+		"no kind":                     {{Name: "router", Secret: []byte("x")}},
+		"space in name":               {{Name: "ssh:my router", Secret: []byte("x")}},
+		"empty secret":                {{Name: "ssh:r"}},
+		"twice":                       {{Name: "ssh:r", Secret: []byte("x")}, {Name: "ssh:r", Secret: []byte("y")}},
+		"control in uri":              {{Name: "ssh:r", URI: "ssh://h\x00", Secret: []byte("x")}},
+		"huge secret":                 {{Name: "ssh:r", Secret: make([]byte, MaxSecretSize+1)}},
+		"account key with a username": {{Name: vault.PassboltRecord, Username: "gate", Secret: []byte("x")}},
 	} {
 		if _, err := Seal(pub, ps); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+	if _, err := Seal(pub, []Plain{{Name: vault.PassboltRecord, Secret: []byte("x")}}); err != nil {
+		t.Errorf("the Passbolt account key record: %v", err)
 	}
 	if _, err := Seal(pub, []Plain{{Name: "key:app", Description: "line one\nagent-gate:read-only", Secret: []byte("x")}}); err != nil {
 		t.Errorf("a description of several lines: %v", err)

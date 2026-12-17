@@ -1,10 +1,10 @@
 // Package ui is the web UI for people: Entra sign-in, activation of the
-// signed-in person's access with the OTP, their write requests (approve /
-// reject) and recent events on the dashboard, and for administrators – with
-// the dashboard's "View all" switch – everybody's requests (reject only) and
-// events, other people's passkeys on the passkey page, and the editor
-// of role → target assignments (targets themselves are read-only facts from
-// the configuration).
+// signed-in person's access with their passkey (and an OTP where Passbolt is
+// used), their write requests (approve / reject) and recent events on the
+// dashboard, and for administrators – with the dashboard's "View all"
+// switch – everybody's requests (reject only) and events, other people's
+// passkeys on the passkey page, and the editor of role → target assignments
+// (targets themselves are read-only facts from the configuration).
 //
 // The UI lives under Prefix (/admin) on the gate's one address, next to the
 // MCP endpoint (internal/router); every route, link, form action and redirect
@@ -33,7 +33,6 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -90,7 +89,6 @@ type Authenticator interface {
 type Gate interface {
 	Status(p access.Principal) (*gate.Status, error)
 	MaxTTL() time.Duration
-	ActivateWith(ctx context.Context, p access.Principal, otp string, ttl time.Duration, opening gate.Opening) (int, error)
 	SetTargetOpen(ctx context.Context, p access.Principal, target string, open bool) error
 	Lock(ctx context.Context, p access.Principal) error
 	LockAll(ctx context.Context, p access.Principal) error
@@ -127,10 +125,10 @@ type Gate interface {
 	BeginPasskeyRegistration(ctx context.Context, p access.Principal) (options, pending []byte, err error)
 	FinishPasskeyRegistration(ctx context.Context, p access.Principal, pending, response []byte, label string) (passkey.Credential, error)
 	RemovePasskey(ctx context.Context, p access.Principal, credentialID string) error
-	// The gate's own secret store ([vault] backend = "local"; vault.go).
+	// The gate's own secret store, unlocked with a passkey (vault.go).
 	VaultAccess(p access.Principal) gate.VaultAccess
 	BeginVaultUnlock(ctx context.Context, p access.Principal) (options, pending []byte, err error)
-	ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, ttl time.Duration, opening gate.Opening) (int, error)
+	ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, opening gate.Opening) (int, error)
 	BeginVaultEnroll(ctx context.Context, p access.Principal) (options, pending []byte, err error)
 	FinishVaultEnroll(ctx context.Context, p access.Principal, proof *gate.VaultProof) (gate.VaultEnrolled, error)
 	RecoveryKeyStored(ctx context.Context, p access.Principal)
@@ -283,7 +281,6 @@ func (s *Server) routes() []route {
 		{"GET " + path("/{$}"), s.withPage(s.index)},
 		{"GET " + path("/login"), s.login},
 		{"GET " + config.CallbackPath, s.callback},
-		{"POST " + path("/activate"), s.withSession(s.activate)},
 		{"GET " + path("/activate/progress"), s.activateProgress},
 		{"POST " + path("/target-access"), s.withSession(s.targetAccess)},
 		{"POST " + path("/lock"), s.withSession(s.lock)},
@@ -590,28 +587,35 @@ func errMsg(err error) string {
 
 var ttlChoices = []time.Duration{30 * time.Minute, time.Hour, 2 * time.Hour, 4 * time.Hour, 8 * time.Hour, 12 * time.Hour, 24 * time.Hour}
 
-func (s *Server) activate(w http.ResponseWriter, r *http.Request, ss *session) {
-	p := ss.p
-	otp := strings.TrimSpace(r.PostFormValue("otp"))
-	var ttl time.Duration
+// activationForm reads the form of an UNLOCK: the time asked for and what it
+// opens.
+func activationForm(r *http.Request) (ttl time.Duration, opening gate.Opening, err error) {
 	if v := r.PostFormValue("ttl"); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			s.setFlash(ss, toneDanger, "invalid TTL")
-			s.back(w, r)
-			return
+		if ttl, err = time.ParseDuration(v); err != nil {
+			return 0, 0, err
 		}
-		ttl = d
 	}
+	opening = gate.OpenAll
+	switch r.PostFormValue("open") {
+	case "none":
+		opening = gate.OpenNone
+	case "keep":
+		opening = gate.OpenKeep
+	}
+	return ttl, opening, nil
+}
 
-	// The OTP limits live in the gate; the UI only keeps one activation per
-	// person in flight. The marker is cleared by defer, so a panic cannot
-	// leave the person "in progress" for good.
+// runActivation runs activate as p's one activation in flight, with its
+// progress for the UNLOCK dialog, and sets the outcome as the flash message.
+// The OTP limits live in the gate; the UI only keeps one activation per
+// person in flight. The marker is cleared by defer, so a panic cannot leave
+// the person "in progress" for good.
+func (s *Server) runActivation(ctx context.Context, ss *session, opening gate.Opening, activate func(context.Context) (int, error)) {
+	p := ss.p
 	s.mu.Lock()
 	if s.activating[p.OID] {
 		s.mu.Unlock()
 		s.setFlash(ss, toneDanger, "an activation is already in progress – wait for it to finish")
-		s.back(w, r)
 		return
 	}
 	s.activating[p.OID] = true
@@ -625,19 +629,12 @@ func (s *Server) activate(w http.ResponseWriter, r *http.Request, ss *session) {
 		s.mu.Unlock()
 	}()
 
-	opening := gate.OpenAll
-	switch r.PostFormValue("open") {
-	case "none":
-		opening = gate.OpenNone
-	case "keep":
-		opening = gate.OpenKeep
-	}
-	ctx := vault.WithProgress(r.Context(), func(stage string, done, total int) {
+	ctx = vault.WithProgress(ctx, func(stage string, done, total int) {
 		s.mu.Lock()
 		prog.Stage, prog.Done, prog.Total = stage, done, total
 		s.mu.Unlock()
 	})
-	n, err := s.gate.ActivateWith(ctx, p, otp, ttl, opening)
+	n, err := activate(ctx)
 	switch {
 	case err != nil:
 		s.setFlash(ss, toneDanger, activationMessage(err))
@@ -646,7 +643,6 @@ func (s *Server) activate(w http.ResponseWriter, r *http.Request, ss *session) {
 	default:
 		s.setFlash(ss, toneSuccess, "activated ("+strconv.Itoa(n)+" credentials loaded)")
 	}
-	s.back(w, r)
 }
 
 // actProgress is how far an activation in flight is: the vault's stage
@@ -704,8 +700,6 @@ func activationMessage(err error) string {
 		return "wrong OTP – Passbolt rejected it"
 	case gate.CodeRateLimited:
 		return "activation refused: " + ge.Msg
-	case gate.CodeUnavailable:
-		return "activation failed: Passbolt is unavailable – try again later (this attempt was not counted)"
 	case gate.CodeBadRequest:
 		return "activation refused: " + ge.Msg + " (not counted)"
 	}

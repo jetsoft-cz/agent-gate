@@ -1,6 +1,8 @@
-// Package local is the gate's own secret store: the vault backend that needs
-// no password manager (docs/enhancements/0004, key hierarchy as amended by
-// docs/enhancements/0006 §5).
+// Package local is the gate's own secret store, the one thing a person
+// unlocks (docs/enhancements/0004, key hierarchy as amended by
+// docs/enhancements/0006 §5). Where Passbolt is configured as an additional
+// source, the Passbolt account key is one record of this store
+// (vault.PassboltRecord, 0006 §5.5).
 //
 // The secrets are in one file, secrets.json in the state directory, each
 // encrypted to the store's public key. The store's private key S is not on
@@ -267,9 +269,17 @@ func checkOID(oid string) error {
 }
 
 // checkRecord validates a record's name and metadata: the name is
-// "<kind>:<name>" of a kind the gate uses (vault.ValidName), the metadata
-// plain text of bounded length (a description may have several lines).
+// "<kind>:<name>" of a kind the gate uses (vault.ValidName), or the reserved
+// vault.PassboltRecord (the Passbolt account key, without metadata); the
+// metadata is plain text of bounded length (a description may have several
+// lines).
 func checkRecord(name, username, uri, description string) error {
+	if name == vault.PassboltRecord {
+		if username != "" || uri != "" || description != "" {
+			return fmt.Errorf("%w: record %s holds the Passbolt account key and has no username, uri or description", ErrInvalid, name)
+		}
+		return nil
+	}
 	if !vault.ValidName(name) || len(name) > maxNameLen {
 		return fmt.Errorf("%w: record name %q must be ssh:<name>, token:<name> or key:<name> (at most %d bytes)", ErrInvalid, name, maxNameLen)
 	}

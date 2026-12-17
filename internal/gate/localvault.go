@@ -14,31 +14,42 @@ import (
 
 	"github.com/jetsoft-cz/agent-gate/internal/access"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
-	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey"
 	"github.com/jetsoft-cz/agent-gate/internal/vault"
 	"github.com/jetsoft-cz/agent-gate/internal/vault/local"
 )
 
-// ── the gate's own secret store ([vault] backend = "local") ─────────────────
+// ── the gate's own secret store ─────────────────────────────────────────────
 //
-// With this backend there is no password manager and no OTP: the secrets are
-// in secrets.json in state_dir (internal/vault/local) and a person opens them
-// with a passkey. Every operation that needs the store's key is a WebAuthn
-// ceremony of its own kind (passkey.BeginVault): an assertion with user
-// verification, bound to the person and to what it is for, that also makes
-// the authenticator evaluate its PRF. The gate verifies the assertion and
-// only then uses the PRF output as the key to that passkey's entry in the
-// store (nothing on the server takes part, 0006 §5.1). The check and the key
-// are two separate things on purpose: a mistake in the check does not open
-// the store, because without the right PRF output the key does not exist.
+// The secrets are in secrets.json in state_dir (internal/vault/local) and a
+// person opens them with a passkey – the only way to unlock (0006 §5.5).
+// Every operation that needs the store's key is a WebAuthn ceremony of its
+// own kind (passkey.BeginVault): an assertion with user verification, bound
+// to the person and to what it is for, that also makes the authenticator
+// evaluate its PRF. The gate verifies the assertion and only then uses the
+// PRF output as the key to that passkey's entry in the store (nothing on the
+// server takes part, 0006 §5.1). The check and the key are two separate
+// things on purpose: a mistake in the check does not open the store, because
+// without the right PRF output the key does not exist.
+//
+// Passbolt (0006 §5.5) is an optional additional source of credentials
+// behind the passkey: the Passbolt account's key is one record of the store
+// (vault.PassboltRecord), and an unlock then carries an OTP of that account
+// as well. The browser asks for the OTP after the passkey gesture and sends
+// both in one request, so the gate holds nothing between the two steps: one
+// activation opens the store, takes the account key out of it, logs in to
+// Passbolt, loads the folder and puts the credentials of both sources into
+// the vault together (vault.Passbolt.Merge) – or, on any failure, wipes all
+// of it and changes nothing. The OTP limits apply as they always did, and a
+// guess at the OTP now needs a passkey gesture of a person who holds the
+// store.
 //
 // Three ceremonies:
 //
 //   - unlock: the person's activation. Offered are only the passkeys that
-//     can open the store. The records go into the same vault.Vault as with
-//     Passbolt; everything after that (personal, time-limited, per target,
-//     wiped at the end) is unchanged.
+//     can open the store. The records go into the vault.Vault; everything
+//     after that (personal, time-limited, per target, wiped at the end) is
+//     unchanged.
 //   - enroll: makes one of the person's registered passkeys able to hold the
 //     store key. It opens nothing yet; anybody who may sign in can do it
 //     once the store exists.
@@ -63,9 +74,13 @@ import (
 // long-lived key: it is never logged, never put into an audit record or an
 // error, and wiped after use.
 
-// localVault is the gate's own secret store.
+// localVault is the gate's own secret store, with the optional Passbolt
+// source behind it.
 type localVault struct {
 	store *local.Store
+	// passbolt is the Passbolt folder loaded with every activation after the
+	// store (0006 §5.5); nil: the store alone.
+	passbolt *vault.Passbolt
 
 	mu sync.Mutex
 	// salt is the PRF salt of the enrolment that creates the store, chosen
@@ -88,8 +103,8 @@ func (lv *localVault) creationSalt() []byte {
 	return slices.Clone(lv.salt)
 }
 
-// SetLocalVault makes the gate keep its secrets in store. Call it once,
-// before the gate is used, when [vault] backend is "local".
+// SetLocalVault makes the gate keep its secrets in store. Every gate that
+// serves calls it once, before the gate is used.
 func (g *Gate) SetLocalVault(store *local.Store) {
 	g.lv = &localVault{store: store}
 	g.pk.mu.Lock()
@@ -97,13 +112,14 @@ func (g *Gate) SetLocalVault(store *local.Store) {
 	g.pk.mu.Unlock()
 }
 
-// VaultBackend is where the gate keeps its secrets: config.VaultPassbolt or
-// config.VaultLocal. The UI shows the OTP form or the passkey button by it.
-func (g *Gate) VaultBackend() string {
-	if g.lv != nil {
-		return config.VaultLocal
+// SetPassbolt makes every activation load the Passbolt folder of p as well,
+// with the account key from the store and an OTP ([passbolt] is set). Call
+// it after SetLocalVault, before the gate is used.
+func (g *Gate) SetPassbolt(p *vault.Passbolt) {
+	if g.lv == nil {
+		panic("gate: SetPassbolt before SetLocalVault")
 	}
-	return config.VaultPassbolt
+	g.lv.passbolt = p
 }
 
 // VaultProof is the material of one vault ceremony: the pending blob (kept
@@ -129,13 +145,26 @@ func vaultBinding(purpose, subject string) passkey.Binding {
 	return passkey.Binding{RequestID: purpose, ContentHash: subject}
 }
 
+// errNotLocal: the gate was built without its store (tests only – every
+// gate that serves has one).
 func errNotLocal() *Error {
-	return errf(CodeBadRequest, "this gate keeps its secrets in Passbolt and is unlocked with an OTP")
+	return errf(CodeUnavailable, "the gate's secret store is not set up")
 }
 
-// vaultError maps an error of the store to a gate error. The messages are
-// for the person; err keeps the detail for the audit record.
+// errPassboltKey: Passbolt is configured but the store does not hold the
+// account key (vault.PassboltRecord), or it is unusable.
+func errPassboltKey(err error) *Error {
+	return &Error{Code: CodeUnavailable, err: err, Msg: "this gate also loads credentials from Passbolt, but the Passbolt account key in the secret store is missing or unusable – an administrator adds it with `agent-gate secrets passbolt-key` (docs/credentials.md)"}
+}
+
+// vaultError maps an error of the store, or of the Passbolt source behind
+// it, to a gate error. The messages are for the person; err keeps the
+// detail for the audit record.
 func (g *Gate) vaultError(err error) *Error {
+	var ge *Error
+	if errors.As(otpError(err), &ge) {
+		return ge // the OTP's outcomes of a Passbolt login
+	}
 	switch {
 	case errors.Is(err, local.ErrNotEnrolled):
 		return &Error{Code: CodeForbidden, err: err, Msg: "this passkey is not enrolled for unlocking – enrol it on " + g.passkeyPage()}
@@ -153,8 +182,15 @@ func (g *Gate) vaultError(err error) *Error {
 		return &Error{Code: CodeNotFound, err: err, Msg: "no such person in the secret store"}
 	case errors.Is(err, vault.ErrLockedWhileActivating):
 		return &Error{Code: CodeUnavailable, err: err, Msg: "your access was locked while it was being unlocked – unlock again"}
+	case errors.Is(err, vault.ErrAccountKey):
+		return errPassboltKey(err)
+	case errors.Is(err, vault.ErrClash):
+		// The names are not secret; the person needs them to have it fixed.
+		return &Error{Code: CodeUnavailable, err: err, Msg: "nothing was unlocked: " + err.Error() + " – an administrator must remove one of each (agent-gate secrets remove <name>, or the resource in Passbolt)"}
+	case errors.Is(err, local.ErrCorrupt), errors.Is(err, local.ErrFileProblem), errors.Is(err, local.ErrInvalid):
+		return &Error{Code: CodeUnavailable, err: err, Msg: "the secret store cannot be used – the operator must look at it (the audit log has the detail)"}
 	}
-	return &Error{Code: CodeUnavailable, err: err, Msg: "the secret store cannot be used – the operator must look at it (the audit log has the detail)"}
+	return &Error{Code: CodeUnavailable, err: err, Msg: "the credentials cannot be loaded – the operator must look at it (the audit log has the detail)"}
 }
 
 // vaultDetail is the detail of a refusal for the audit record.
@@ -273,22 +309,45 @@ func (g *Gate) beginVaultUnlock(p access.Principal) (options, pending []byte, er
 		return nil, nil, errf(CodeForbidden, "none of your passkeys is enrolled for unlocking – enrol one on %s", g.passkeyPage())
 	case len(only) == 0:
 		return nil, nil, errf(CodeForbidden, "your passkey is enrolled and waits for an administrator to grant it the secret store")
+	case g.lv.passbolt != nil && !hasRecord(info, vault.PassboltRecord):
+		// Said before the gesture, not after it and an OTP.
+		return nil, nil, errPassboltKey(fmt.Errorf("%w: there is no record %s", vault.ErrAccountKey, vault.PassboltRecord))
 	}
 	return g.beginVault(p, vaultBinding(vaultUnlock, ""), info.PRFSalt, only)
 }
 
+func hasRecord(info *local.Info, name string) bool {
+	return slices.ContainsFunc(info.Records, func(r local.Record) bool { return r.Name == name })
+}
+
 // ActivateWithPasskey opens p's access with the passkey ceremony begun by
 // BeginVaultUnlock: the assertion is verified, the store is opened with the
-// PRF output that came with it, and p is activated for ttl exactly as
-// ActivateWith does after a Passbolt login (ttl and opening mean the same).
-// It returns the number of usable credentials.
-func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proof *VaultProof, ttl time.Duration, opening Opening) (int, error) {
+// PRF output that came with it and p is activated for ttl, which ActivateWith
+// documents (ttl and opening mean the same). Where Passbolt is configured,
+// otp is an OTP of the gate's Passbolt account: under the OTP limits, the
+// Passbolt folder is loaded with the account key from the store, and the
+// credentials of both sources are activated together (vault.Passbolt.Merge);
+// otherwise otp is ignored. Nothing changes on any error. It returns the
+// number of usable credentials.
+func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proof *VaultProof, otp string, ttl time.Duration, opening Opening) (int, error) {
 	if g.lv == nil {
 		return 0, errNotLocal()
 	}
 	ttl, err := g.activationTTL(p, ttl)
 	if err != nil {
 		return 0, err
+	}
+	pb := g.lv.passbolt
+	var fetchErr error
+	if pb != nil {
+		// The OTP's form and the limits first: a refused attempt opens
+		// nothing and reaches neither the store nor Passbolt.
+		done, err := g.otpAttempt(ctx, p, otp)
+		if err != nil {
+			g.vaultDenied(ctx, p, "unlock", err)
+			return 0, err
+		}
+		defer func() { done(fetchErr) }()
 	}
 	use, credentialID, prf, err := g.verifyVault(ctx, p, vaultBinding(vaultUnlock, ""), proof)
 	if err != nil {
@@ -298,13 +357,25 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 	defer vault.Wipe(prf)
 	wasActive, _, _ := g.vault.Status(p.OID)
 	start := time.Now()
-	n, err := g.vault.ActivateWith(ctx, p.OID, ttl, func(ctx context.Context) (map[string]vault.Resource, error) {
-		return g.lv.store.Unlock(ctx, p.OID, credentialID, prf)
+	n, fetchErr := g.vault.ActivateWith(ctx, p.OID, ttl, func(ctx context.Context) (map[string]vault.Resource, error) {
+		vault.Report(ctx, vault.StageOpen, 0, 0)
+		records, err := g.lv.store.Unlock(ctx, p.OID, credentialID, prf)
+		if err != nil {
+			return nil, err
+		}
+		if pb == nil {
+			vault.DropAccountKey(records)
+			return records, nil
+		}
+		return pb.Merge(ctx, records, otp) // consumes records, wipes them on an error
 	})
-	g.activated(ctx, p, opening, wasActive, n, ttl, time.Since(start), err,
-		fmt.Sprintf(", with passkey %q (%s)", use.Label, shortID(use.CredentialID)))
-	if err != nil {
-		return 0, g.vaultError(err)
+	detail := fmt.Sprintf(", with passkey %q (%s)", use.Label, shortID(use.CredentialID))
+	if pb != nil {
+		detail += " and an OTP of the Passbolt account"
+	}
+	g.activated(ctx, p, opening, wasActive, n, ttl, time.Since(start), fetchErr, detail)
+	if fetchErr != nil {
+		return 0, g.vaultError(fetchErr)
 	}
 	return n, nil
 }
@@ -543,7 +614,14 @@ const (
 
 // VaultAccess is what p can do with the gate's own secret store.
 type VaultAccess struct {
-	Local bool // the gate keeps its secrets in its own store (else Passbolt: everything below is zero)
+	// Local: the gate has its store set up (every gate that serves; a test
+	// gate without one leaves everything below zero).
+	Local bool
+	// Passbolt: unlocking also takes an OTP of the gate's Passbolt account
+	// (0006 §5.5). PassboltKeyMissing: Passbolt is configured but the store
+	// does not hold the account key, so nobody can unlock until an
+	// administrator adds it (agent-gate secrets passbolt-key).
+	Passbolt, PassboltKeyMissing bool
 	// Problem is set when the store cannot be used at all (unreadable,
 	// damaged); it is meant for the operator.
 	Problem string
@@ -563,7 +641,7 @@ func (g *Gate) VaultAccess(p access.Principal) VaultAccess {
 	if g.lv == nil {
 		return VaultAccess{}
 	}
-	va := VaultAccess{Local: true, Passkeys: map[string]string{}}
+	va := VaultAccess{Local: true, Passbolt: g.lv.passbolt != nil, Passkeys: map[string]string{}}
 	if !access.MaySignIn(p) {
 		return va
 	}
@@ -576,6 +654,7 @@ func (g *Gate) VaultAccess(p access.Principal) VaultAccess {
 		va.Problem = g.vaultError(err).Msg
 		return va
 	}
+	va.PassboltKeyMissing = va.Passbolt && !hasRecord(info, vault.PassboltRecord)
 	for _, e := range info.Person(p.OID).Passkeys {
 		id := base64.RawURLEncoding.EncodeToString(e.CredentialID)
 		if e.Granted {

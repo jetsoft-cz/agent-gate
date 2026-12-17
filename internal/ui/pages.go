@@ -79,7 +79,7 @@ func eventKey(e audit.Event) string {
 type pageData struct {
 	header
 	Status      *gate.Status
-	Vault       gate.VaultAccess // the gate's own secret store: UNLOCK is a passkey ceremony, not an OTP
+	Vault       gate.VaultAccess // the gate's own secret store: UNLOCK is a passkey ceremony (and an OTP with Passbolt)
 	TTLs        []string
 	Pending     []rwView
 	History     []rwView
@@ -444,39 +444,35 @@ const historyTable = `{{define "history"}}<div class="live-region" data-region="
 {{end}}</ul></section>{{else if .OnHistory}}<p class="empty">{{icon "info"}}{{if .Query}}No request since the gate last started matches the search.{{else if .ViewAll}}No requests since the gate last started.{{else}}No requests of yours since the gate last started.{{end}} Older requests are in the events below.</p>{{end}}</div>{{end}}`
 
 // accessCard is the person's activation. Locked: a prominent panel with the
-// OTP, the time and UNLOCK. Active: one line – state and "Lock mine" – with
-// activating again (to extend) and the targets behind a disclosure. For
+// time and UNLOCK (the passkey, then an OTP where Passbolt is used). Active:
+// one line – state and "Lock mine" – with activating again (to extend) and
+// the targets behind a disclosure. For
 // administrators the emergency stop sits next to it: "Lock all", what it
 // does in its tooltip (and for screen readers in the button's own text).
 const accessCard = `{{define "lockall"}}{{if .Admin}}<form class="access-lock lockall" method="post" action="{{path "/lock-all"}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn-danger btn-small" title="Emergency stop: locks the access of every person at once – loaded secrets are dropped and everybody has to activate again.">{{icon "power"}}Lock all<span class="vh"> – emergency stop: locks the access of every person</span></button></form>{{end}}{{end}}
-{{- define "otpform"}}{{if .Vault.Local}}{{template "pkunlock" .}}{{else}}{{template "otpunlock" .}}{{end}}{{end}}
-{{- define "pkunlock"}}{{if .Vault.Problem}}<div class="alert alert-danger" role="alert">{{icon "alert-octagon"}}<div class="alert-body"><strong>The secret store cannot be used</strong><p>{{.Vault.Problem}}</p></div></div>
-{{- else if .Vault.CanUnlock}}<form id="pk-unlock" class="form-row unlock-form" method="post" action="{{path "/activate/passkey"}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
+{{- define "unlockform"}}{{if .Vault.Problem}}<div class="alert alert-danger" role="alert">{{icon "alert-octagon"}}<div class="alert-body"><strong>The secret store cannot be used</strong><p>{{.Vault.Problem}}</p></div></div>
+{{- else if and .Vault.CanUnlock .Vault.PassboltKeyMissing}}<div class="alert alert-danger" role="alert">{{icon "alert-octagon"}}<div class="alert-body"><strong>Unlocking is not possible yet</strong><p>This gate also loads credentials from Passbolt, but the Passbolt account key is not in its secret store.{{if .Admin}} Add it on the gate with <code>agent-gate secrets passbolt-key --key &lt;private-key.asc&gt;</code> (the passphrase is asked for; docs/credentials.md).{{else}} An administrator has to add it.{{end}}</p></div></div>
+{{- else if .Vault.CanUnlock}}<form id="pk-unlock" class="form-row unlock-form" method="post" action="{{path "/activate/passkey"}}" data-progress="{{path "/activate/progress"}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="response" value=""><input type="hidden" name="prf" value=""><input type="hidden" name="open" value="{{if .Status.Active}}keep{{else}}all{{end}}">
 <div class="field"><label for="ttl">Open for</label>
 <select id="ttl" name="ttl"><option value="">each target its own time</option>{{range .TTLs}}<option value="{{.}}">at most {{.}}</option>{{end}}</select></div>
-{{if .Status.Active}}<button type="button" class="btn-primary" data-passkey-unlock data-form="pk-unlock" data-begin="{{path "/activate/begin"}}">{{icon "unlock"}}Activate again</button>{{else}}<div class="unlock-buttons"><button type="button" class="btn-primary btn-unlock" data-passkey-unlock data-form="pk-unlock" data-begin="{{path "/activate/begin"}}" data-open="all" title="Load the keys and open every target for the agent">{{icon "lock"}}UNLOCK ALL</button>
+{{if .Vault.Passbolt}}<div class="field" data-otp-step hidden><label for="otp">One-time password</label>
+<input id="otp" class="otp" name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,8}" maxlength="8" size="8" required disabled aria-describedby="otp-help"></div>
+<button class="btn-primary" data-otp-step hidden disabled>{{icon "unlock"}}Continue</button>{{end}}
+{{if .Status.Active}}<button type="button" class="btn-primary" data-passkey-unlock data-form="pk-unlock" data-begin="{{path "/activate/begin"}}">{{icon "unlock"}}Activate again</button>{{else}}<div class="unlock-buttons" data-unlock-step><button type="button" class="btn-primary btn-unlock" data-passkey-unlock data-form="pk-unlock" data-begin="{{path "/activate/begin"}}" data-open="all" title="Load the keys and open every target for the agent">{{icon "lock"}}UNLOCK ALL</button>
 <button type="button" class="btn-unlock btn-unlock-sel" data-passkey-unlock data-form="pk-unlock" data-begin="{{path "/activate/begin"}}" data-open="none" title="Load the keys but keep every target closed; then unlock, one by one, the targets the agent may use">{{icon "lock"}}UNLOCK</button></div>{{end}}
 <span class="status-line" data-status role="status" aria-live="polite"></span>
 <noscript><span class="status-line">Unlocking with a passkey needs JavaScript – enable it for this page.</span></noscript>
-<p class="help">Unlocking asks for your passkey. It loads the secrets of your targets into the gate for the chosen time; the agent never sees them.{{if not .Status.Active}} <b>UNLOCK ALL</b> opens every target; <b>UNLOCK</b> loads the keys with every target closed – then unlock only the targets the agent may use.{{else}} Activating again keeps your choice of open targets.{{end}}</p></form>
+<p id="otp-help" class="help">Unlocking asks for your passkey{{if .Vault.Passbolt}}, then for the 6–8 digit code from your own Passbolt (this gate also loads credentials from Passbolt){{end}}. It loads the secrets of your targets into the gate for the chosen time; the agent never sees them.{{if not .Status.Active}} <b>UNLOCK ALL</b> opens every target; <b>UNLOCK</b> loads the keys with every target closed – then unlock only the targets the agent may use.{{else}} Activating again keeps your choice of open targets.{{end}}</p></form>
+<div class="busy-dialog" data-unlock-dialog hidden role="alertdialog" aria-modal="true" aria-labelledby="busy-h" aria-describedby="busy-msg"><div class="busy-box">
+<span class="busy-spin" aria-hidden="true"></span><h2 id="busy-h">Unlocking</h2>
+<p id="busy-msg" class="busy-msg" aria-live="polite">Opening the secret store…</p>
+<div class="busy-bar" aria-hidden="true"><span data-bar></span></div>
+<p class="help">Opening the gate's secret store with your passkey{{if .Vault.Passbolt}}, signing in to Passbolt with your one-time password{{end}} and loading the keys of your targets. Keep this page open.</p></div></div>
 {{- else if .Vault.Waiting}}<p class="help">{{icon "clock"}}Your passkey is enrolled for unlocking and waits for an administrator to grant it the secret store (<a href="{{path "/passkeys"}}">My passkeys</a>).</p>
 {{- else if .Vault.MayCreate}}<p class="help">{{icon "info"}}This gate is unlocked with a passkey, and its secret store does not exist yet. You are an administrator: enrol a passkey on <a href="{{path "/passkeys"}}">My passkeys</a> and that creates the store, held by your passkey.</p>
 {{- else if .Vault.NoStore}}<p class="help">{{icon "info"}}This gate is unlocked with a passkey, and its secret store does not exist yet: an administrator creates it first. Then enrol one of your passkeys on <a href="{{path "/passkeys"}}">My passkeys</a>.</p>
 {{- else}}<p class="help">{{icon "info"}}This gate is unlocked with a passkey. Enrol one of your passkeys for unlocking on <a href="{{path "/passkeys"}}">My passkeys</a>; an administrator then grants it the secret store.</p>{{end}}{{end}}
-{{- define "otpunlock"}}<form class="form-row unlock-form" method="post" action="{{path "/activate"}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
-<div class="field"><label for="otp">One-time password</label>
-<input id="otp" class="otp" name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,8}" maxlength="8" size="8" required aria-describedby="otp-help"></div>
-<div class="field"><label for="ttl">Open for</label>
-<select id="ttl" name="ttl"><option value="">each target its own time</option>{{range .TTLs}}<option value="{{.}}">at most {{.}}</option>{{end}}</select></div>
-{{if .Status.Active}}<input type="hidden" name="open" value="keep"><button class="btn-primary">{{icon "unlock"}}Activate again</button>{{else}}<div class="unlock-buttons"><button class="btn-primary btn-unlock" name="open" value="all" title="Load the keys and open every target for the agent">{{icon "lock"}}UNLOCK ALL</button>
-<button class="btn-unlock btn-unlock-sel" name="open" value="none" title="Load the keys but keep every target closed; then unlock, one by one, the targets the agent may use">{{icon "lock"}}UNLOCK</button></div>{{end}}
-<p id="otp-help" class="help">The 6–8 digit code from your own Passbolt. Activating loads the secrets of your targets into the gate for the chosen time; the agent never sees them.{{if not .Status.Active}} <b>UNLOCK ALL</b> opens every target; <b>UNLOCK</b> loads the keys with every target closed – then unlock only the targets the agent may use.{{else}} Activating again keeps your choice of open targets.{{end}}</p></form>
-<div class="busy-dialog" data-unlock-dialog hidden role="alertdialog" aria-modal="true" aria-labelledby="busy-h" aria-describedby="busy-msg"><div class="busy-box">
-<span class="busy-spin" aria-hidden="true"></span><h2 id="busy-h">Unlocking</h2>
-<p id="busy-msg" class="busy-msg" aria-live="polite">Signing in to Passbolt…</p>
-<div class="busy-bar" aria-hidden="true"><span data-bar></span></div>
-<p class="help">Signing in to Passbolt with your one-time password and loading the keys of your targets. Keep this page open.</p></div></div>{{end}}
 {{- define "targets"}}{{if .Status.Targets}}<div class="table-wrap"><table><thead><tr><th scope="col">Target</th><th scope="col">Kind</th><th scope="col">Read mode</th><th scope="col">Write</th><th scope="col">Access</th></tr></thead><tbody>
 {{range .Status.Targets}}<tr{{if .Closed}} class="t-closed"{{end}}><th scope="row"><span class="tname">{{.Name}}</span>{{if .Description}}<span class="desc">{{.Description}}</span>{{end}}</th>
 <td>{{template "badge" (badge "kind" .Kind)}}</td><td>{{template "badge" (badge "mode" .ROMode)}}</td>
@@ -491,12 +487,12 @@ const accessCard = `{{define "lockall"}}{{if .Admin}}<form class="access-lock lo
 <span class="badge badge-success">{{icon "unlock"}}active until {{lt .Status.Until}}</span>
 <form class="access-lock" method="post" action="{{path "/lock"}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn-danger-outline btn-small">{{icon "lock"}}Lock mine</button></form>{{template "lockall" .}}
 <details class="extend"><summary class="disclosure">{{icon "clock"}}Extend</summary>
-<div class="extend-body">{{template "otpform" .}}</div></details></div>
+<div class="extend-body">{{template "unlockform" .}}</div></details></div>
 <details class="extend targets-open"{{if .TargetsClosed}} open{{end}}><summary class="disclosure">{{icon "server"}}Targets ({{.TargetsOpen}} of {{len .Status.Targets}} open)</summary>
 <div class="extend-body"><p class="help">Lock a target and the agent cannot use it – reads and approvals on it fail with “locked” – while your keys stay loaded; unlock it again any time before your access ends.</p>{{template "targets" .}}</div></details>
 </section>{{else}}<section class="card access access-off" aria-labelledby="access-h" data-region="access">
 <div class="card-head"><h2 id="access-h">{{icon "key"}}Your access</h2>{{template "badge" (badge "access" "inactive")}}{{template "lockall" .}}</div>
-<div class="unlock-panel"><span class="unlock-mark">{{icon "lock"}}</span>{{template "otpform" .}}</div>
+<div class="unlock-panel"><span class="unlock-mark">{{icon "lock"}}</span>{{template "unlockform" .}}</div>
 {{if .Status.Targets}}<details class="extend"><summary class="disclosure">{{icon "server"}}Your targets ({{len .Status.Targets}})</summary><div class="extend-body">{{template "targets" .}}</div></details>{{else}}{{template "targets" .}}{{end}}
 </section>{{end}}{{end}}`
 

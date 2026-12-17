@@ -4,7 +4,7 @@
 #   sudo bash agent-gate-install.sh [settings-file]      (default: install.env next to this script)
 #
 # Idempotent: run it again after each manual step; it starts what has become possible and lists what is missing.
-# It never handles a secret – sealing the DNS API key and the Passbolt account is done by a person (commands printed).
+# It never handles a secret – sealing the DNS API key is done by a person (commands printed); the Passbolt account key, if used, goes into the gate's secret store (agent-gate secrets passbolt-key).
 # Docs: docs/installation/README.md, docs/installation/vm.md
 set -euo pipefail
 
@@ -325,7 +325,6 @@ if [ "$dns_ready" -eq 1 ]; then
   fi
 fi
 [ -f /etc/agent-gate/tls/fullchain.pem ] || missing+=("certificate (issued once the DNS credentials are sealed)")
-[ -f "$CREDSTORE/passbolt-gate" ] || missing+=("sealed Passbolt account $CREDSTORE/passbolt-gate (agent-gate enroll)")
 [ -x "$BIN" ] || missing+=("binary $BIN (sudo agent-gate-upgrade)")
 [ -f "$CONF" ] || missing+=("configuration $CONF (sudo agent-gate-config-apply)")
 
@@ -369,11 +368,6 @@ if [ ${#missing[@]} -gt 0 ]; then
     for c in "${dns_creds[@]}"; do
       echo "  read -rs V && printf %s \"\$V\" | sudo systemd-creds encrypt --with-key=tpm2 --name=$c - $CREDSTORE/$c"
     done
-  fi
-  if [ ! -f "$CREDSTORE/passbolt-gate" ]; then
-    echo
-    echo "Seal the gate's Passbolt account (needs the binary; docs/deploy.md §3):"
-    echo "  agent-gate enroll --url https://<passbolt> --key ./gate.asc | sudo systemd-creds encrypt --with-key=tpm2 --name=passbolt-gate - $CREDSTORE/passbolt-gate && shred -u ./gate.asc"
   fi
 fi
 echo

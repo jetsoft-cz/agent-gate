@@ -530,6 +530,8 @@ tr.t-closed .tname { color: var(--text-muted); }
   background: color-mix(in srgb, var(--shadow-color) 45%, transparent);
 }
 .busy-dialog[hidden] { display: none; }
+/* the UNLOCK form's steps (passkey, then the OTP where Passbolt is used) */
+.unlock-form .field[hidden], .unlock-form [hidden] { display: none; }
 .busy-box {
   width: min(460px, 100%); padding: var(--sp-5); text-align: center;
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);

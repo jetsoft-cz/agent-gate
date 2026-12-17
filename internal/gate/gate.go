@@ -194,8 +194,8 @@ type Gate struct {
 	flagMu  sync.Mutex
 	flagged map[string]bool // request IDs audited as secret_in_request
 
-	// lv is the gate's own secret store (localvault.go); nil with the
-	// Passbolt backend.
+	// lv is the gate's own secret store with the optional Passbolt source
+	// (localvault.go); nil only in tests that activate through a vault Source.
 	lv *localVault
 
 	// Passkeys at approval (passkeys.go).
@@ -824,11 +824,13 @@ func (g *Gate) Status(p access.Principal) (*Status, error) {
 // MaxTTL is the longest activation the configuration allows.
 func (g *Gate) MaxTTL() time.Duration { return g.conf().Unlock.MaxTTL.Duration }
 
-// Activate opens p's access: a Passbolt login with otp, then an activation
-// of p for ttl. ttl 0 means "every target for its own time"; otherwise it
-// must be between 1m and max_ttl. The activation is never longer than the
-// longest target time among p's visible targets, so secrets do not stay in
-// memory longer than anybody can use them.
+// Activate activates p from the vault's own OTP Source, without a passkey:
+// a test seam. No gate is built with such a source, and a gate with its
+// store set (SetLocalVault – every gate that serves) refuses it: people
+// unlock with ActivateWithPasskey (0006 §5.5). ttl 0 means "every target for
+// its own time"; otherwise it must be between 1m and max_ttl. The activation
+// is never longer than the longest target time among p's visible targets, so
+// secrets do not stay in memory longer than anybody can use them.
 func (g *Gate) Activate(ctx context.Context, p access.Principal, otp string, ttl time.Duration) (int, error) {
 	return g.ActivateWith(ctx, p, otp, ttl, OpenAll)
 }
@@ -837,52 +839,70 @@ func (g *Gate) Activate(ctx context.Context, p access.Principal, otp string, ttl
 // (Opening). The choice changes only when the activation succeeds.
 func (g *Gate) ActivateWith(ctx context.Context, p access.Principal, otp string, ttl time.Duration, opening Opening) (int, error) {
 	if g.lv != nil {
-		return 0, errf(CodeBadRequest, "this gate is unlocked with a passkey, not with an OTP")
+		return 0, errf(CodeBadRequest, "this gate is unlocked with a passkey")
 	}
 	ttl, err := g.activationTTL(p, ttl)
 	if err != nil {
 		return 0, err
 	}
-	// A malformed OTP is refused before anything is counted: it is not a guess.
+	done, err := g.otpAttempt(ctx, p, otp)
+	if err != nil {
+		return 0, err
+	}
+	var fetchErr error
+	defer func() { done(fetchErr) }()
+	wasActive, _, _ := g.vault.Status(p.OID)
+	start := time.Now()
+	n, fetchErr := g.vault.Activate(ctx, p.OID, otp, ttl)
+	g.activated(ctx, p, opening, wasActive, n, ttl, time.Since(start), fetchErr, "")
+	if fetchErr != nil {
+		return 0, otpError(fetchErr)
+	}
+	return n, nil
+}
+
+// otpAttempt admits an activation attempt with an OTP of the gate's Passbolt
+// account under the OTP limits (see otpPersonMax): a malformed OTP is
+// refused before anything is counted (it is not a guess), a person or a gate
+// locked out is refused, and otherwise a slot is reserved. The caller must
+// call done with the attempt's error however the attempt ends (defer it, so
+// a panic releases the slot too); it counts a guess only if Passbolt rejected
+// the OTP, and audits a lockout that guess starts, once.
+func (g *Gate) otpAttempt(ctx context.Context, p access.Principal, otp string) (done func(error), err error) {
 	if vault.CheckOTP(otp) != nil {
-		return 0, &Error{Code: CodeBadRequest, Msg: "the OTP must be 6 to 8 digits", err: vault.ErrOTPFormat}
+		return nil, &Error{Code: CodeBadRequest, Msg: "the OTP must be 6 to 8 digits", err: vault.ErrOTPFormat}
 	}
 	switch g.guard.reserve(p.OID, g.now()) {
 	case otpLockedGlobal:
-		return 0, errf(CodeRateLimited, "too many wrong OTPs at this gate – activation is blocked for everybody for up to 15 minutes")
+		return nil, errf(CodeRateLimited, "too many wrong OTPs at this gate – activation is blocked for everybody for up to 15 minutes")
 	case otpLockedPerson:
-		return 0, errf(CodeRateLimited, "too many wrong OTPs – your activation is blocked for up to 15 minutes")
+		return nil, errf(CodeRateLimited, "too many wrong OTPs – your activation is blocked for up to 15 minutes")
 	case otpBusy:
-		return 0, errf(CodeRateLimited, "other activation attempts are in progress – try again in a moment")
+		return nil, errf(CodeRateLimited, "other activation attempts are in progress – try again in a moment")
 	}
-	// The slot is released however the attempt ends (also on a panic), and
-	// a lockout this attempt starts is audited once, here.
-	rejected := false
-	defer func() {
-		personLock, globalLock := g.guard.release(p.OID, g.now(), rejected)
+	return func(err error) {
+		personLock, globalLock := g.guard.release(p.OID, g.now(), errors.Is(err, vault.ErrOTP))
 		if personLock {
 			g.denied(ctx, p, "activate", "", "", "otp_lockout")
 		}
 		if globalLock {
 			g.denied(ctx, p, "activate", "", "", "otp_lockout_global")
 		}
-	}()
-	wasActive, _, _ := g.vault.Status(p.OID)
-	start := time.Now()
-	n, err := g.vault.Activate(ctx, p.OID, otp, ttl)
-	took := time.Since(start)
-	rejected = errors.Is(err, vault.ErrOTP)
-	g.activated(ctx, p, opening, wasActive, n, ttl, took, err, "")
+	}, nil
+}
+
+// otpError maps the OTP outcomes of a Passbolt login to gate errors; any
+// other error is returned as it is.
+func otpError(err error) error {
 	switch {
-	case err == nil:
-	case rejected:
-		err = &Error{Code: CodeOTPRejected, Msg: "the OTP was rejected by Passbolt", err: err}
+	case errors.Is(err, vault.ErrOTP):
+		return &Error{Code: CodeOTPRejected, Msg: "the OTP was rejected by Passbolt", err: err}
 	case errors.Is(err, vault.ErrUnavailable):
-		err = &Error{Code: CodeUnavailable, Msg: "Passbolt is unavailable – try again later", err: err}
+		return &Error{Code: CodeUnavailable, Msg: "Passbolt is unavailable – try again later (this attempt was not counted)", err: err}
 	case errors.Is(err, vault.ErrOTPFormat):
-		err = &Error{Code: CodeBadRequest, Msg: "the OTP must be 6 to 8 digits", err: err}
+		return &Error{Code: CodeBadRequest, Msg: "the OTP must be 6 to 8 digits", err: err}
 	}
-	return n, err
+	return err
 }
 
 // activationTTL is the time an activation of p lasts: the ttl asked for (0:

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -52,12 +53,6 @@ func serve(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// Only the Passbolt backend has a sealed credential: the key of the
-	// gate's Passbolt account. The gate's own store needs none (0006 §5.1).
-	credsDir := os.Getenv("CREDENTIALS_DIRECTORY")
-	if credsDir == "" && !cfg.LocalVault() {
-		log.Fatal("CREDENTIALS_DIRECTORY is not set – run under systemd with LoadCredentialEncrypted= for the sealed Passbolt key")
-	}
 	if err := lockMemory(); err != nil {
 		// Expected in a container or on a platform service (H10 of 0006):
 		// one line, the gate carries on.
@@ -92,27 +87,31 @@ func serve(args []string) {
 	}
 	decider := access.NewDecider(store, cfg.AccessTargets())
 
-	var g *gate.Gate
-	if cfg.LocalVault() {
-		// The gate's own secret store: no password manager, no OTP. The
-		// vault has no source – a person's passkey opens secrets.json
-		// (gate.ActivateWithPasskey); nothing on this host takes part.
-		store := local.Open(cfg.Server.StateDir)
-		g = gate.New(cfg, vault.New(nil, cfg.Unlock.MaxTTL.Duration), decider)
-		g.SetLocalVault(store)
-		switch info, err := store.Info(); {
-		case errors.Is(err, local.ErrNoStore):
-			log.Printf("agent-gate: the secret store (%s) does not exist yet: the first administrator who enrols a passkey in the UI creates it", store.Path())
-		case err != nil:
-			log.Printf("warning: the secret store cannot be used: %v", err)
-		default:
-			log.Printf("agent-gate: secrets are kept in the gate's own store (%s): %d records, %d people, store key fingerprint %s",
-				store.Path(), len(info.Records), len(info.People), local.Fingerprint(info.StoreKey))
+	// The gate's own secret store: a person's passkey opens secrets.json
+	// (gate.ActivateWithPasskey); nothing on this host takes part and
+	// nothing is sealed. The vault has no source of its own.
+	secrets := local.Open(cfg.Server.StateDir)
+	g := gate.New(cfg, vault.New(nil, cfg.Unlock.MaxTTL.Duration), decider)
+	g.SetLocalVault(secrets)
+	info, err := secrets.Info()
+	switch {
+	case errors.Is(err, local.ErrNoStore):
+		log.Printf("agent-gate: the secret store (%s) does not exist yet: the first administrator who enrols a passkey in the UI creates it", secrets.Path())
+	case err != nil:
+		log.Printf("warning: the secret store cannot be used: %v", err)
+	default:
+		log.Printf("agent-gate: secrets are kept in the gate's own store (%s): %d records, %d people, store key fingerprint %s",
+			secrets.Path(), len(info.Records), len(info.People), local.Fingerprint(info.StoreKey))
+	}
+	// Passbolt as an additional source behind the passkey (0006 §5.5): the
+	// account key is a record of the store, unlocking adds an OTP.
+	if cfg.PassboltEnabled() {
+		g.SetPassbolt(&vault.Passbolt{URL: cfg.Passbolt.URL, FolderID: cfg.Passbolt.FolderID})
+		log.Printf("agent-gate: credentials are also loaded from the Passbolt folder %s at %s (unlocking: passkey, then an OTP of the gate's Passbolt account)",
+			cfg.Passbolt.FolderID, cfg.Passbolt.URL)
+		if err == nil && !slices.ContainsFunc(info.Records, func(r local.Record) bool { return r.Name == vault.PassboltRecord }) {
+			log.Printf("warning: [passbolt] is set but the secret store has no Passbolt account key (%s): nobody can unlock until an administrator adds it with `agent-gate secrets passbolt-key`", vault.PassboltRecord)
 		}
-	} else {
-		src := &vault.Passbolt{URL: cfg.Passbolt.URL, Credential: cfg.Passbolt.Credential, FolderID: cfg.Passbolt.FolderID,
-			Keys: vault.CredsDir{Dir: credsDir}}
-		g = gate.New(cfg, vault.New(src, cfg.Unlock.MaxTTL.Duration), decider)
 	}
 	g.Audit = auditLog
 	g.UIURL = cfg.UIURL()

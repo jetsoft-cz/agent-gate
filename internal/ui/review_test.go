@@ -35,7 +35,7 @@ func TestRWPreviewNotMasked(t *testing.T) {
 	e := setup(t)
 	r := e.request(t, alice, "api", "token="+gatetest.Secret) // submitted before secrets are loaded
 	b := e.signedIn(t, alice)
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	_, body := b.get(t, "/rw/"+r.ID)
 	if strings.Contains(body, "«masked") || !strings.Contains(body, "token="+gatetest.Secret) {
 		t.Fatalf("preview masked: %s", body)
@@ -73,8 +73,13 @@ func TestOTPLockoutParallel(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			form := url.Values{"otp": {"000000"}, "csrf": {b.csrf}}
-			resp, err := b.client.PostForm(b.e.srv.URL+path("/activate"), form)
+			// begin and finish of the passkey step race with the other
+			// goroutines (one ceremony per session): some finishes find none
+			if resp, err := b.client.PostForm(b.e.srv.URL+path("/activate/begin"), url.Values{"csrf": {b.csrf}}); err == nil {
+				resp.Body.Close()
+			}
+			form := url.Values{"otp": {"000000"}, "csrf": {b.csrf}, "response": {"{}"}, "prf": {"seam"}}
+			resp, err := b.client.PostForm(b.e.srv.URL+path("/activate/passkey"), form)
 			if err == nil {
 				resp.Body.Close()
 			}
@@ -86,7 +91,7 @@ func TestOTPLockoutParallel(t *testing.T) {
 	}
 	// keep going until the person is blocked, then check the audit
 	for i := 0; i < personOTPLimit; i++ {
-		b.action(t, "/activate", url.Values{"otp": {"000000"}})
+		b.unlock(t, url.Values{"otp": {"000000"}})
 	}
 	if n := e.Source.Logins(); n > personOTPLimit {
 		t.Fatalf("%d wrong OTPs reached Passbolt, want at most %d", n, personOTPLimit)
@@ -103,7 +108,7 @@ func TestRWConcurrentApprovalsInUI(t *testing.T) {
 	e := setup(t)
 	r := e.request(t, alice, "api", "x")
 	b := e.signedIn(t, alice)
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
 		wg.Add(1)
@@ -127,7 +132,7 @@ func TestRWConcurrentApprovalsInUI(t *testing.T) {
 func TestRWApproveRefusalsInUI(t *testing.T) {
 	e := setup(t)
 	b := e.signedIn(t, alice)
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 
 	r := e.request(t, alice, "api", "x")
 	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {strings.Repeat("0", 64)}})
@@ -159,17 +164,17 @@ func TestRWApproveRefusalsInUI(t *testing.T) {
 // personOTPLimit is the gate's per-person limit of rejected OTPs.
 const personOTPLimit = 5
 
-// panicGate panics on Activate while armed.
+// panicGate panics on ActivateWithPasskey while armed.
 type panicGate struct {
 	Gate
 	armed bool
 }
 
-func (p *panicGate) ActivateWith(ctx context.Context, pr access.Principal, otp string, ttl time.Duration, o gate.Opening) (int, error) {
+func (p *panicGate) ActivateWithPasskey(ctx context.Context, pr access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, o gate.Opening) (int, error) {
 	if p.armed {
 		panic("activation exploded")
 	}
-	return p.Gate.ActivateWith(ctx, pr, otp, ttl, o)
+	return p.Gate.ActivateWithPasskey(ctx, pr, proof, otp, ttl, o)
 }
 
 // A panic during activation does not leave the person "in progress".
@@ -178,8 +183,9 @@ func TestActivationPanicDoesNotLeak(t *testing.T) {
 	pg := &panicGate{Gate: e.ui.gate, armed: true}
 	e.ui.gate = pg
 	b := e.signedIn(t, alice)
-	form := url.Values{"otp": {gatetest.OTP}, "csrf": {b.csrf}}
-	if resp, err := b.client.PostForm(b.e.srv.URL+path("/activate"), form); err == nil {
+	b.do(t, "POST", "/activate/begin", b.form(), nil)
+	form := url.Values{"otp": {gatetest.OTP}, "csrf": {b.csrf}, "response": {"{}"}, "prf": {"seam"}}
+	if resp, err := b.client.PostForm(b.e.srv.URL+path("/activate/passkey"), form); err == nil {
 		resp.Body.Close()
 	}
 	e.ui.mu.Lock()
@@ -189,7 +195,7 @@ func TestActivationPanicDoesNotLeak(t *testing.T) {
 		t.Fatal("person left in flight after a panic")
 	}
 	pg.armed = false
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	if st, _ := e.Gate.Status(principalOf(alice)); !st.Active {
 		t.Fatal("activation impossible after a panic")
 	}
@@ -201,16 +207,16 @@ func TestActivationMessages(t *testing.T) {
 	e := setup(t)
 	b := e.signedIn(t, alice)
 	for i := 0; i < 3*personOTPLimit; i++ {
-		b.action(t, "/activate", url.Values{"otp": {"abc"}})
+		b.unlock(t, url.Values{"otp": {"abc"}})
 	}
 	if _, body := b.get(t, "/"); !strings.Contains(body, "6 to 8 digits") {
 		t.Fatalf("no format message: %s", body)
 	}
-	b.action(t, "/activate", url.Values{"otp": {"000000"}})
+	b.unlock(t, url.Values{"otp": {"000000"}})
 	if _, body := b.get(t, "/"); !strings.Contains(body, "wrong OTP") {
 		t.Fatalf("no rejection message: %s", body)
 	}
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	if st, _ := e.Gate.Status(principalOf(alice)); !st.Active {
 		t.Fatal("junk OTPs blocked the person")
 	}
@@ -312,7 +318,7 @@ func TestUnauthenticatedUIBounded(t *testing.T) {
 		t.Fatalf("sources %d / %d, sessions %d", e.ui.loginRate.Len(), e.ui.exchanges.Len(), sessions)
 	}
 	// unauthenticated actions are refused without reading the body
-	for _, p := range []string{"/activate", "/lock", "/lock-all", "/logout", "/rw/0123456789abcdef01234567/approve"} {
+	for _, p := range []string{"/activate/passkey", "/lock", "/lock-all", "/logout", "/rw/0123456789abcdef01234567/approve"} {
 		r := httptest.NewRequest("POST", path(p), &failReader{t: t})
 		r.RemoteAddr = addr(7)
 		w := httptest.NewRecorder()
@@ -338,7 +344,7 @@ func (f *failReader) Read([]byte) (int, error) {
 func TestDecisionReturnsToDashboard(t *testing.T) {
 	e := setup(t)
 	b := e.signedIn(t, alice)
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 
 	r := e.request(t, alice, "api", "x")
 	_, dash := b.get(t, "/")

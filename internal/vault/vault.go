@@ -1,11 +1,13 @@
-// Package vault keeps the secrets of the gate's single Passbolt account in
-// memory while at least one person's activation is live.
+// Package vault keeps the gate's credentials in memory while at least one
+// person's activation is live.
 //
-// A person activates with an OTP of the gate's Passbolt account. Every
-// activation performs a Passbolt login with that OTP (the Passbolt server
-// verifies it), reloads the secrets and records an activation for that person
-// only: a start time and the requested TTL. One set of secrets is shared by
-// everybody; which person may use which secret is decided per call: Get
+// Since 0006 §5.5 a person activates with their passkey: it opens the gate's
+// own store (internal/vault/local), and – where Passbolt is configured – an
+// OTP of the gate's Passbolt account then loads the Passbolt folder too, with
+// the account key taken from the store (Passbolt.Merge). Every activation
+// loads the credentials afresh and records an activation for that person
+// only: a start time and the requested TTL. One set of credentials is shared
+// by everybody; which person may use which one is decided per call: Get
 // requires the person's OID and the target's TTL and refuses unless that
 // person's activation is live for that target. That is the only way to obtain
 // a secret.
@@ -14,9 +16,9 @@
 // activation of anybody ends (expiry, Lock of the last person, LockAll).
 // Callers receive copies and must Wipe them after use.
 //
-// Limitation: Go strings cannot be wiped, and the Passbolt client returns
-// strings, so short-lived copies may remain in the heap until garbage
-// collected. The gate VM must therefore run without swap and with mlock.
+// Limitation: Go strings cannot be wiped, and the Passbolt client takes and
+// returns strings, so short-lived copies may remain in the heap until garbage
+// collected.
 package vault
 
 import (
@@ -32,7 +34,8 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/config"
 )
 
-// Kind of a credential, taken from the Passbolt resource name prefix.
+// Kind of a credential, taken from the record's (or Passbolt resource's)
+// name prefix.
 type Kind string
 
 const (
@@ -65,15 +68,17 @@ var (
 	ErrLockedWhileActivating = errors.New("locked while activating")
 )
 
-// Source fetches the raw secrets of the gate's account (resource name →
-// value), authenticating with the given OTP. It must perform a fresh login
-// on every call.
+// Source fetches credentials (record name → value) with an OTP alone, for
+// Activate. No gate is built with one: since 0006 the passkey is the only
+// way to unlock (ActivateWith, with the gate's store and Passbolt.Merge as
+// the fetch). Tests of the packages built on the vault use a Source to
+// activate a person without a passkey ceremony.
 type Source interface {
 	Fetch(ctx context.Context, otp string) (map[string][]byte, error)
 }
 
-// Resource is one Passbolt resource of the gate's folder: the secret and
-// the resource's non-secret fields.
+// Resource is one record of a source – the gate's store or the Passbolt
+// folder: the secret and the record's non-secret fields.
 type Resource struct {
 	Value       []byte
 	URI         string
@@ -81,9 +86,9 @@ type Resource struct {
 	Description string
 }
 
-// MetaSource is a Source that also returns every resource's URI, username
-// and description. The vault prefers it: targets defined in the UI may use a
-// credential only where its resource says (see Meta).
+// MetaSource is a Source that also returns every record's URI, username
+// and description. Activate prefers it: targets defined in the UI may use a
+// credential only where its record says (see Meta).
 type MetaSource interface {
 	FetchResources(ctx context.Context, otp string) (map[string]Resource, error)
 }
@@ -115,7 +120,8 @@ func MetaOf(r Resource) Meta {
 
 // Stages of an activation, reported to a Progress.
 const (
-	StageQueue = "queue" // waiting for another person's Passbolt login to finish
+	StageQueue = "queue" // waiting for another person's activation to finish
+	StageOpen  = "open"  // opening the gate's store with the passkey
 	StageLogin = "login" // logging in to Passbolt with the OTP
 	StageList  = "list"  // listing the resources of the gate's folder
 	StageFetch = "fetch" // reading and decrypting the resources (done of total)
@@ -196,23 +202,29 @@ func (v *Vault) SetClock(now func() time.Time) {
 	v.now = now
 }
 
-// Activate logs in to Passbolt with otp, (re)loads the secrets and records an
-// activation of the person oid for ttl (0 < ttl <= max TTL), replacing that
+// Activate fetches the secrets from the Source with otp, (re)loads them and
+// records an activation of the person oid for ttl (0 < ttl <= max TTL), replacing that
 // person's earlier activation. It returns the number of usable credentials.
 // On any error nothing changes – neither the loaded secrets nor anybody's
 // activation. If LockAll, or Lock of oid, runs while the activation waits for
-// another login or its own Passbolt login is in flight, the fetched secrets are
+// another activation or its own fetch is in flight, the fetched secrets are
 // wiped and ErrLockedWhileActivating returned.
 func (v *Vault) Activate(ctx context.Context, oid, otp string, ttl time.Duration) (int, error) {
-	return v.ActivateWith(ctx, oid, ttl, func(ctx context.Context) (map[string]Resource, error) { return v.fetch(ctx, otp) })
+	if v.src == nil {
+		return 0, errors.New("this vault has no OTP source: activations open the gate's store with a passkey")
+	}
+	return v.ActivateWith(ctx, oid, ttl, func(ctx context.Context) (map[string]Resource, error) {
+		Report(ctx, StageLogin, 0, 0)
+		return v.fetch(ctx, otp)
+	})
 }
 
 // ActivateWith is Activate with the secrets obtained by fetch instead of the
-// Source's OTP login: a backend whose activation factor is not an OTP (the
-// local store, opened by the person's passkey) passes its own fetch. fetch
-// must have proven the person's factor before it returns secrets; everything
-// else – one fetch at a time, a lock winning over an activation in flight,
-// nothing changed on an error – is as for Activate.
+// Source: the gate passes the opening of its store with the person's
+// passkey, followed by Passbolt.Merge where Passbolt is configured. fetch
+// reports its own stages and must have proven the person's factor before it
+// returns secrets; everything else – one fetch at a time, a lock winning over
+// an activation in flight, nothing changed on an error – is as for Activate.
 func (v *Vault) ActivateWith(ctx context.Context, oid string, ttl time.Duration, fetch func(context.Context) (map[string]Resource, error)) (int, error) {
 	if oid == "" {
 		return 0, errors.New("activation without a person")
@@ -230,7 +242,6 @@ func (v *Vault) ActivateWith(ctx context.Context, oid string, ttl time.Duration,
 		v.fetchMu.Lock()
 	}
 	defer v.fetchMu.Unlock()
-	Report(ctx, StageLogin, 0, 0)
 	raw, err := fetch(ctx)
 	if err != nil {
 		return 0, err
@@ -246,7 +257,7 @@ func (v *Vault) ActivateWith(ctx context.Context, oid string, ttl time.Duration,
 		kind, key, ok := strings.Cut(name, ":")
 		if !ok || key == "" || !Kind(kind).known() || len(r.Value) == 0 {
 			Wipe(r.Value)
-			continue // not ours (e.g. "wg:…" kept for humans, or the TOTP resource)
+			continue // not a credential (e.g. "wg:…" kept for humans, the TOTP resource, PassboltRecord)
 		}
 		secrets[kind+":"+key] = r.Value
 		meta[kind+":"+key] = MetaOf(r)

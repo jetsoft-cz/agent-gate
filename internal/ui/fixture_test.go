@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -42,17 +43,19 @@ type fixtureState struct {
 	Locked         bool // the person's activation is not live
 	Empty          bool // no requests, no events, no targets
 	NoPending      bool // none of the fixture requests is pending (requests added later are shown)
-	// Vault: the gate's own secret store ("" = Passbolt and the OTP form):
-	// granted | waiting | none (no passkey enrolled) | first (the store does
-	// not exist yet) | problem.
+	// Vault: the gate's own secret store ("" = a granted passkey and Passbolt
+	// behind it: UNLOCK, then the OTP): granted (passkey only) | waiting |
+	// none (no passkey enrolled) | first (the store does not exist yet) |
+	// problem | passbolt-missing (Passbolt without the account key).
 	Vault string
 }
 
 func (f *fakeGate) VaultAccess(p access.Principal) gate.VaultAccess {
 	va := gate.VaultAccess{Local: true, Passkeys: map[string]string{}}
 	switch f.state().Vault {
-	case "":
-		return gate.VaultAccess{}
+	case "", "passbolt-missing":
+		va.CanUnlock, va.Passbolt, va.PassboltKeyMissing = true, true, f.state().Vault != ""
+		va.Passkeys[fixCred1] = gate.VaultPasskeyGranted
 	case "granted":
 		va.CanUnlock = true
 		va.Passkeys[fixCred1] = gate.VaultPasskeyGranted
@@ -69,11 +72,20 @@ func (f *fakeGate) VaultAccess(p access.Principal) gate.VaultAccess {
 
 var errPreviewVault = &gate.Error{Code: gate.CodeForbidden, Msg: "preview: no passkey ceremony here"}
 
-func (f *fakeGate) BeginVaultUnlock(context.Context, access.Principal) ([]byte, []byte, error) {
-	return nil, nil, errPreviewVault
+// BeginVaultUnlock hands out a ceremony nothing checks; ActivateWithPasskey
+// takes it with any response: the OTP "000000" is rejected, any other one
+// unlocks.
+func (f *fakeGate) BeginVaultUnlock(_ context.Context, p access.Principal) ([]byte, []byte, error) {
+	if !f.VaultAccess(p).CanUnlock {
+		return nil, nil, errPreviewVault
+	}
+	return []byte(`{"publicKey":{}}`), []byte("preview"), nil
 }
-func (f *fakeGate) ActivateWithPasskey(context.Context, access.Principal, *gate.VaultProof, time.Duration, gate.Opening) (int, error) {
-	return 0, errPreviewVault
+func (f *fakeGate) ActivateWithPasskey(_ context.Context, _ access.Principal, _ *gate.VaultProof, otp string, _ time.Duration, _ gate.Opening) (int, error) {
+	if otp == "000000" {
+		return 0, &gate.Error{Code: gate.CodeOTPRejected, Msg: "rejected"}
+	}
+	return 3, nil
 }
 func (f *fakeGate) BeginVaultEnroll(context.Context, access.Principal) ([]byte, []byte, error) {
 	return nil, nil, errPreviewVault
@@ -320,15 +332,6 @@ func (f *fakeGate) Status(p access.Principal) (*gate.Status, error) {
 }
 
 func (f *fakeGate) MaxTTL() time.Duration { return 12 * time.Hour }
-func (f *fakeGate) Activate(ctx context.Context, p access.Principal, otp string, ttl time.Duration) (int, error) {
-	if otp == "000000" {
-		return 0, &gate.Error{Code: gate.CodeOTPRejected, Msg: "rejected"}
-	}
-	return 3, nil
-}
-func (f *fakeGate) ActivateWith(ctx context.Context, p access.Principal, otp string, ttl time.Duration, _ gate.Opening) (int, error) {
-	return f.Activate(ctx, p, otp, ttl)
-}
 func (f *fakeGate) SetTargetOpen(ctx context.Context, p access.Principal, target string, open bool) error {
 	return nil
 }
@@ -652,3 +655,13 @@ var (
 	fixCred1 = passkey.Credential{ID: []byte("credential-one")}.IDString()
 	fixCred2 = passkey.Credential{ID: []byte("credential-two")}.IDString()
 )
+
+// fixtureUnlock runs UNLOCK against the fixture gate: the passkey step,
+// then the form with otp.
+func fixtureUnlock(t *testing.T, f *fixtureUI, c *fixtureClient, otp string) *http.Response {
+	t.Helper()
+	csrf := sessionCSRF(f, c)
+	c.post(t, path("/activate/begin"), url.Values{"csrf": {csrf}})
+	r, _ := c.post(t, path("/activate/passkey"), url.Values{"csrf": {csrf}, "otp": {otp}, "response": {"{}"}, "prf": {"preview"}})
+	return r
+}

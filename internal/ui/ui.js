@@ -65,6 +65,11 @@
   // field next to the response; data-open is the button's choice of what the
   // activation opens. The listener is delegated: the dashboard's access card
   // is replaced by the live updates, and its new buttons must work too.
+  //
+  // Where the gate also uses Passbolt, the form has a second step
+  // ([data-otp-step], hidden): after the passkey the buttons give way to the
+  // OTP field, and the person submits the form with the code – passkey first,
+  // so the code is fresh when it reaches Passbolt. Nothing is sent before.
   function wireUnlock() {
     document.addEventListener("click", async function (e) {
       const btn = e.target.closest ? e.target.closest("[data-passkey-unlock]") : null;
@@ -75,7 +80,7 @@
         setStatus(btn, "this browser does not support passkeys");
         return;
       }
-      const buttons = form.querySelectorAll("button");
+      const buttons = form.querySelectorAll("button[data-passkey-unlock]");
       buttons.forEach(function (b) { b.disabled = true; });
       setStatus(btn, "waiting for your passkey…");
       try {
@@ -87,7 +92,20 @@
         f.elements.response.value = out.response;
         f.elements.prf.value = out.prf;
         if (btn.hasAttribute("data-open") && f.elements.open) { f.elements.open.value = btn.getAttribute("data-open"); }
-        f.submit();
+        const step = f.querySelectorAll("[data-otp-step]");
+        if (step.length && f.elements.otp) {
+          f.querySelectorAll("[data-passkey-unlock], [data-unlock-step]").forEach(function (el) { el.hidden = true; });
+          step.forEach(function (el) {
+            el.hidden = false;
+            el.disabled = false;
+            el.querySelectorAll("input").forEach(function (i) { i.disabled = false; });
+          });
+          const s = f.querySelector("[data-status]");
+          if (s) { s.textContent = "passkey accepted – now enter the one-time password from your Passbolt"; }
+          f.elements.otp.focus();
+          return; // the person submits the form with the code
+        }
+        if (f.requestSubmit) { f.requestSubmit(); } else { f.submit(); }
       } catch (err) {
         setStatus(btn, "not done: " + (err && err.message ? err.message : String(err)));
         buttons.forEach(function (b) { b.disabled = false; });
@@ -131,16 +149,17 @@
     });
   }
 
-  // UNLOCK: the form is submitted normally (it works without JavaScript);
-  // with JavaScript its buttons are disabled at once – the choice of the
+  // UNLOCK: when the form is submitted (after the passkey, and the OTP where
+  // Passbolt is used) its buttons are disabled at once – the choice of the
   // clicked button is kept in a hidden field – and a modal dialog covers the
-  // page, showing how far the activation is (GET <form action>/progress,
-  // polled) until the gate answers with the next page.
+  // page, showing how far the activation is (GET data-progress, or
+  // <form action>/progress, polled) until the gate answers with the next page.
   var STAGES = {
     start: "Starting…",
     queue: "Waiting for another person's unlock to finish…",
+    open: "Opening the secret store with your passkey…",
     login: "Signing in to Passbolt and checking your one-time password…",
-    list: "Listing the keys in the gate's folder…",
+    list: "Listing the keys in the gate's Passbolt folder…",
     fetch: "Loading and decrypting the keys…"
   };
   function unlockDialog(form) {
@@ -150,7 +169,7 @@
     var msg = dlg.querySelector(".busy-msg"), bar = dlg.querySelector(".busy-bar"), fill = dlg.querySelector("[data-bar]");
     dlg.hidden = false;
     bar.classList.add("indeterminate");
-    var url = form.action.replace(/\/$/, "") + "/progress", stopped = false, seen = false;
+    var url = form.getAttribute("data-progress") || (form.action.replace(/\/$/, "") + "/progress"), stopped = false, seen = false;
     async function poll() {
       if (stopped || dlg.hidden) { return; }
       try {

@@ -7,32 +7,21 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ProtonMail/gopenpgp/v3/crypto"
+
+	"github.com/jetsoft-cz/agent-gate/internal/vault"
 	"github.com/jetsoft-cz/agent-gate/internal/vault/local"
 )
 
-// localConfig is cliConfig with the gate's own secret store instead of
-// Passbolt.
+// localConfig is cliConfig: every gate has its own secret store; the example
+// also has [passbolt], which the store commands do not mind.
 func localConfig(t *testing.T) (cfgPath, stateDir string) {
 	t.Helper()
-	cfgPath, stateDir = cliConfig(t)
-	b, err := os.ReadFile(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	re := regexp.MustCompile(`(?s)\[passbolt\]\n.*?\n\n`)
-	if !re.Match(b) {
-		t.Fatal("no [passbolt] section in the example")
-	}
-	src := re.ReplaceAll(b, []byte("[vault]\nbackend = \"local\"\n\n"))
-	if err := os.WriteFile(cfgPath, src, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return cfgPath, stateDir
+	return cliConfig(t)
 }
 
 func TestSecretsCLI(t *testing.T) {
@@ -126,14 +115,9 @@ func TestSecretsCLI(t *testing.T) {
 	}
 }
 
-// The secrets commands are refused on a Passbolt gate; the commands of the
-// gate key and of creating the store are gone.
-func TestSecretsCLIOnlyLocal(t *testing.T) {
-	cfg, _ := cliConfig(t)
-	err := runSecrets([]string{"--config", cfg, "list"}, &bytes.Buffer{})
-	if err == nil || !strings.Contains(err.Error(), `backend "local"`) {
-		t.Fatalf("list on a Passbolt gate: %v", err)
-	}
+// The commands of the gate key and of creating the store are gone, and so
+// is a configuration with the former [vault] backend.
+func TestSecretsCLIUsage(t *testing.T) {
 	if err := runSecrets(nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "usage") {
 		t.Fatalf("no command: %v", err)
 	}
@@ -142,6 +126,114 @@ func TestSecretsCLIOnlyLocal(t *testing.T) {
 		if err := runSecrets([]string{"--config", lcfg, gone}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "usage") {
 			t.Errorf("%s: %v", gone, err)
 		}
+	}
+	b, _ := os.ReadFile(lcfg)
+	os.WriteFile(lcfg, append(b, []byte("\n[vault]\nbackend = \"local\"\n")...), 0o600)
+	if err := runSecrets([]string{"--config", lcfg, "list"}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "vault.backend is no longer used") {
+		t.Fatalf("[vault] backend: %v", err)
+	}
+}
+
+// passbolt-key checks the account key offline – a locked private key whose
+// passphrase opens it – and seals key and passphrase to the store as the one
+// reserved record; nothing of either is in the output or the audit log. The
+// reserved name cannot be imported any other way.
+func TestPassboltKeyCLI(t *testing.T) {
+	cfg, state := localConfig(t)
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := runSecrets(append([]string{"--config", cfg}, args...), &out)
+		return out.String(), err
+	}
+	store := local.Open(state)
+	if _, err := store.Create(adminOID, randomBytes(16), randomBytes(local.KeySize), randomBytes(local.KeySize), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	const pass = "correct horse battery staple"
+	pgp := crypto.PGP()
+	key, err := pgp.KeyGeneration().AddUserId("gate", "gate@example.com").New().GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked, err := pgp.LockKey(key, []byte(pass))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	armor := func(k *crypto.Key) string {
+		s, err := k.Armor()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	pub, err := key.GetArmoredPublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockedFile, passFile := write("locked.asc", armor(locked)), write("pass.txt", pass+"\n")
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"passbolt-key"}, "needs --key"},
+		{[]string{"passbolt-key", "--key", lockedFile}, "run it interactively"}, // stdin is not a terminal in tests
+		{[]string{"passbolt-key", "--key", write("junk.asc", "not a key"), "--passphrase-file", passFile}, "not an armored OpenPGP key"},
+		{[]string{"passbolt-key", "--key", write("pub.asc", pub), "--passphrase-file", passFile}, "holds a public key"},
+		{[]string{"passbolt-key", "--key", write("open.asc", armor(key)), "--passphrase-file", passFile}, "not protected by a passphrase"},
+		{[]string{"passbolt-key", "--key", lockedFile, "--passphrase-file", write("wrong.txt", "wrong")}, "does not open the key"},
+	} {
+		if _, err := run(c.args...); err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), pass) {
+			t.Errorf("%v: %v", c.args, err)
+		}
+	}
+	if info, _ := store.Info(); len(info.Records) != 0 {
+		t.Fatal("a refused key was stored")
+	}
+
+	out, err := run("passbolt-key", "--key", lockedFile, "--passphrase-file", passFile)
+	if err != nil || !strings.Contains(out, "added to the store as record "+vault.PassboltRecord) || !strings.Contains(out, key.GetFingerprint()) {
+		t.Fatalf("passbolt-key: %q %v", out, err)
+	}
+	if out, err := run("passbolt-key", "--key", lockedFile, "--passphrase-file", passFile); err != nil || !strings.Contains(out, "replaced in the store") {
+		t.Fatalf("second passbolt-key: %q %v", out, err)
+	}
+	if out, err := run("list"); err != nil || !strings.Contains(out, vault.PassboltRecord) {
+		t.Fatalf("list: %q %v", out, err)
+	}
+
+	// the record opens to key and passphrase as the gate reads them
+	info, err := store.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk, _ := os.ReadFile(filepath.Join(state, local.FileName))
+	logs, _ := filepath.Glob(filepath.Join(state, "audit", cliAuditPrefix+"-*.jsonl"))
+	if len(logs) != 1 {
+		t.Fatalf("audit files: %v", logs)
+	}
+	al, _ := os.ReadFile(logs[0])
+	for _, s := range []string{string(disk), string(al)} {
+		if strings.Contains(s, pass) || strings.Contains(s, "PRIVATE KEY") {
+			t.Fatal("key or passphrase readable on disk or in the audit log")
+		}
+	}
+	if !strings.Contains(string(al), "Passbolt account key") || len(info.Records) != 1 {
+		t.Fatalf("audit log or records: %s %v", al, info.Records)
+	}
+
+	// the reserved name only through passbolt-key
+	recs := write("records.toml", "[[record]]\nname = \""+vault.PassboltRecord+"\"\nsecret = \"x\"\n")
+	if err := runSecrets([]string{"seal", "--store-key", encodeKey(info.StoreKey), "--in", recs}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "passbolt-key") {
+		t.Fatalf("sealing the reserved name: %v", err)
 	}
 }
 

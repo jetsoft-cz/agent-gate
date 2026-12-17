@@ -56,10 +56,13 @@ under the platform *Web* – remove it there and add it under *Mobile and deskto
 Put this client's ID into `[entra] mcp_client_ids = ["<Claude client ID>"]` – **required**: the gate accepts MCP tokens
 only from the client applications listed there (the same ID is entered on the Claude side when the connector is added).
 
-## 3. Passbolt: the gate's one account
+## 3. Passbolt (optional): the gate's one account
+
+Only with `[passbolt]` in the configuration: an additional source of credentials behind the passkey of the gate's
+own store (§3a, always there). Without it, skip this section.
 
 - Create a Passbolt user for the gate with its own key and **TOTP** (required: a login without an MFA challenge is
-  refused, by `enroll` and by every activation, since the OTP would go unchecked). Put the resources the gate may use
+  refused at every unlock, since the OTP would go unchecked). Put the resources the gate may use
   into one folder shared with this user (read): `ssh:<credential>` = OpenSSH private key in the password field (no passphrase; a key pasted
   into the single-line field with its line breaks lost or turned into spaces is rebuilt), `token:<credential>` = HTTP token or
   `user:password`, `key:<credential>` = PEM private key for minted credentials (Azure, GitHub – §11).
@@ -72,29 +75,27 @@ only from the client applications listed there (the same ID is entered on the Cl
 - Store the gate account's **TOTP secret as a Passbolt TOTP resource** and share it with the personal Passbolt accounts
   of the people who may activate – **not** with the gate account and not in the gate's folder. Each person reads the
   current code in their own Passbolt. Rotate the TOTP when somebody leaves (un-sharing does not un-know it).
-- Seal the gate account's key and passphrase to the vTPM, once, as a human with the key file and the TOTP:
+- Put the gate account's key and passphrase into the gate's secret store (§3a – it must exist first), once, on the
+  gate as the service user, with the key file; the passphrase is asked for on the terminal (or `--passphrase-file`).
+  The key is checked offline (a private key that the passphrase opens) and sealed to the store as the record
+  `passbolt:account`; nothing is sealed to a TPM:
 
 ```bash
-agent-gate enroll --url https://passbolt.example.net --key ./gate.asc \
-  | sudo systemd-creds encrypt --with-key=tpm2 --name=passbolt-gate - /etc/credstore.encrypted/passbolt-gate
+sudo -u agent-gate agent-gate secrets passbolt-key --key ./gate.asc
 shred -u ./gate.asc
 ```
 
-`[passbolt] credential = "passbolt-gate"`.
+From then on UNLOCK takes the passkey and, after it, the OTP: the store and the Passbolt folder are opened together.
+A credential name in both refuses the unlock (credentials.md).
 
-## 3a. Alternative: the gate's own secret store (no Passbolt)
+## 3a. The gate's own secret store (always)
 
-Instead of §3 the gate can keep its secrets itself: encrypted in `<state_dir>/secrets.json`, unlocked by a person
-with a **passkey** instead of an OTP. No password manager, no shared TOTP, and nothing sealed on the VM: the key
-that opens the store comes from a person's passkey alone. Background and the security trade-offs:
+The gate keeps its secrets itself: encrypted in `<state_dir>/secrets.json`, unlocked by a person with a **passkey**.
+No password manager, no shared TOTP, and nothing sealed on the VM: the key that opens the store comes from a person's
+passkey alone. Passbolt (§3) is optional, behind the passkey. Background and the security trade-offs:
 [enhancements/0004](enhancements/0004-local-secret-store.md), key hierarchy as amended by
-[enhancements/0006](enhancements/0006-hosted-gate-and-runners.md) §5. Choose it in the configuration – without
-`[vault]` the gate uses Passbolt:
-
-```toml
-[vault]
-backend = "local"                  # no [passbolt] section, no LoadCredentialEncrypted= in the unit
-```
+[enhancements/0006](enhancements/0006-hosted-gate-and-runners.md) §5 (since 2026-12-17 the store is not a choice:
+`[vault] backend` is refused).
 
 The gate's URL must be a DNS name (passkeys do not work on an IP address, and changing the host name later makes
 every passkey – and with it every grant of the store – unusable), and the passkeys people use must support the
@@ -464,8 +465,6 @@ Wants=network-online.target
 User=agent-gate
 Group=agent-gate
 ExecStart=/usr/local/bin/agent-gate serve --config /etc/agent-gate/agent-gate.toml
-# the name matches [passbolt] credential (with [vault] backend = "local": leave this line out, §3a)
-LoadCredentialEncrypted=passbolt-gate:/etc/credstore.encrypted/passbolt-gate
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_IPC_LOCK
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_IPC_LOCK
 LimitMEMLOCK=infinity

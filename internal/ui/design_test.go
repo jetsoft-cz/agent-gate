@@ -142,7 +142,7 @@ func renderAllPages(t *testing.T) []renderedPage {
 	admin.post(t, path("/view-all"), url.Values{"csrf": {sessionCSRF(f, admin)}, "all": {"0"}})
 
 	// a flash after an action, and the conflict page of the editor
-	r, _ = member.post(t, path("/activate"), url.Values{"csrf": {sessionCSRF(f, member)}, "otp": {"000000"}})
+	r = fixtureUnlock(t, f, member, "000000")
 	r, b = member.get(t, path("/"))
 	add("dashboard-flash-member", "member", r, b)
 	r, b = admin.post(t, path("/assignments/set"), url.Values{"csrf": {sessionCSRF(f, admin)}, "role": {"agent-gate-scope-ops"}, "target": {"api"}, "right": {"ro"}, "expect": {"rw"}})

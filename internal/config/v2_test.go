@@ -44,9 +44,16 @@ func TestExampleV2Settings(t *testing.T) {
 	}
 }
 
-// The base URL may carry a port and an IP literal; everything derived keeps it.
+// The base URL may carry a port; everything derived keeps it. An IP literal
+// is refused: the gate is unlocked with a passkey, and an IP address cannot
+// be a WebAuthn relying party ID.
 func TestURLWithPort(t *testing.T) {
-	for _, u := range []string{"https://gate.example.net:8443", "https://192.0.2.7:8443", "https://[2001:db8::1]:443"} {
+	for _, u := range []string{"https://192.0.2.7:8443", "https://[2001:db8::1]:8443"} {
+		if _, err := loadMutated(t, `url          = "https://gate.example.net"`, `url = "`+u+`"`); err == nil || !strings.Contains(err.Error(), "unlocked with a passkey") {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+	for _, u := range []string{"https://gate.example.net:8443"} {
 		c, err := loadMutated(t, `url          = "https://gate.example.net"`, `url = "`+u+`"`)
 		if err != nil {
 			t.Fatalf("%s: %v", u, err)
@@ -172,9 +179,9 @@ func TestPasskeyRequiresHostName(t *testing.T) {
 				t.Errorf("%s with %s: %v", u, mut[1], err)
 			}
 		}
-		// off everywhere: an IP URL stays acceptable
-		if _, err := loadMutated(t, `url          = "https://gate.example.net"`, `url = "`+u+`"`); err != nil && !strings.Contains(u, ":443") {
-			t.Errorf("%s without passkeys: %v", u, err)
+		// off everywhere: still refused, unlocking needs a passkey
+		if _, err := loadMutated(t, `url          = "https://gate.example.net"`, `url = "`+u+`"`); err == nil || !strings.Contains(err.Error(), "unlocked with a passkey") {
+			t.Errorf("%s without passkeys at approval: %v", u, err)
 		}
 	}
 }
@@ -185,7 +192,7 @@ func TestAllProblemsAtOnce(t *testing.T) {
 	if err == nil {
 		t.Fatal("empty config accepted")
 	}
-	for _, want := range []string{"version = 2 is required", "server.listen", "server.url", "tls_cert", "state_dir", "mcp_client_ids", "passbolt.url", "passbolt.credential", "folder_id", "default_ttl", "at least one target"} {
+	for _, want := range []string{"version = 2 is required", "server.listen", "server.url", "tls_cert", "state_dir", "mcp_client_ids", "default_ttl", "at least one target"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing %q in %v", want, err)
 		}

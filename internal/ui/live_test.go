@@ -689,7 +689,7 @@ func TestFragmentsEqualPageRegions(t *testing.T) {
 	}
 	// the flash waits for the next full page
 	f.gate.set(fixtureState{Forward: "up"})
-	member.post(t, path("/activate"), url.Values{"csrf": {sessionCSRF(f, member)}, "otp": {"000000"}})
+	fixtureUnlock(t, f, member, "000000")
 	if _, frag := member.get(t, path("/")+"?fragment=access"); strings.Contains(frag, "wrong OTP") {
 		t.Error("fragment shows the flash")
 	}
@@ -759,7 +759,7 @@ func TestFragmentsAuthorization(t *testing.T) {
 	// the owner's fragment carries the content, the hash and the form token,
 	// as the page does
 	al := e.signedIn(t, alice)
-	al.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	al.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	_, frag = al.get(t, "/?fragment=pending")
 	if !strings.Contains(frag, "alice&#39;s command") || !strings.Contains(frag, `name="hash" value="`+r.Hash+`"`) || !strings.Contains(frag, `name="csrf" value="`+al.csrf+`"`) {
 		t.Errorf("own pending fragment: %s", frag)

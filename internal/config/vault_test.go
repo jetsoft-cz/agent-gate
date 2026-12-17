@@ -9,7 +9,6 @@ import (
 
 const examplePassbolt = `[passbolt]
 url        = "https://passbolt.example.net"
-credential = "passbolt-gate"                           # systemd-creds name of the sealed key of the gate's account
 folder_id  = "00000000-0000-0000-0000-000000000001"
 `
 
@@ -30,40 +29,35 @@ func loadWithVault(t *testing.T, section string) (*Config, error) {
 	return Load(p)
 }
 
-// A configuration without [vault] is a Passbolt gate, as before the section
-// existed.
-func TestVaultDefaultsToPassbolt(t *testing.T) {
+// The gate always keeps its secrets in its own store; [passbolt] only adds
+// a source behind the passkey (0006 §5.5).
+func TestPassboltOptional(t *testing.T) {
 	c, err := Load(example)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Vault.Backend != VaultPassbolt || c.LocalVault() {
-		t.Fatalf("backend %q", c.Vault.Backend)
+	if !c.PassboltEnabled() {
+		t.Fatal("the example's Passbolt folder is not enabled")
 	}
-	c, err = loadWithVault(t, "[vault]\nbackend = \"passbolt\"\n"+examplePassbolt)
-	if err != nil || c.Vault.Backend != VaultPassbolt {
-		t.Fatalf("explicit passbolt: %v", err)
+	c, err = loadWithVault(t, "")
+	if err != nil || c.PassboltEnabled() {
+		t.Fatalf("without [passbolt]: %v", err)
 	}
-}
-
-func TestVaultLocal(t *testing.T) {
-	c, err := loadWithVault(t, "[vault]\nbackend = \"local\"\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !c.LocalVault() {
-		t.Fatalf("vault %+v", c.Vault)
+	if _, err := loadWithVault(t, "[vault]\n"); err != nil {
+		t.Fatalf("an empty [vault]: %v", err)
 	}
 }
 
-func TestVaultInvalid(t *testing.T) {
+func TestVaultRefused(t *testing.T) {
 	for name, tt := range map[string]struct{ section, want string }{
-		"unknown backend":       {"[vault]\nbackend = \"bitwarden\"\n" + examplePassbolt, `vault.backend must be "passbolt" or "local"`},
-		"local with gate key":   {"[vault]\nbackend = \"local\"\ncredential = \"vault-gate\"\n", "vault.credential is no longer used"},
-		"local with passbolt":   {"[vault]\nbackend = \"local\"\n" + examplePassbolt, "[passbolt] is set but vault.backend"},
-		"passbolt with key":     {"[vault]\ncredential = \"vault-gate\"\n" + examplePassbolt, "vault.credential is no longer used"},
-		"passbolt without sect": {"[vault]\nbackend = \"passbolt\"\n", "passbolt.url"},
-		"unknown key":           {"[vault]\nbackend = \"local\"\nfolder_id = \"x\"\n", "unknown keys"},
+		"backend local":        {"[vault]\nbackend = \"local\"\n", "vault.backend is no longer used"},
+		"backend passbolt":     {"[vault]\nbackend = \"passbolt\"\n" + examplePassbolt, "vault.backend is no longer used"},
+		"gate key":             {"[vault]\ncredential = \"vault-gate\"\n", "vault.credential is no longer used"},
+		"sealed passbolt key":  {strings.Replace(examplePassbolt, "[passbolt]\n", "[passbolt]\ncredential = \"passbolt-gate\"\n", 1), "passbolt.credential is no longer used"},
+		"passbolt without url": {"[passbolt]\nfolder_id = \"00000000-0000-0000-0000-000000000001\"\n", "passbolt.url"},
+		"passbolt plain http":  {strings.Replace(examplePassbolt, "https:", "http:", 1), "passbolt.url"},
+		"passbolt no folder":   {"[passbolt]\nurl = \"https://passbolt.example.net\"\n", "passbolt.folder_id"},
+		"unknown key":          {"[vault]\nfolder_id = \"x\"\n", "unknown keys"},
 	} {
 		_, err := loadWithVault(t, tt.section)
 		if err == nil || !strings.Contains(err.Error(), tt.want) {

@@ -155,32 +155,30 @@ type Entra struct {
 	// No client secret: the UI sign-in is a public client (PKCE).
 }
 
+// Passbolt is the optional Passbolt folder the gate loads credentials from,
+// in addition to its own store (0006 §5.5). The account's key is a record of
+// that store (agent-gate secrets passbolt-key), not part of the
+// configuration.
 type Passbolt struct {
-	URL        string `toml:"url"`
-	Credential string `toml:"credential"` // systemd-creds name of the sealed key of the gate's account
-	FolderID   string `toml:"folder_id"`
-}
-
-// Vault chooses where the gate's secrets are kept.
-type Vault struct {
-	// Backend is "passbolt" (default: the gate's Passbolt account, [passbolt],
-	// activation with an OTP) or "local" (the gate's own encrypted store in
-	// state_dir, activation with a passkey – internal/vault/local).
-	Backend string `toml:"backend"`
-	// Credential was the systemd-creds name of the sealed gate key of the
-	// local store. Since 0006 the store opens with a person's passkey alone;
-	// the key is still parsed only to refuse it with a clear message.
+	URL      string `toml:"url"`
+	FolderID string `toml:"folder_id"`
+	// Credential was the systemd-creds name of the sealed Passbolt key; it is
+	// still parsed only to refuse it with a clear message.
 	Credential string `toml:"credential"`
 }
 
-// Vault backends.
-const (
-	VaultPassbolt = "passbolt"
-	VaultLocal    = "local"
-)
+// Vault was the choice of where the gate's secrets are kept (0004). Since
+// 0006 the gate always keeps them in its own store, opened with a passkey;
+// both keys are still parsed only to refuse them with a clear message.
+type Vault struct {
+	Backend    string `toml:"backend"`
+	Credential string `toml:"credential"`
+}
 
-// LocalVault reports whether the gate keeps its secrets in its own store.
-func (c *Config) LocalVault() bool { return c.Vault.Backend == VaultLocal }
+// PassboltEnabled reports whether the gate also loads credentials from a
+// Passbolt folder ([passbolt] is set): then an activation is the passkey
+// followed by an OTP of the gate's Passbolt account.
+func (c *Config) PassboltEnabled() bool { return c.Passbolt.URL != "" || c.Passbolt.FolderID != "" }
 
 type Unlock struct {
 	DefaultTTL Duration `toml:"default_ttl"`
@@ -723,38 +721,30 @@ func (c *Config) Validate() error {
 		add("entra.mcp_client_ids is required: the client ID(s) of the MCP client application(s) allowed to call the gate (e.g. the Claude client registration)")
 	}
 
-	// vault: where the secrets are kept. Passbolt unless said otherwise, so
-	// a configuration from before [vault] existed means what it meant.
-	if c.Vault.Backend == "" {
-		c.Vault.Backend = VaultPassbolt
+	// Secrets (0006 §5.5): the gate's own store is always there and opens
+	// with a person's passkey, so the gate must be a valid WebAuthn relying
+	// party. Passbolt is an optional additional source behind it.
+	if c.Vault.Backend != "" {
+		add("vault.backend is no longer used: the gate always keeps its secrets in its own store, unlocked with a passkey; [passbolt], if set, is an additional source behind the passkey – remove it")
 	}
 	if c.Vault.Credential != "" {
-		add("vault.credential is no longer used: the local store opens with a person's passkey alone (no sealed gate key), and the Passbolt key is passbolt.credential – remove it")
+		add("vault.credential is no longer used: the gate's store opens with a person's passkey alone (no sealed gate key) – remove it")
 	}
-	switch c.Vault.Backend {
-	case VaultPassbolt:
+	if urlOK == nil {
+		if err := c.PasskeyConfig().Validate(); err != nil {
+			add("the gate is unlocked with a passkey: %v", err)
+		}
+	}
+	if c.Passbolt.Credential != "" {
+		add("passbolt.credential is no longer used: the Passbolt account key is a record of the gate's secret store (agent-gate secrets passbolt-key), nothing is sealed – remove it")
+	}
+	if c.PassboltEnabled() {
 		if u, err := url.Parse(c.Passbolt.URL); err != nil || u.Scheme != "https" || u.Host == "" {
 			add("passbolt.url must be an https URL, got %q", c.Passbolt.URL)
-		}
-		if !reName.MatchString(c.Passbolt.Credential) {
-			add("passbolt.credential: invalid name %q", c.Passbolt.Credential)
 		}
 		if !reFolder.MatchString(c.Passbolt.FolderID) {
 			add("passbolt.folder_id is required (the folder's ID)")
 		}
-	case VaultLocal:
-		if c.Passbolt != (Passbolt{}) {
-			add("[passbolt] is set but vault.backend is \"local\": remove the section (the gate would not use it)")
-		}
-		// The store is opened with a passkey, so the gate must be a valid
-		// WebAuthn relying party.
-		if urlOK == nil {
-			if err := c.PasskeyConfig().Validate(); err != nil {
-				add("vault.backend \"local\" unlocks with a passkey: %v", err)
-			}
-		}
-	default:
-		add("vault.backend must be %q or %q, got %q", VaultPassbolt, VaultLocal, c.Vault.Backend)
 	}
 
 	// unlock

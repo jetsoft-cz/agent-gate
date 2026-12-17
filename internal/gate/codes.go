@@ -56,7 +56,7 @@ var Codes = []CodeInfo{
 	{Code: CodeLocked, Agent: true, Refusal: true,
 		Meaning: "The human's activation for this target is not live (never activated, expired or locked).",
 		Retry:   "Yes, after the human has activated.",
-		Action:  "Ask the human to activate their access in the agent-gate UI (they unlock it there themselves – with a one-time code from their Passbolt or with their passkey, as the gate is set up) and to tell you when it is done. Never ask them for the OTP or any other secret.",
+		Action:  "Ask the human to activate their access in the agent-gate UI (they unlock it there themselves – with their passkey, and a one-time code from their Passbolt where the gate also uses Passbolt) and to tell you when it is done. Never ask them for the OTP or any other secret.",
 		Topic:   "overview"},
 	{Code: CodeDenied, Agent: true, Refusal: true,
 		Meaning: "The gate's policy refused the request: it is not a read this target allows, or an approved step was refused by policy just before it ran.",

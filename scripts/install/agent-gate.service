@@ -8,8 +8,6 @@ Wants=network-online.target
 User=agent-gate
 Group=agent-gate
 ExecStart=/usr/local/bin/agent-gate serve --config /etc/agent-gate/agent-gate.toml
-# the name matches [passbolt] credential
-LoadCredentialEncrypted=passbolt-gate:/etc/credstore.encrypted/passbolt-gate
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_IPC_LOCK
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_IPC_LOCK
 LimitMEMLOCK=infinity

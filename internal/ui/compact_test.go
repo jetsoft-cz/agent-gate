@@ -361,7 +361,7 @@ func TestDashboardEvents(t *testing.T) {
 	e.Activate(t, principalOf(bob))
 	e.events.Record(audit.Event{Type: audit.TypeDenied, Principal: bob.OID, PrincipalName: "Bob", Code: "bob_only"})
 	b := e.signedIn(t, alice)
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	e.events.Record(audit.Event{Type: audit.TypeWarning, Principal: alice.OID, PrincipalName: "Alice", Code: "alice_only"})
 	own := func(who string, page string) {
 		t.Helper()
@@ -582,7 +582,7 @@ func TestAccessCardStates(t *testing.T) {
 	card := page[strings.Index(page, `<section class="card access`):]
 	card = card[:strings.Index(card, "</section>")]
 	for _, want := range []string{`class="card access access-off"`, `<div class="unlock-panel">`, `inputmode="numeric" autocomplete="one-time-code"`, `<select id="ttl" name="ttl">`,
-		`<button class="btn-primary btn-unlock" name="open" value="all"`, "UNLOCK ALL</button>", `name="open" value="none"`, ">UNLOCK</button>", `data-unlock-dialog hidden`, `id="otp-help"`, "not active", `<details class="extend"><summary class="disclosure">`, ">api<"} {
+		`<button type="button" class="btn-primary btn-unlock" data-passkey-unlock`, `data-open="all"`, "UNLOCK ALL</button>", `data-open="none"`, ">UNLOCK</button>", `data-otp-step hidden`, `data-unlock-dialog hidden`, `id="otp-help"`, "not active", `<details class="extend"><summary class="disclosure">`, ">api<"} {
 		if !strings.Contains(card, want) {
 			t.Errorf("locked card lacks %q", want)
 		}
@@ -590,7 +590,7 @@ func TestAccessCardStates(t *testing.T) {
 	if strings.Contains(card, "Lock mine") {
 		t.Error("locked card offers Lock mine")
 	}
-	if r := b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}, "ttl": {"1h"}}); r.StatusCode != http.StatusSeeOther {
+	if r := b.unlock(t, url.Values{"otp": {gatetest.OTP}, "ttl": {"1h"}}); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("activate: %d", r.StatusCode)
 	}
 	_, page = b.get(t, "/")
@@ -602,17 +602,18 @@ func TestAccessCardStates(t *testing.T) {
 		t.Errorf("active line: %s", line)
 	}
 	ext := card[strings.Index(card, `<details class="extend">`):]
-	if !strings.Contains(ext, `<summary class="disclosure">`) || !strings.Contains(ext, "Extend") || !strings.Contains(ext, `action="`+path("/activate")+`"`) ||
+	if !strings.Contains(ext, `<summary class="disclosure">`) || !strings.Contains(ext, "Extend") || !strings.Contains(ext, `action="`+path("/activate/passkey")+`"`) ||
 		!strings.Contains(ext, `name="otp"`) || !strings.Contains(ext, ">api<") || strings.Contains(card, "btn-unlock") {
 		t.Errorf("extend disclosure: %s", ext)
 	}
 	// the form inside the disclosure works end to end
-	m := regexp.MustCompile(`<form class="form-row unlock-form" method="post" action="([^"]+)"><input type="hidden" name="csrf" value="([^"]+)">`).FindStringSubmatch(ext)
+	m := regexp.MustCompile(`<form id="pk-unlock" class="form-row unlock-form" method="post" action="([^"]+)" data-progress="[^"]+"><input type="hidden" name="csrf" value="([^"]+)">`).FindStringSubmatch(ext)
 	if m == nil {
 		t.Fatal("no form in the disclosure")
 	}
 	before := e.Source.Logins()
-	resp := b.post(t, strings.TrimPrefix(m[1], Prefix), url.Values{"csrf": {m[2]}, "otp": {gatetest.OTP}, "ttl": {"2h"}})
+	b.do(t, "POST", "/activate/begin", b.form(), nil)
+	resp := b.post(t, strings.TrimPrefix(m[1], Prefix), url.Values{"csrf": {m[2]}, "otp": {gatetest.OTP}, "ttl": {"2h"}, "response": {"{}"}, "prf": {"seam"}})
 	if resp.StatusCode != http.StatusSeeOther || e.Source.Logins() != before+1 {
 		t.Fatalf("extend: %d", resp.StatusCode)
 	}

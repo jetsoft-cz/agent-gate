@@ -212,7 +212,7 @@ func TestInvalid(t *testing.T) {
 		{"version 1", `version = 2`, `version = 1`, "version = 2 is required"},
 		{"plain passbolt", `url        = "https://passbolt.example.net"`, `url = "http://passbolt.example.net"`, "passbolt.url"},
 		{"no passbolt folder", `folder_id  = "00000000-0000-0000-0000-000000000001"`, ``, "passbolt.folder_id"},
-		{"bad passbolt credential", `credential = "passbolt-gate"`, `credential = "../x"`, "passbolt.credential"},
+		{"sealed passbolt key", `folder_id  = "00000000-0000-0000-0000-000000000001"`, "folder_id = \"00000000-0000-0000-0000-000000000001\"\ncredential = \"passbolt-gate\"", "passbolt.credential is no longer used"},
 		{"bad listen", `listen       = "0.0.0.0:443"`, `listen = "443"`, "server.listen"},
 		{"v1 two listeners", `listen       = "0.0.0.0:443"`, "listen = \"0.0.0.0:443\"\nui_listen = \"0.0.0.0:8443\"", "unknown keys"},
 		{"v1 mcp_url", `listen       = "0.0.0.0:443"`, "listen = \"0.0.0.0:443\"\nmcp_url = \"https://gate.example.net/mcp\"", "unknown keys"},

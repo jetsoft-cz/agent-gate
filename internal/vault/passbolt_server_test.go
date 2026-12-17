@@ -1,116 +1,15 @@
-package vault
+package vault_test
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"strings"
-	"sync"
 	"testing"
 
-	"github.com/ProtonMail/gopenpgp/v3/crypto"
+	"github.com/jetsoft-cz/agent-gate/internal/vault"
+	"github.com/jetsoft-cz/agent-gate/internal/vault/passbolttest"
 )
-
-// fakePassbolt is just enough of a Passbolt server for the gate's login: the
-// GPGAuth handshake, /users/me.json behind an optional TOTP challenge, the
-// server settings and logout.
-type fakePassbolt struct {
-	key  *crypto.Key
-	mfa  bool   // challenge every session for TOTP
-	totp string // the accepted code
-
-	mu      sync.Mutex
-	logouts int
-}
-
-func newFakePassbolt(t *testing.T, mfa bool) (*fakePassbolt, *httptest.Server) {
-	t.Helper()
-	key, err := crypto.PGP().KeyGeneration().AddUserId("gate", "gate@example.com").New().GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := &fakePassbolt{key: key, mfa: mfa, totp: "123456"}
-	srv := httptest.NewServer(f)
-	t.Cleanup(srv.Close)
-	return f, srv
-}
-
-func (f *fakePassbolt) answer(w http.ResponseWriter, code int, url, msg string, body any) {
-	status := "success"
-	if code != http.StatusOK {
-		status = "error"
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
-		"header": map[string]any{"status": status, "code": code, "url": url, "message": msg},
-		"body":   body,
-	})
-}
-
-func (f *fakePassbolt) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Auth struct {
-			Token string `json:"user_token_result"`
-		} `json:"gpg_auth"`
-		TOTP string `json:"totp"`
-	}
-	json.NewDecoder(r.Body).Decode(&in)
-	signedIn := func() bool { c, err := r.Cookie("passbolt_session"); return err == nil && c.Value == "s" }
-	switch r.URL.Path {
-	case "/auth/login.json":
-		if in.Auth.Token == "" { // stage 1: the encrypted challenge
-			token := "gpgauthv1.3.0|36|" + "00000000-0000-4000-8000-000000000000" + "|gpgauthv1.3.0"
-			enc, _ := crypto.PGP().Encryption().Recipient(f.key).New()
-			msg, _ := enc.Encrypt([]byte(token))
-			armored, _ := msg.Armor()
-			w.Header().Set("X-GPGAuth-User-Auth-Token", url.QueryEscape(armored))
-			f.answer(w, http.StatusForbidden, r.URL.Path, "The authentication failed.", nil)
-			return
-		}
-		http.SetCookie(w, &http.Cookie{Name: "passbolt_session", Value: "s"})
-		f.answer(w, http.StatusOK, r.URL.Path, "", nil)
-	case "/mfa/verify/totp.json":
-		if !signedIn() || in.TOTP != f.totp {
-			f.answer(w, http.StatusBadRequest, r.URL.Path, "The OTP is not valid.", nil)
-			return
-		}
-		http.SetCookie(w, &http.Cookie{Name: "passbolt_mfa", Value: "m"})
-		f.answer(w, http.StatusOK, r.URL.Path, "", nil)
-	case "/users/me.json", "/settings.json":
-		if !signedIn() {
-			f.answer(w, http.StatusUnauthorized, r.URL.Path, "Authentication is required.", nil)
-			return
-		}
-		if c, err := r.Cookie("passbolt_mfa"); f.mfa && (err != nil || c.Value != "m") {
-			f.answer(w, http.StatusForbidden, "/mfa/verify/error.json", "MFA authentication is required.", nil)
-			return
-		}
-		if r.URL.Path == "/settings.json" {
-			f.answer(w, http.StatusOK, r.URL.Path, "", map[string]any{"passbolt": map[string]any{"plugins": map[string]any{}}})
-			return
-		}
-		f.answer(w, http.StatusOK, r.URL.Path, "", map[string]any{"id": "00000000-0000-4000-8000-000000000001", "username": "gate@example.com"})
-	case "/auth/logout.json":
-		f.mu.Lock()
-		f.logouts++
-		f.mu.Unlock()
-		f.answer(w, http.StatusOK, r.URL.Path, "", nil)
-	default:
-		f.answer(w, http.StatusNotFound, r.URL.Path, "not found", nil)
-	}
-}
-
-func (f *fakePassbolt) sealed(t *testing.T) *SealedKey {
-	t.Helper()
-	armored, err := f.key.Armor()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &SealedKey{PrivateKey: armored, Passphrase: "unused"}
-}
 
 // Every OTP is checked by Passbolt: a login that gets no MFA challenge is
 // refused as a configuration error, not as a wrong OTP, and its session is
@@ -118,26 +17,143 @@ func (f *fakePassbolt) sealed(t *testing.T) *SealedKey {
 func TestPassboltLoginNeedsMFAChallenge(t *testing.T) {
 	ctx := context.Background()
 
-	f, srv := newFakePassbolt(t, true)
-	if user, err := Verify(ctx, srv.URL, f.sealed(t), "123456"); err != nil || user != "gate@example.com" {
-		t.Fatalf("with MFA, right OTP: %q %v", user, err)
+	f := passbolttest.New(t, true)
+	p := &vault.Passbolt{URL: f.URL, FolderID: passbolttest.FolderID}
+	if _, err := p.FetchResources(ctx, f.AccountKey(t), passbolttest.TOTP); err != nil {
+		t.Fatalf("with MFA, right OTP: %v", err)
 	}
-	if _, err := Verify(ctx, srv.URL, f.sealed(t), "654321"); !errors.Is(err, ErrOTP) {
+	if _, err := p.FetchResources(ctx, f.AccountKey(t), "654321"); !errors.Is(err, vault.ErrOTP) {
 		t.Fatalf("with MFA, wrong OTP: %v", err)
 	}
+	if _, err := p.FetchResources(ctx, f.AccountKey(t), "12"); !errors.Is(err, vault.ErrOTPFormat) {
+		t.Fatalf("malformed OTP: %v", err)
+	}
+	if _, _, logouts := f.Counts(); logouts != 1 {
+		t.Fatalf("logouts %d, want 1", logouts)
+	}
 
-	f, srv = newFakePassbolt(t, false)
-	_, err := Verify(ctx, srv.URL, f.sealed(t), "654321")
-	if !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrOTP) || !strings.Contains(err.Error(), "no MFA challenge") {
-		t.Fatalf("without MFA: %v", err)
+	f = passbolttest.New(t, false)
+	p = &vault.Passbolt{URL: f.URL, FolderID: passbolttest.FolderID}
+	v, err := p.FetchResources(ctx, f.AccountKey(t), "654321")
+	if !errors.Is(err, vault.ErrUnavailable) || errors.Is(err, vault.ErrOTP) || !strings.Contains(err.Error(), "no MFA challenge") || v != nil {
+		t.Fatalf("without MFA: %v %v", v, err)
 	}
-	p := &Passbolt{URL: srv.URL, Credential: "c", Keys: staticKey{f.sealed(t)}}
-	if v, err := p.Fetch(ctx, "000000"); !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrOTP) || v != nil {
-		t.Fatalf("fetch without MFA: %v %v", v, err)
+	if _, _, logouts := f.Counts(); logouts != 1 {
+		t.Fatalf("logouts %d, want 1", logouts)
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.logouts != 2 {
-		t.Fatalf("logouts %d, want 2", f.logouts)
+
+	// A key that does not open is the account key's problem, not Passbolt's
+	// and not the OTP's.
+	bad := f.AccountKey(t)
+	bad.PrivateKey = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nnot a key\n-----END PGP PRIVATE KEY BLOCK-----"
+	if _, err := p.FetchResources(ctx, bad, passbolttest.TOTP); !errors.Is(err, vault.ErrAccountKey) || errors.Is(err, vault.ErrOTP) {
+		t.Fatalf("unusable key: %v", err)
+	}
+}
+
+// storeRecords is what a passkey opened in the gate's store: a local
+// credential and, unless without, the Passbolt account key.
+func storeRecords(t *testing.T, f *passbolttest.Server, local ...string) (map[string]vault.Resource, [][]byte) {
+	t.Helper()
+	recs := map[string]vault.Resource{vault.PassboltRecord: {Value: f.AccountKeyJSON(t)}}
+	var vals [][]byte
+	for _, name := range local {
+		v := []byte("LOCAL-" + name)
+		recs[name] = vault.Resource{Value: v, URI: "https://local.example"}
+		vals = append(vals, v)
+	}
+	vals = append(vals, recs[vault.PassboltRecord].Value)
+	return recs, vals
+}
+
+func wiped(vals [][]byte) bool {
+	for _, v := range vals {
+		if !bytes.Equal(v, make([]byte, len(v))) {
+			return false
+		}
+	}
+	return true
+}
+
+// Merge takes the account key out of the store's records, loads the folder
+// and serves both sources together; the account key is never among the
+// results, and its bytes are wiped.
+func TestPassboltMerge(t *testing.T) {
+	ctx := context.Background()
+	f := passbolttest.New(t, true)
+	f.SetResources(
+		passbolttest.Resource{Name: "token:pb", Secret: "PB-TOKEN", URI: "https://pb.example", Username: "svc", Description: "x\nagent-gate:read-only"},
+		passbolttest.Resource{Name: "wg:humans", Secret: "not ours"},
+	)
+	p := &vault.Passbolt{URL: f.URL, FolderID: passbolttest.FolderID}
+	recs, vals := storeRecords(t, f, "token:api")
+	key := vals[len(vals)-1]
+	out, err := p.Merge(ctx, recs, passbolttest.TOTP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := out[vault.PassboltRecord]; ok {
+		t.Fatal("the account key is among the records")
+	}
+	if !wiped([][]byte{key}) {
+		t.Fatal("the account key's bytes were not wiped")
+	}
+	if string(out["token:api"].Value) != "LOCAL-token:api" || string(out["token:pb"].Value) != "PB-TOKEN" {
+		t.Fatalf("records %v", out)
+	}
+	if m := vault.MetaOf(out["token:pb"]); m.URI != "https://pb.example" || m.Username != "svc" || !m.ReadOnly {
+		t.Fatalf("Passbolt binding %+v", m)
+	}
+	if m := vault.MetaOf(out["token:api"]); m.URI != "https://local.example" {
+		t.Fatalf("local binding %+v", m)
+	}
+}
+
+// Every way Merge fails leaves nothing: the store's records (and the
+// account key) are wiped, and nothing is returned.
+func TestPassboltMergeFailures(t *testing.T) {
+	ctx := context.Background()
+	f := passbolttest.New(t, true)
+	f.SetResources(passbolttest.Resource{Name: "token:api", Secret: "PB"}, passbolttest.Resource{Name: "ssh:box", Secret: "PB"})
+	p := &vault.Passbolt{URL: f.URL, FolderID: passbolttest.FolderID}
+
+	// a name in both sources: refused, naming it
+	recs, vals := storeRecords(t, f, "token:api", "token:other")
+	out, err := p.Merge(ctx, recs, passbolttest.TOTP)
+	if !errors.Is(err, vault.ErrClash) || !strings.Contains(err.Error(), "token:api") || strings.Contains(err.Error(), "token:other") || out != nil || !wiped(vals) {
+		t.Fatalf("clash: %v %v", out, err)
+	}
+
+	// a wrong OTP
+	f.SetResources(passbolttest.Resource{Name: "ssh:box", Secret: "PB"})
+	recs, vals = storeRecords(t, f, "token:api")
+	if out, err := p.Merge(ctx, recs, "654321"); !errors.Is(err, vault.ErrOTP) || out != nil || !wiped(vals) {
+		t.Fatalf("wrong OTP: %v %v", out, err)
+	}
+
+	// no account key in the store: Passbolt is not asked
+	logins, verifies, _ := f.Counts()
+	recs, vals = storeRecords(t, f, "token:api")
+	delete(recs, vault.PassboltRecord)
+	if out, err := p.Merge(ctx, recs, passbolttest.TOTP); !errors.Is(err, vault.ErrAccountKey) || out != nil || !wiped(vals[:1]) {
+		t.Fatalf("no account key: %v %v", out, err)
+	}
+	// a malformed account key
+	recs, vals = storeRecords(t, f, "token:api")
+	recs[vault.PassboltRecord] = vault.Resource{Value: []byte(`{"private_key":"x"}`)}
+	if out, err := p.Merge(ctx, recs, passbolttest.TOTP); !errors.Is(err, vault.ErrAccountKey) || out != nil || !wiped(vals[:1]) {
+		t.Fatalf("malformed account key: %v %v", out, err)
+	}
+	if l, v, _ := f.Counts(); l != logins || v != verifies {
+		t.Fatal("Passbolt was asked without an account key")
+	}
+}
+
+func TestDropAccountKey(t *testing.T) {
+	f := passbolttest.New(t, true)
+	recs, vals := storeRecords(t, f, "token:api")
+	vault.DropAccountKey(recs)
+	if _, ok := recs[vault.PassboltRecord]; ok || !wiped(vals[1:]) || len(recs) != 1 {
+		t.Fatalf("%v", recs)
 	}
 }

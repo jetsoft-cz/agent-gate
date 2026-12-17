@@ -72,7 +72,7 @@ func TestLinksUnderPrefix(t *testing.T) {
 	b := e.signedIn(t, alice)
 	_, body = b.get(t, "/")
 	check("dashboard", body)
-	for _, p := range []string{"/activate", "/lock", "/rw/" + r.ID + "/reject", "/logout"} {
+	for _, p := range []string{"/activate/passkey", "/lock", "/rw/" + r.ID + "/reject", "/logout"} {
 		if loc := b.action(t, p, nil).Header.Get("Location"); !strings.HasPrefix(loc, Prefix+"/") {
 			t.Errorf("%s redirects to %q", p, loc)
 		}

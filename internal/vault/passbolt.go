@@ -6,61 +6,59 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/passbolt/go-passbolt/api"
 	"github.com/passbolt/go-passbolt/helper"
 )
 
-// SealedKey is the content of the gate's sealed credential: the Passbolt
-// account's armored private key and its passphrase. On the gate VM it exists
-// only encrypted by systemd-creds (vTPM) and is decrypted by systemd into
-// $CREDENTIALS_DIRECTORY when the service starts.
-type SealedKey struct {
+// Passbolt as a source of records behind the passkey (0006 §5.5).
+//
+// The gate's own store (internal/vault/local) is always there and is the
+// only thing a person unlocks: with a passkey. Passbolt, if configured, is
+// an additional source of records: the Passbolt account's armored private
+// key and its passphrase are one record of the store (PassboltRecord), so an
+// activation is the passkey first (it opens the store, and with it the
+// account key), then an OTP of that account: the gate logs in to Passbolt
+// with them, loads the folder and serves the records of both sources
+// together (Merge).
+
+// PassboltRecord is the reserved name of the store record that holds the
+// Passbolt account key (AccountKey as JSON). Its kind is not a credential
+// kind (ValidName is false for it): the vault never loads it as a
+// credential, so it can be neither a target's credential nor a masked value;
+// Merge takes it out of the records before anything else sees them.
+const PassboltRecord = string(KindPassbolt) + ":account"
+
+// KindPassbolt is the kind of PassboltRecord – not a credential kind.
+const KindPassbolt Kind = "passbolt"
+
+// AccountKey is the content of PassboltRecord: the Passbolt account's
+// armored private key and its passphrase.
+type AccountKey struct {
 	PrivateKey string `json:"private_key"`
 	Passphrase string `json:"passphrase"`
 }
 
-// KeyLoader loads the sealed Passbolt key.
-type KeyLoader interface {
-	Load(credential string) (*SealedKey, error)
-}
-
-// CredsDir loads sealed keys from a systemd credentials directory.
-type CredsDir struct {
-	Dir string // usually $CREDENTIALS_DIRECTORY
-}
-
-var reCredName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-
-func (d CredsDir) Load(credential string) (*SealedKey, error) {
-	if !reCredName.MatchString(credential) {
-		return nil, fmt.Errorf("invalid credential name %q", credential)
-	}
-	b, err := os.ReadFile(filepath.Join(d.Dir, credential))
-	if err != nil {
-		return nil, fmt.Errorf("loading sealed Passbolt key: %w", err)
-	}
-	defer Wipe(b)
-	var k SealedKey
+// ParseAccountKey reads the value of PassboltRecord. The caller wipes b.
+func ParseAccountKey(b []byte) (*AccountKey, error) {
+	var k AccountKey
 	if err := json.Unmarshal(b, &k); err != nil {
-		return nil, fmt.Errorf("sealed Passbolt key %q: %w", credential, err)
+		return nil, fmt.Errorf("%w: the record %s is not the JSON of a key and passphrase", ErrAccountKey, PassboltRecord)
 	}
-	if k.PrivateKey == "" || k.Passphrase == "" {
-		return nil, fmt.Errorf("sealed Passbolt key %q: private_key and passphrase are required", credential)
+	if !strings.Contains(k.PrivateKey, "PGP PRIVATE KEY BLOCK") || k.Passphrase == "" {
+		return nil, fmt.Errorf("%w: the record %s needs an armored private key and its passphrase", ErrAccountKey, PassboltRecord)
 	}
 	return &k, nil
 }
 
-// Passbolt is the Source backed by the gate's single Passbolt account.
+// Passbolt is the optional source of records in the gate's Passbolt folder.
 type Passbolt struct {
 	URL        string
-	Credential string // systemd credential holding the sealed key
-	FolderID   string // folder whose resources are loaded
-	Keys       KeyLoader
+	FolderID   string       // folder whose resources are loaded
 	HTTPClient *http.Client // nil = default client with a 30 s timeout
 }
 
@@ -79,6 +77,16 @@ var (
 	// (network, TLS, server error, unexpected response), or the login failed
 	// for a reason other than the OTP.
 	ErrUnavailable = errors.New("Passbolt unavailable")
+)
+
+// Errors of the Passbolt source behind the store; neither involves the OTP.
+var (
+	// ErrAccountKey: PassboltRecord is missing from the store, malformed, or
+	// its key does not open with its passphrase.
+	ErrAccountKey = errors.New("the Passbolt account key in the gate's secret store is missing or unusable")
+	// ErrClash: a credential name is both a record of the store and a
+	// resource of the Passbolt folder.
+	ErrClash = errors.New("credentials are both in the gate's secret store and in the Passbolt folder")
 )
 
 // CheckOTP validates the form of an OTP without contacting anybody.
@@ -100,14 +108,15 @@ var errNoMFA = errors.New("the gate's Passbolt account got no MFA challenge, so 
 // the login's error, verifyErr the error of the MFA verify call (nil if that
 // call succeeded or never happened). Only a 4xx answer of the server to the
 // verify call (except 429, throttling) is a rejected OTP; a malformed OTP stays
-// ErrOTPFormat; everything else is ErrUnavailable. In doubt between "rejected"
-// and "unavailable" for a 4xx, rejected is chosen – counting a non-guess is
-// harmless, not counting a guess is not.
+// ErrOTPFormat and an unusable account key ErrAccountKey; everything else is
+// ErrUnavailable. In doubt between "rejected" and "unavailable" for a 4xx,
+// rejected is chosen – counting a non-guess is harmless, not counting a
+// guess is not.
 func classify(err, verifyErr error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, ErrOTPFormat) {
+	if errors.Is(err, ErrOTPFormat) || errors.Is(err, ErrAccountKey) {
 		return err
 	}
 	var ae *api.APIError
@@ -117,25 +126,86 @@ func classify(err, verifyErr error) error {
 	return fmt.Errorf("%w: %v", ErrUnavailable, err)
 }
 
-// Fetch logs in to Passbolt with the sealed key and the OTP (a fresh login on
-// every call, so the server verifies every OTP), reads all resources in the
-// gate's folder and logs out.
-func (p *Passbolt) Fetch(ctx context.Context, otp string) (map[string][]byte, error) {
-	rs, err := p.FetchResources(ctx, otp)
-	if err != nil {
-		return nil, err
+// DropAccountKey removes PassboltRecord from records and wipes it (a gate
+// without Passbolt has no use for it).
+func DropAccountKey(records map[string]Resource) {
+	if r, ok := records[PassboltRecord]; ok {
+		Wipe(r.Value)
+		delete(records, PassboltRecord)
 	}
-	out := make(map[string][]byte, len(rs))
-	for name, r := range rs {
-		out[name] = r.Value
-	}
-	return out, nil
 }
 
-// FetchResources is Fetch with every resource's URI, username and
-// description (MetaSource).
-func (p *Passbolt) FetchResources(ctx context.Context, otp string) (map[string]Resource, error) {
-	c, err := p.login(ctx, p.Credential, otp)
+// maxClashNames bounds the names an ErrClash lists.
+const maxClashNames = 10
+
+// Merge is the Passbolt source behind the store. records are what the
+// person's passkey opened in the gate's store; Merge takes the account key
+// out of them (PassboltRecord), logs in to Passbolt with it and otp (a fresh
+// login: Passbolt verifies every OTP), loads the folder, logs out and
+// returns the records of both sources in one map.
+//
+// A credential name in both sources is refused (ErrClash, naming them): the
+// two records may say different things about where the credential may go
+// (URI, username, read-only mark), and the gate does not guess which one an
+// administrator meant.
+//
+// records is consumed: on success its values are in the result, on any
+// error every value of records and of the folder is wiped, so a failed
+// activation leaves nothing behind. The account key's bytes are wiped as
+// soon as they are parsed; the Passbolt client keeps its own copies as Go
+// strings (see the package's limitation).
+func (p *Passbolt) Merge(ctx context.Context, records map[string]Resource, otp string) (map[string]Resource, error) {
+	rec, ok := records[PassboltRecord]
+	delete(records, PassboltRecord)
+	if !ok {
+		wipeResources(records)
+		return nil, fmt.Errorf("%w: there is no record %s", ErrAccountKey, PassboltRecord)
+	}
+	key, err := ParseAccountKey(rec.Value)
+	Wipe(rec.Value)
+	if err != nil {
+		wipeResources(records)
+		return nil, err
+	}
+	folder, err := p.FetchResources(ctx, key, otp)
+	if err != nil {
+		wipeResources(records)
+		return nil, err
+	}
+	var clash []string
+	for name := range folder {
+		if _, dup := records[name]; dup && ValidName(name) {
+			clash = append(clash, name)
+		}
+	}
+	if len(clash) > 0 {
+		wipeResources(records)
+		wipeResources(folder)
+		slices.Sort(clash)
+		more := ""
+		if len(clash) > maxClashNames {
+			more = fmt.Sprintf(" and %d more", len(clash)-maxClashNames)
+			clash = clash[:maxClashNames]
+		}
+		return nil, fmt.Errorf("%w: %s%s", ErrClash, strings.Join(clash, ", "), more)
+	}
+	for name, r := range folder {
+		if _, dup := records[name]; dup {
+			Wipe(r.Value) // not a credential kind (ValidName above): the store's record stays, unused
+			continue
+		}
+		records[name] = r
+	}
+	return records, nil
+}
+
+// FetchResources logs in to Passbolt with the account key and the OTP (a
+// fresh login on every call, so the server verifies every OTP), reads every
+// resource in the gate's folder with its URI, username and description, and
+// logs out.
+func (p *Passbolt) FetchResources(ctx context.Context, key *AccountKey, otp string) (map[string]Resource, error) {
+	Report(ctx, StageLogin, 0, 0)
+	c, err := p.login(ctx, key, otp)
 	if err != nil {
 		return nil, err
 	}
@@ -157,9 +227,11 @@ func (p *Passbolt) FetchResources(ctx context.Context, otp string) (map[string]R
 		Report(ctx, StageFetch, i, len(resources))
 		name, username, uri, password, description, err := p.decrypt(ctx, c, r, types)
 		if err != nil {
+			wipeResources(out)
 			return nil, fmt.Errorf("reading Passbolt resource %s: %w", r.ID, err)
 		}
 		if _, dup := out[name]; dup {
+			wipeResources(out)
 			return nil, fmt.Errorf("duplicate Passbolt resource name %q in folder", name)
 		}
 		out[name] = Resource{Value: []byte(password), URI: uri, Username: username, Description: description}
@@ -196,41 +268,20 @@ func (p *Passbolt) decrypt(ctx context.Context, c *api.Client, r api.Resource, t
 	return name, username, uri, password, description, err
 }
 
-// Verify checks that a key, passphrase and OTP can log in, and returns the
-// account's username. Used by `agent-gate enroll`.
-func Verify(ctx context.Context, url string, key *SealedKey, otp string) (string, error) {
-	p := &Passbolt{URL: url, Keys: staticKey{key}}
-	c, err := p.login(ctx, "enroll", otp)
-	if err != nil {
-		return "", err
-	}
-	defer c.Logout(context.WithoutCancel(ctx)) //nolint:errcheck
-	me, err := c.GetMe(ctx)
-	if err != nil {
-		return "", err
-	}
-	return me.Username, nil
-}
-
-type staticKey struct{ k *SealedKey }
-
-func (s staticKey) Load(string) (*SealedKey, error) { return s.k, nil }
-
-// login returns a logged-in client; its error is ErrOTPFormat, ErrOTP or
-// ErrUnavailable (see classify).
-func (p *Passbolt) login(ctx context.Context, credential, otp string) (*api.Client, error) {
+// login returns a logged-in client; its error is ErrOTPFormat, ErrOTP,
+// ErrAccountKey or ErrUnavailable (see classify).
+func (p *Passbolt) login(ctx context.Context, key *AccountKey, otp string) (*api.Client, error) {
 	if err := CheckOTP(otp); err != nil {
 		return nil, err
 	}
 	var verifyErr error
-	c, err := p.dial(ctx, credential, otp, &verifyErr)
+	c, err := p.dial(ctx, key, otp, &verifyErr)
 	return c, classify(err, verifyErr)
 }
 
-func (p *Passbolt) dial(ctx context.Context, credential, otp string, verifyErr *error) (*api.Client, error) {
-	key, err := p.Keys.Load(credential)
-	if err != nil {
-		return nil, err
+func (p *Passbolt) dial(ctx context.Context, key *AccountKey, otp string, verifyErr *error) (*api.Client, error) {
+	if key == nil {
+		return nil, fmt.Errorf("%w: no key", ErrAccountKey)
 	}
 	hc := p.HTTPClient
 	if hc == nil {
@@ -238,7 +289,7 @@ func (p *Passbolt) dial(ctx context.Context, credential, otp string, verifyErr *
 	}
 	c, err := api.NewClient(hc, "agent-gate", p.URL, key.PrivateKey, key.Passphrase)
 	if err != nil {
-		return nil, fmt.Errorf("creating Passbolt client: %w", err)
+		return nil, fmt.Errorf("%w: creating the Passbolt client: %v", ErrAccountKey, err)
 	}
 
 	// The OTP from the UI is submitted exactly once; a rejection goes back to
@@ -279,4 +330,10 @@ func (p *Passbolt) dial(ctx context.Context, credential, otp string, verifyErr *
 		return nil, errNoMFA
 	}
 	return c, nil
+}
+
+func wipeResources(m map[string]Resource) {
+	for _, r := range m {
+		Wipe(r.Value)
+	}
 }

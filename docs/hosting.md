@@ -1,7 +1,7 @@
 # Running agent-gate as a container
 
 Step 2 of [enhancements/0006](enhancements/0006-hosted-gate-and-runners.md): the gate as a container behind a platform or
-reverse proxy that ends TLS, with the gate's own secret store (`[vault] backend = "local"`, passkeys, nothing sealed).
+reverse proxy that ends TLS, with the gate's own secret store (passkeys, nothing sealed; Passbolt optional behind the passkey).
 Targets and everything else still come from the TOML file; moving them into the UI is a later step. The VM variant
 ([deploy.md](deploy.md)) is unchanged and still works.
 
@@ -15,7 +15,7 @@ or run on Docker, and not tried on a real App Service**. Treat the App Service s
 |---|---|---|
 | public URL | `AGENT_GATE_URL=https://gate.example.com` | https, host, optional port. Passkeys bind to this host name (see §4) |
 | Entra | `AGENT_GATE_ENTRA_TENANT_ID`, `AGENT_GATE_ENTRA_CLIENT_ID`, `AGENT_GATE_MCP_CLIENT_IDS` (comma-separated) | as [deploy.md](deploy.md) §2 |
-| configuration file | `AGENT_GATE_CONFIG` (default `/etc/agent-gate/agent-gate.toml`) | still required in this step: `version = 2`, `[vault] backend = "local"`, targets, `[unlock]`, ... |
+| configuration file | `AGENT_GATE_CONFIG` (default `/etc/agent-gate/agent-gate.toml`) | still required in this step: `version = 2`, targets, `[unlock]`, `[passbolt]` if used, ... |
 | proxies in front | `AGENT_GATE_TRUSTED_PROXY_HOPS=1` | see §3; default 0 |
 | listen / dirs / TLS | `AGENT_GATE_LISTEN`, `AGENT_GATE_STATE_DIR`, `AGENT_GATE_AUDIT_DIR`, `AGENT_GATE_TLS` | the image sets `0.0.0.0:8080`, `/data/state`, `/data/audit`, `off` |
 
@@ -116,5 +116,6 @@ attributes everybody to the front proxy's address.
 ## 5. What this step does not cover
 
 Targets, allowlists, rw filters and sources are still read from the TOML file; the first administrator's passkey creates the
-store through the UI as before (0006 step 1); runners for private networks are step 4; Passbolt as a backend in the
-container needs the sealed key (`CREDENTIALS_DIRECTORY`) and is therefore not a hosted option before 0006 step 5.
+store through the UI as before (0006 step 1); runners for private networks are step 4. Passbolt works in the container
+as well since 0006 §5.5: its account key is a record of the gate's secret store (`agent-gate secrets passbolt-key`,
+run in the container against the state volume), nothing is sealed, and UNLOCK takes the passkey and then the OTP.

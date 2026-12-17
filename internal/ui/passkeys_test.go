@@ -184,7 +184,7 @@ func TestPasskeyApprovalInUI(t *testing.T) {
 	r := e.request(t, alice, "api", "x")
 
 	// no passkey yet: no approve button at all, a link to register
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	_, page := b.get(t, "/rw/"+r.ID)
 	if strings.Contains(page, "Approve and run") || strings.Contains(page, "Approve with passkey") ||
 		!strings.Contains(page, "none registered") || !strings.Contains(page, `href="/admin/passkeys">Add a passkey`) {
@@ -265,7 +265,7 @@ func TestPasskeyRoutesRefuse(t *testing.T) {
 	e := pkSetup(t, true)
 	a := passkeytest.New(t, false)
 	b := e.signedIn(t, alice)
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	b.registerPasskey(t, alice, a, "Key")
 	r := e.request(t, alice, "api", "x")
 	begin, finish := "/rw/"+r.ID+"/approve/begin", "/rw/"+r.ID+"/approve"
@@ -322,7 +322,7 @@ func TestPasskeyLogoutClearsCeremony(t *testing.T) {
 	e := pkSetup(t, true)
 	a := passkeytest.New(t, false)
 	b := e.signedIn(t, alice)
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	b.registerPasskey(t, alice, a, "Key")
 	r := e.request(t, alice, "api", "x")
 	b.beginApproval(t, r.ID)
@@ -567,7 +567,7 @@ func TestStaticScriptsAndCSP(t *testing.T) {
 	// every page: scripts only by src, no inline handlers
 	a := passkeytest.New(t, false)
 	al := e.signedIn(t, alice)
-	al.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	al.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	al.registerPasskey(t, alice, a, "Key")
 	r := e.request(t, alice, "api", "x")
 	if code, _, _ := al.stepUp(t, alice); code != 200 {
