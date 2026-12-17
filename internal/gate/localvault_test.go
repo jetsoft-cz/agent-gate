@@ -40,15 +40,7 @@ func newLocalVaultEnv(t *testing.T) *lvEnv {
 	if e.recovery, err = local.ParseRecoveryKey(res.RecoveryKey); err != nil {
 		t.Fatal(err)
 	}
-	info, err := e.store.Info()
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := local.Seal(info.StoreKey, []local.Plain{{Name: "token:api", Secret: []byte("SECRET-TOKEN"), URI: e.g.conf().Targets["api"].BaseURL, Description: config.ReadOnlyMarker}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := e.store.Import(b, time.Now()); err != nil {
+	if _, err := e.store.Put(local.Entry{Name: "token:api", Secret: []byte("SECRET-TOKEN"), URI: e.g.conf().Targets["api"].BaseURL, Description: config.ReadOnlyMarker}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	return e
@@ -323,10 +315,10 @@ func TestLocalVaultGrantAndRemove(t *testing.T) {
 	if va := e.g.VaultAccess(erin); len(va.Passkeys) != 1 || !va.CanUnlock {
 		t.Fatalf("after removing one passkey: %+v", va)
 	}
-	if _, err := e.g.RemoveVaultPerson(ctx, erin, erin.OID); code(err) != CodeForbidden {
+	if _, err := e.g.RemoveVaultPerson(ctx, erin, erin.OID, false); code(err) != CodeForbidden {
 		t.Fatalf("member removing a person: %v", err)
 	}
-	if n, err := e.g.RemoveVaultPerson(ctx, boss, erin.OID); err != nil || n != 1 {
+	if n, err := e.g.RemoveVaultPerson(ctx, boss, erin.OID, false); err != nil || n != 1 {
 		t.Fatalf("remove person: %d %v", n, err)
 	}
 	if e.active(t, erin) {
@@ -485,5 +477,25 @@ func TestLocalVaultCreationRace(t *testing.T) {
 	}
 	if _, err := e.unlock(t, root, a1); err != nil {
 		t.Fatalf("the slower administrator's passkey does not open the store: %v", err)
+	}
+}
+
+// Removing the last person who holds the store needs the confirmation that
+// the recovery key is at hand (offline recovery is then the only way back).
+func TestLocalVaultRemoveLastHolder(t *testing.T) {
+	e := newLocalVaultEnv(t)
+	ctx := context.Background()
+	people, err := e.g.VaultPeople(root)
+	if err != nil || len(people) != 1 || !people[0].LastHolder {
+		t.Fatalf("people: %+v %v", people, err)
+	}
+	if _, err := e.g.RemoveVaultPerson(ctx, root, root.OID, false); code(err) != CodeConflict || !strings.Contains(err.Error(), "recovery key") {
+		t.Fatalf("removing the last holder: %v", err)
+	}
+	if info, _ := e.store.Info(); !info.Person(root.OID).Granted() {
+		t.Fatal("removed anyway")
+	}
+	if n, err := e.g.RemoveVaultPerson(ctx, root, root.OID, true); err != nil || n != 1 {
+		t.Fatalf("with the recovery key at hand: %d %v", n, err)
 	}
 }

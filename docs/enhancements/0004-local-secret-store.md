@@ -12,6 +12,12 @@ PRF verified by the PoC (§7); **implemented** as described in §9 (what was bui
 > passkey enrolment, which shows the recovery key once, and recovery is `agent-gate recover`, offline on a copy of
 > `secrets.json` (`secrets init`, `secrets grant`, `secrets gate-key` and `secrets recovery-key` are removed). The
 > rest of this document is kept as it was written.
+>
+> **Changed again (2026-12-17) by [0006](0006-hosted-gate-and-runners.md) §13:** the rest of the `secrets` CLI
+> (`add`, `seal`, `import`, `list`, `remove`, `revoke`, `passbolt-key`) and the sealed bundle are gone too. Secrets
+> are entered, generated and removed on *Settings → Secrets*, each change confirmed with a passkey that holds the
+> store; a record's binding (name, kind, username, URI, description) is the associated data of its encryption (store
+> file version 3; versions 1 and 2 are refused). Taking the store from a person is *Remove* on the passkeys page.
 
 ## 1. Why
 

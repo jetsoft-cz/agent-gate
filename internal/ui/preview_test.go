@@ -192,6 +192,10 @@ func previewLinks() []previewLink {
 	for _, id := range fixtureRequestIDs {
 		l = append(l, previewLink{"Request " + id + " (after signing in)", path("/rw/" + id)})
 	}
+	l = append(l, previewLink{"Admin: Settings → Secrets (after signing in as admin)", path("/settings/secrets")},
+		previewLink{"Admin: add a secret", path("/settings/secrets/new?op=put")},
+		previewLink{"Admin: generate an SSH key", path("/settings/secrets/new?op=generate-ssh")},
+		previewLink{"Admin: a prepared change of a secret", path("/settings/secrets/change/" + fixSecretChangeID)})
 	return append(l, previewLink{"A 404 page", path("/rw/0123456789abcdef01234567")})
 }
 

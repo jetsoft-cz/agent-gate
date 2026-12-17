@@ -1,75 +1,79 @@
 # Credential records
 
-How a credential the gate uses is stored: the record's name, which field holds what, and the metadata the gate
-reads. The gate always has its own secret store, unlocked with a passkey; with `[passbolt]` in the configuration it
-also loads the resources of one Passbolt folder in the same unlock (0006 §5.5). Both sources use the same names and
-fields: in the store a record is added with `agent-gate secrets add --name <kind>:<name> [--username …] [--uri …]
-[--description …]` (the secret field is the secret asked for); in Passbolt it is a resource of the gate's folder
-(the secret field is the password). "The gate's folder" below means either.
+How the credentials the gate uses are entered and what a record holds. The gate keeps them in its own secret
+store, unlocked with a passkey; with `[passbolt]` it also loads the resources of one Passbolt folder in the same
+unlock (0006 §5.5). Both sources use the same names and fields.
 
-The config refers to a record by `credential = "<name>"` only; the record's kind prefix comes from how it is used.
+## Entering a record
+
+**Settings → Secrets** (administrators only). Every change is reviewed and confirmed with a passkey that holds the
+store, and audited – name, binding and public fingerprints, never the secret.
+
+- **Add a secret** – name, username, URI, description, the read-only mark, optionally a pinned TLS certificate, and
+  the secret. The secret is sent once, sealed to the store at once and never shown again (not on the page, not
+  after a mistake in the form, not in the audit log). **Replace** takes the binding and the secret together:
+  changing the URI or username means entering the secret again.
+- **Generate an SSH key** – the gate creates an Ed25519 pair; the private key goes straight into the store. The page
+  shows `ssh-ed25519 AAAA… agent-gate:<name>` for the server's `authorized_keys`; it stays visible in the list
+  (and downloadable as `.pub`).
+- **Generate a certificate** – for an Entra service principal: the gate creates an RSA key and a self-signed
+  certificate valid for one year; you download the certificate (PEM or CER) and upload it to the app registration.
+  The gate warns before it expires.
+- **A GitHub App's key** is always pasted (GitHub generates it): **Add a secret**, `key:<name>`, the `.pem`.
+- **Remove** is refused while a target (or the Passbolt connection) uses the record; the list says which.
+- **Passbolt account key** – the armored OpenPGP private key of the gate's Passbolt account and its passphrase; the
+  gate checks that the passphrase opens the key and seals both as the record `passbolt:account`. Without it a gate
+  with `[passbolt]` cannot be unlocked. Records from the Passbolt folder are listed read-only.
+
+A record is used from the next unlock; open activations keep what they loaded.
+
+The name, kind, username, URI and description of a record are sealed together with its secret (associated data).
+A record whose binding was changed in `secrets.json` does not open: it is left out, named in the audit log
+(`vault_record_broken`) and shown on the Secrets page until it is entered again or removed; the other records work.
 
 ## Name
 
-`<kind>:<name>` in the gate's folder. Records of any other kind (`wg:…`, `admin:…`) are ignored, so the same folder
-may hold notes for humans.
+`<kind>:<name>`. The target's `credential = "<name>"` names it; the kind comes from how it is used.
 
-| Kind | Used by | Secret field (Passbolt: password) |
+| Kind | Used by | Secret |
 |---|---|---|
-| `ssh:<name>` | ssh targets (`ro.credential`, `rw.credential` of `kind = "ssh"`) | the **private key**, OpenSSH or PEM, **without passphrase**. Pasting into a single-line field is fine: the gate rebuilds a key whose line breaks were lost |
+| `ssh:<name>` | ssh targets | the **private key**, OpenSSH or PEM, **without passphrase** – or generated in the gate |
 | `token:<name>` | http targets | depends on `auth`, see below |
-| `key:<name>` | minted credentials (Entra, GitHub App) | PEM private key material: Entra – private key **and** its certificate in one PEM bundle; GitHub App – the App's private key (RSA, PKCS#1) |
+| `key:<name>` | minted credentials (Entra, GitHub App) | Entra – private key **and** its certificate in one PEM bundle, or generated in the gate; GitHub App – the App's private key (RSA, PKCS#1) |
 
-The name part is free; a common scheme is `<network>-<device>[-ro|-rw]`, one record per account (separate records
-for the read and the write account).
+In the Passbolt folder, records of any other kind (`wg:…`, `admin:…`) are ignored, so the folder may hold notes for
+humans. A common naming scheme is `<network>-<device>[-ro|-rw]`, one record per account.
 
 ## `token:` – what goes into the secret, by `auth`
 
-| `auth` | Secret | Username field |
+| `auth` | Secret | Username |
 |---|---|---|
 | `bearer` | the token alone (sent as `Authorization: Bearer <token>`) | – |
 | `header:<Name>` | the **whole header value** (e.g. Proxmox `PVEAPIToken=user@realm!id=<uuid>`) | – |
-| `basic`, `digest` | the **password** | the **account name** – the gate builds `user:password` itself. A secret that already is `user:password` also works |
+| `basic`, `digest` | the **password** | the **account name** – the gate builds `user:password` itself |
 
-The gate masks the secret – and for `basic` / `digest` also the combined `user:password` – wherever it appears in output.
+The gate masks the secret – and for `basic` / `digest` also `user:password` – wherever it appears in output.
 
-## Metadata
+## Binding
 
-| Field | Read by the gate | Required |
-|---|---|---|
-| Username | `basic` / `digest`: the account. For ssh: compared with the access's `user` for targets defined in the UI | basic/digest yes; ssh for UI targets |
-| URI | where the credential may be sent: `ssh://host[:port]`, or scheme, host and port of the http `base_url` (path ignored; a target with `tls_server_name` uses that name). Checked for targets defined in the UI | UI targets |
-| Description | a line `agent-gate:read-only` (on its own) declares the account cannot write – required for trusted reads (`ssh-trusted`, `http-trusted`) and `http-get` with `extra_routes` of UI targets | UI targets with trusted reads |
+| Field | Checked by the gate |
+|---|---|
+| Username | `basic` / `digest`: the account. ssh: must equal the access's `user` |
+| URI | where the credential may be sent: `ssh://host[:port]`, or scheme, host and port of the http `base_url` (a target with `tls_server_name` uses that name); a GitHub App's `api_base` host |
+| Read-only | the account cannot write – required for trusted reads (`ssh-trusted`, `http-trusted`) and `http-get` with `extra_routes`; such a record is never used for rw |
+| Pinned certificate | a target with `tls_fingerprint` needs the same SHA-256 in its record |
 
-Targets defined in the config file are reviewed in git, so the URI / username / read-only binding is not enforced for
-them; filling the metadata anyway costs nothing and keeps a record usable from a UI target.
+In Passbolt the read-only mark and the pin are lines of the description: `agent-gate:read-only` and
+`agent-gate:tls-fingerprint <sha256 hex>`.
 
-> **Changed 2026-12-17** ([0006](enhancements/0006-hosted-gate-and-runners.md) §12): there are no targets from a
-> config file any more – every target is part of the stored policy, so the binding above applies to **every** target
-> and every record needs its URI (and, for ssh, its username). A target with `tls_fingerprint` additionally needs a line
-> `agent-gate:tls-fingerprint <sha256 hex>` with the same fingerprint in the record's description; a GitHub App's
-> `api_base` host must match the record's URI.
+## Two sources
+
+A name may be in only one source. If the same `<kind>:<name>` is in the store and in the Passbolt folder, the unlock
+is refused for everybody and names the record. Unlocking with Passbolt takes the passkey and then a one-time
+password of the Passbolt account.
 
 ## Not supported
 
 - Passphrase-protected ssh keys (the gate has no one to ask for the passphrase).
 - Client TLS certificates (mTLS) for http targets.
-- Client secrets for Entra (only certificate credentials, see [deploy.md](deploy.md)).
-
-## Changing a record
-
-The gate reads both sources at unlock: after changing or renaming a record, unlock again. Renaming a record
-means changing `credential` in the config (or the UI target) to match.
-
-## Two sources
-
-- A credential name may be in only one source. If the same `<kind>:<name>` is in the store and in the Passbolt
-  folder, the unlock is refused for everybody and names the record – no guess which one is meant, as their
-  username, URI or read-only line may differ. Remove one of the two.
-- The Passbolt account key and its passphrase are one record of the store, `passbolt:account`, added (or replaced)
-  with `agent-gate secrets passbolt-key --key <private-key.asc>` – the passphrase is asked for on the terminal (or
-  `--passphrase-file`), the key is checked offline and sealed to the store; it is never a credential of a target.
-  Without it, a gate with `[passbolt]` cannot be unlocked: the UI says so to those who may unlock and gives
-  administrators the command.
-- Unlocking then takes the passkey and a one-time password of the Passbolt account; a wrong OTP opens nothing
-  (neither source) and counts towards the OTP limits.
+- Client secrets for Entra (only certificate credentials).

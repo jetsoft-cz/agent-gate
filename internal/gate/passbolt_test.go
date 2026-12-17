@@ -34,15 +34,7 @@ func newPassboltEnv(t *testing.T) *pbEnv {
 
 func (e *pbEnv) putAccountKey(t *testing.T) {
 	t.Helper()
-	info, err := e.store.Info()
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := local.Seal(info.StoreKey, []local.Plain{{Name: vault.PassboltRecord, Secret: e.pb.AccountKeyJSON(t)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := e.store.Import(b, time.Now()); err != nil {
+	if _, err := e.store.Put(local.Entry{Name: vault.PassboltRecord, Secret: e.pb.AccountKeyJSON(t)}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -177,14 +169,14 @@ func TestPassboltWrongOTP(t *testing.T) {
 // refused before the passkey gesture with what to do, and the UI is told.
 func TestPassboltKeyMissing(t *testing.T) {
 	e := newPassboltEnv(t)
-	if err := e.store.RemoveRecord(vault.PassboltRecord); err != nil {
+	if err := e.store.RemoveRecord(vault.PassboltRecord, ""); err != nil {
 		t.Fatal(err)
 	}
 	if va := e.g.VaultAccess(root); !va.PassboltKeyMissing {
 		t.Fatalf("vault access %+v", va)
 	}
 	_, _, err := e.g.BeginVaultUnlock(context.Background(), root)
-	if code(err) != CodeUnavailable || !strings.Contains(err.Error(), "agent-gate secrets passbolt-key") {
+	if code(err) != CodeUnavailable || !strings.Contains(err.Error(), "Settings → Secrets") {
 		t.Fatalf("begin without the account key: %v", err)
 	}
 	// Removed between the begin and the finish: the activation fails the same
@@ -192,10 +184,10 @@ func TestPassboltKeyMissing(t *testing.T) {
 	e.putAccountKey(t)
 	ctx := context.Background()
 	proof := vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root) })
-	if err := e.store.RemoveRecord(vault.PassboltRecord); err != nil {
+	if err := e.store.RemoveRecord(vault.PassboltRecord, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.g.ActivateWithPasskey(ctx, root, proof, passbolttest.TOTP, 0, OpenAll); code(err) != CodeUnavailable || !strings.Contains(err.Error(), "passbolt-key") {
+	if _, err := e.g.ActivateWithPasskey(ctx, root, proof, passbolttest.TOTP, 0, OpenAll); code(err) != CodeUnavailable || !strings.Contains(err.Error(), "Settings → Secrets") {
 		t.Fatalf("finish without the account key: %v", err)
 	}
 	if logins, verifies, _ := e.pb.Counts(); logins != 0 || verifies != 0 || e.active(t, root) || e.failures() != 0 {

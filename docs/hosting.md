@@ -69,9 +69,11 @@ Entra role `agent-gate-admin`:
 3. **Settings → Import:** paste or upload an `agent-gate.toml` (an existing one works; `[server]` / `[entra]` in it are
    ignored with a note; `agent-gate check-config <file>` checks it beforehand). The next page shows what changes;
    *Confirm with passkey* puts it into effect at once. With an `[assignments]` section the assignments are replaced too.
-4. Enter the credentials into the store (`agent-gate secrets add` or `import` for now), each record naming the target's address
-   in its URI, the ssh user as its username, and `agent-gate:read-only` / `agent-gate:tls-fingerprint <hex>` in its
-   description where a target needs that ([credentials.md](credentials.md), design §4.5).
+4. **Settings → Secrets:** add the credentials the targets name – typed once, or generated in the gate (an SSH key:
+   add the shown public line to the server's `authorized_keys`; a service principal's certificate: upload it to Entra);
+   with Passbolt, enter its account key here first. Each record names the target's address
+   in its URI and the ssh user as its username, with the read-only mark or the pinned certificate where a target needs
+   that ([credentials.md](credentials.md), design §4.5). Every change is confirmed with your passkey.
 
 From then on every change – one item, an assignment, another import – is prepared on a page, reviewed (with a diff) and
 confirmed with the administrator's passkey; it is one `policy` audit record. *Settings → Export as TOML* gives the whole
@@ -146,8 +148,6 @@ attributes everybody to the front proxy's address.
 
 ## 5. What this step does not cover
 
-Entering secrets in the UI (with "generate key") is the next step; until then credentials are put into the store with
-`agent-gate secrets import`. Runners for private networks are step 4. Passbolt works in the container as well since
-0006 §5.5: its account key is a record of the gate's secret store (`agent-gate secrets passbolt-key`, run in the
-container against the state volume), its URL and folder are part of the policy (Settings → Passbolt), nothing is
-sealed, and an unlock takes the passkey and then the OTP.
+Runners for private networks are step 4. Passbolt works in the container as well since 0006 §5.5: its account key
+is a record of the gate's secret store (*Settings → Secrets → Passbolt*), its URL and folder are part of the policy
+(Settings → Passbolt), nothing is sealed, and an unlock takes the passkey and then the OTP.

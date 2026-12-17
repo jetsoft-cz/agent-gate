@@ -3,7 +3,6 @@ package local
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -44,22 +43,16 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f := &fixture{t: t, dir: dir, s: s, recovery: rec, creator: creator}
-	f.importPlain(Plain{Name: "token:api", Username: "svc", URI: "https://api.example.com", Description: "agent-gate:read-only", Secret: []byte("TOP-SECRET-TOKEN")})
+	f.put(Entry{Name: "token:api", Username: "svc", URI: "https://api.example.com", Description: "agent-gate:read-only", Secret: []byte("TOP-SECRET-TOKEN")})
 	return f
 }
 
-func (f *fixture) importPlain(ps ...Plain) {
+func (f *fixture) put(es ...Entry) {
 	f.t.Helper()
-	in, err := f.s.Info()
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	b, err := Seal(in.StoreKey, ps)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	if _, _, err := f.s.Import(b, t0); err != nil {
-		f.t.Fatal(err)
+	for _, e := range es {
+		if _, err := f.s.Put(e, t0); err != nil {
+			f.t.Fatal(err)
+		}
 	}
 }
 
@@ -239,8 +232,9 @@ func TestTampering(t *testing.T) {
 			d.Records["token:other"] = d.Records["token:api"]
 			delete(d.Records, "token:api")
 		})
-		if _, err := f.unlock(alice, pk); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "token:other") {
-			t.Fatalf("got %v", err)
+		got, broken, err := unlockBroken(f, alice, pk)
+		if err != nil || len(got) != 0 || len(broken) != 1 || broken[0].Name != "token:other" {
+			t.Fatalf("got %v %v %v", got, broken, err)
 		}
 	})
 	t.Run("store key of another person", func(t *testing.T) {
@@ -277,32 +271,82 @@ func TestTampering(t *testing.T) {
 	})
 }
 
-func TestImport(t *testing.T) {
+func unlockBroken(f *fixture, oid string, pk passkey) (map[string]vault.Resource, []BrokenRecord, error) {
+	got, key, broken, err := f.s.UnlockSealed(context.Background(), oid, pk.id, pk.prf)
+	wipe(key)
+	return got, broken, err
+}
+
+// The binding is the associated data of the secret's encryption: changing
+// any field of it in the file makes that record fail to open – it is left
+// out and named – while the other records open as usual.
+func TestBindingIsBound(t *testing.T) {
+	for field, change := range map[string]func(r *fileRecord){
+		"username":     func(r *fileRecord) { r.Username = "root" },
+		"uri":          func(r *fileRecord) { r.URI = "https://evil.example.com" },
+		"description":  func(r *fileRecord) { r.Description = "" }, // drops the read-only mark
+		"read-only":    func(r *fileRecord) { r.Description += "\nagent-gate:read-only" },
+		"pin":          func(r *fileRecord) { r.Description += "\nagent-gate:tls-fingerprint " + strings.Repeat("ab", 32) },
+		"public half":  func(r *fileRecord) { r.Public = "ssh-ed25519 AAAA other" },
+		"added by":     func(r *fileRecord) { r.AddedBy = "Mallory" },
+		"added by oid": func(r *fileRecord) { r.AddedByOID = bob },
+		"added at":     func(r *fileRecord) { r.AddedAt = r.AddedAt.Add(time.Second) },
+		"secret":       func(r *fileRecord) { b, _ := unb64(r.Secret, "", 1<<20); b[len(b)-1] ^= 1; r.Secret = b64(b) },
+	} {
+		t.Run(field, func(t *testing.T) {
+			f := newFixture(t)
+			f.put(Entry{Name: "ssh:box", Username: "claude", URI: "ssh://10.0.0.2", Description: "plain", Public: "ssh-ed25519 AAAA box", Secret: []byte("BOX-KEY")})
+			pk := f.granted(alice)
+			if err := f.s.mutate(func(d *fileDoc) error {
+				r := d.Records["ssh:box"]
+				change(&r)
+				d.Records["ssh:box"] = r
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got, broken, err := unlockBroken(f, alice, pk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(broken) != 1 || broken[0].Name != "ssh:box" || broken[0].Reason == "" {
+				t.Fatalf("broken: %+v", broken)
+			}
+			if _, ok := got["ssh:box"]; ok || string(got["token:api"].Value) != "TOP-SECRET-TOKEN" {
+				t.Fatalf("records: %v", got)
+			}
+		})
+	}
+	// the kind is part of the name, and of the binding
+	t.Run("kind", func(t *testing.T) {
+		f := newFixture(t)
+		pk := f.granted(alice)
+		f.s.mutate(func(d *fileDoc) error {
+			d.Records["key:api"] = d.Records["token:api"]
+			delete(d.Records, "token:api")
+			return nil
+		})
+		if _, broken, _ := unlockBroken(f, alice, pk); len(broken) != 1 || broken[0].Name != "key:api" {
+			t.Fatalf("broken: %+v", broken)
+		}
+	})
+	// untouched, everything opens with its binding
 	f := newFixture(t)
 	pk := f.granted(alice)
-	in, _ := f.s.Info()
+	got, broken, err := unlockBroken(f, alice, pk)
+	if err != nil || len(broken) != 0 || got["token:api"].Username != "svc" || !vault.MetaOf(got["token:api"]).ReadOnly {
+		t.Fatalf("%v %v %+v", err, broken, got)
+	}
+}
 
-	// replace one, add one
-	b, err := Seal(in.StoreKey, []Plain{
-		{Name: "token:api", Secret: []byte("NEW")},
-		{Name: "ssh:router", Username: " root ", URI: "ssh://10.0.0.1", Secret: []byte("KEY")},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// the bundle survives its file form
-	raw, _ := json.Marshal(b)
-	b, err = ParseBundle(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(raw, []byte("NEW")) && bytes.Contains(raw, []byte(`"KEY"`)) {
-		t.Fatal("the bundle holds a plain secret")
-	}
-	added, replaced, err := f.s.Import(b, t0)
-	if err != nil || added != 1 || replaced != 1 {
-		t.Fatalf("import: %d added, %d replaced, %v", added, replaced, err)
-	}
+func TestPutAndRemove(t *testing.T) {
+	f := newFixture(t)
+	pk := f.granted(alice)
+	before, _ := f.s.Digest("token:api")
+
+	// replace one (the binding with it), add one
+	f.put(Entry{Name: "token:api", Secret: []byte("NEW")},
+		Entry{Name: "ssh:router", Username: " root ", URI: "ssh://10.0.0.1", Public: "ssh-ed25519 AAAA x", AddedBy: "Ada", AddedByOID: admin, Secret: []byte("KEY")})
 	got, err := f.unlock(alice, pk)
 	if err != nil {
 		t.Fatal(err)
@@ -310,22 +354,46 @@ func TestImport(t *testing.T) {
 	if string(got["token:api"].Value) != "NEW" || string(got["ssh:router"].Value) != "KEY" || got["ssh:router"].Username != "root" {
 		t.Fatalf("records: %+v", got)
 	}
-	// replacing dropped the old metadata
-	if got["token:api"].URI != "" {
-		t.Fatalf("old metadata kept: %+v", got["token:api"])
+	if got["token:api"].URI != "" { // replacing dropped the old binding
+		t.Fatalf("old binding kept: %+v", got["token:api"])
+	}
+	in, _ := f.s.Info()
+	if r := in.Records[0]; r.Name != "ssh:router" || r.Public != "ssh-ed25519 AAAA x" || r.AddedBy != "Ada" || r.AddedByOID != admin || !r.AddedAt.Equal(t0) || r.Kind() != "ssh" {
+		t.Fatalf("record: %+v", r)
 	}
 
-	// a bundle for another store is refused whole
-	_, otherPub := keyPair()
-	ob, _ := Seal(otherPub, []Plain{{Name: "token:x", Secret: []byte("X")}})
-	if _, _, err := f.s.Import(ob, t0); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("bundle of another store: %v", err)
-	}
-
-	if err := f.s.RemoveRecord("ssh:router"); err != nil {
+	// a sealed record names its digest; written against a stale digest it is refused
+	sd, err := f.s.Seal(Entry{Name: "token:api", Secret: []byte("NEWER")}, t0)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.s.RemoveRecord("ssh:router"); !errors.Is(err, ErrNotFound) {
+	if sd.Digest() == before || len(sd.Digest()) != 64 || sd.Record().Name != "token:api" {
+		t.Fatalf("digest %q", sd.Digest())
+	}
+	if _, err := f.s.PutSealed(sd, before); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale: %v", err)
+	}
+	if _, err := f.s.PutSealed(sd, ""); !errors.Is(err, ErrConflict) {
+		t.Fatalf("not new: %v", err)
+	}
+	now, _ := f.s.Digest("token:api")
+	if replaced, err := f.s.PutSealed(sd, now); err != nil || !replaced {
+		t.Fatalf("put: %v %v", replaced, err)
+	}
+	// sealed for another store key: refused
+	other := newFixture(t)
+	osd, _ := other.s.Seal(Entry{Name: "token:x", Secret: []byte("X")}, t0)
+	if _, err := f.s.PutSealed(osd, ""); !errors.Is(err, ErrConflict) {
+		t.Fatalf("other store: %v", err)
+	}
+
+	if err := f.s.RemoveRecord("ssh:router", "0000"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("remove with a stale digest: %v", err)
+	}
+	if err := f.s.RemoveRecord("ssh:router", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.RemoveRecord("ssh:router", ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("second remove: %v", err)
 	}
 	if in, _ := f.s.Info(); len(in.Records) != 1 || in.Records[0].Name != "token:api" {
@@ -333,27 +401,27 @@ func TestImport(t *testing.T) {
 	}
 }
 
-func TestSealRefuses(t *testing.T) {
-	_, pub := keyPair()
-	for name, ps := range map[string][]Plain{
-		"unknown kind":                {{Name: "wg:peer", Secret: []byte("x")}},
-		"no kind":                     {{Name: "router", Secret: []byte("x")}},
-		"space in name":               {{Name: "ssh:my router", Secret: []byte("x")}},
-		"empty secret":                {{Name: "ssh:r"}},
-		"twice":                       {{Name: "ssh:r", Secret: []byte("x")}, {Name: "ssh:r", Secret: []byte("y")}},
-		"control in uri":              {{Name: "ssh:r", URI: "ssh://h\x00", Secret: []byte("x")}},
-		"huge secret":                 {{Name: "ssh:r", Secret: make([]byte, MaxSecretSize+1)}},
-		"account key with a username": {{Name: vault.PassboltRecord, Username: "gate", Secret: []byte("x")}},
+func TestEntryRefused(t *testing.T) {
+	for name, e := range map[string]Entry{
+		"unknown kind":                {Name: "wg:peer", Secret: []byte("x")},
+		"no kind":                     {Name: "router", Secret: []byte("x")},
+		"space in name":               {Name: "ssh:my router", Secret: []byte("x")},
+		"empty secret":                {Name: "ssh:r"},
+		"control in uri":              {Name: "ssh:r", URI: "ssh://h\x00", Secret: []byte("x")},
+		"huge secret":                 {Name: "ssh:r", Secret: make([]byte, MaxSecretSize+1)},
+		"huge public half":            {Name: "ssh:r", Public: strings.Repeat("a", MaxPublicLen+1), Secret: []byte("x")},
+		"account key with a username": {Name: vault.PassboltRecord, Username: "gate", Secret: []byte("x")},
 	} {
-		if _, err := Seal(pub, ps); !errors.Is(err, ErrInvalid) {
+		e.Normalize()
+		if err := e.Check(); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	if _, err := Seal(pub, []Plain{{Name: vault.PassboltRecord, Secret: []byte("x")}}); err != nil {
-		t.Errorf("the Passbolt account key record: %v", err)
-	}
-	if _, err := Seal(pub, []Plain{{Name: "key:app", Description: "line one\nagent-gate:read-only", Secret: []byte("x")}}); err != nil {
-		t.Errorf("a description of several lines: %v", err)
+	for _, e := range []Entry{{Name: vault.PassboltRecord, Secret: []byte("x")},
+		{Name: "key:app", Description: "line one\nagent-gate:read-only", Public: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----", Secret: []byte("x")}} {
+		if err := e.Check(); err != nil {
+			t.Errorf("%s: %v", e.Name, err)
+		}
 	}
 }
 
@@ -432,6 +500,13 @@ func TestOldFormatRefused(t *testing.T) {
 	if _, err := s.Create(alice, random(16), random(KeySize), random(KeySize), t0); !errors.Is(err, ErrExists) {
 		t.Fatalf("create over an old file: %v", err)
 	}
+	v2 := `{"version": 2, "store": {"public_key": "x", "prf_salt": "y", "created_at": "2026-12-01T00:00:00Z"}, "recovery": [], "records": {"token:a": {"uri": "u", "secret": "s", "updated_at": "2026-12-01T00:00:00Z"}}}`
+	if err := os.WriteFile(s.Path(), []byte(v2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Info(); !errors.Is(err, ErrFileProblem) || !strings.Contains(err.Error(), "version 2 is not supported") || !strings.Contains(err.Error(), "binding") {
+		t.Fatalf("version 2: %v", err)
+	}
 }
 
 // Recovery works on a copy of the file anywhere (OpenFile), with nothing
@@ -466,7 +541,7 @@ func TestFileProblems(t *testing.T) {
 	for name, content := range map[string]string{
 		"not json":      "{",
 		"unknown field": strings.Replace(string(good), `"version"`, `"extra": 1, "version"`, 1),
-		"other version": strings.Replace(string(good), `"version": 2`, `"version": 3`, 1),
+		"other version": strings.Replace(string(good), `"version": 3`, `"version": 4`, 1),
 		"trailing data": string(good) + "{}",
 	} {
 		if err := os.WriteFile(f.s.Path(), []byte(content), 0o600); err != nil {

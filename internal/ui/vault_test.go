@@ -29,15 +29,7 @@ func vaultSetup(t *testing.T) (*env, *local.Store, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := store.Info()
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := local.Seal(info.StoreKey, []local.Plain{{Name: "token:api", Secret: []byte(gatetest.Secret)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := store.Import(b, time.Now()); err != nil {
+	if _, err := store.Put(local.Entry{Name: "token:api", Secret: []byte(gatetest.Secret)}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	return e, store, recovery
@@ -309,7 +301,7 @@ func TestPassboltUnlockStepInUI(t *testing.T) {
 	if c := card(member); !strings.Contains(c, "Unlocking is not possible yet") || !strings.Contains(c, "An administrator has to add it") || strings.Contains(c, "passbolt-key") {
 		t.Errorf("member, account key missing: %s", c)
 	}
-	if c := card(admin); !strings.Contains(c, "agent-gate secrets passbolt-key --key") {
+	if c := card(admin); !strings.Contains(c, "Settings → Secrets") {
 		t.Errorf("administrator, account key missing: %s", c)
 	}
 

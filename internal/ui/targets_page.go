@@ -5,7 +5,7 @@ package ui
 // editor (assignments.go).
 var adminSettingsPage = parse("adminsettings", `{{template "start" .}}
 <div class="page-head"><h1>Settings</h1>
-<nav class="subnav" aria-label="Sections"><a href="{{path "/settings"}}#policy">{{icon "settings"}}Policy</a><a href="{{path "/settings"}}#targets">{{icon "server"}}Targets</a><a href="{{path "/settings"}}#permissions">{{icon "users"}}Permissions</a></nav></div>
+<nav class="subnav" aria-label="Sections"><a href="{{path "/settings"}}#policy">{{icon "settings"}}Policy</a><a href="{{path "/settings"}}#targets">{{icon "server"}}Targets</a><a href="{{path "/settings"}}#permissions">{{icon "users"}}Permissions</a><a href="{{path "/settings/secrets"}}">{{icon "key"}}Secrets</a></nav></div>
 {{if .Error}}{{template "alert" (alert "danger" .Error)}}{{end}}
 {{with .Policy}}{{if eq .State "mismatch"}}<div class="alert alert-danger alert-banner" role="alert">{{icon "alert-octagon"}}<div class="alert-body">
 <strong>The stored policy does not match its seal – agents are refused.</strong>{{with .Mismatch}}<p>{{.Reason}}</p>{{end}}

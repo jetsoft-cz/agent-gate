@@ -79,7 +79,7 @@ This document describes the tool as built. Where it is heading is described in [
 > **Changed 2026-12-17** ([0006](enhancements/0006-hosted-gate-and-runners.md) §5.5, decision 6): the gate always
 > has its own secret store and the passkey is the only way to unlock. Passbolt is optional (`[passbolt]`): the
 > account key and passphrase are one record of the store (`passbolt:account`, added with
-> `agent-gate secrets passbolt-key`), nothing is sealed with `systemd-creds` and `agent-gate enroll` is gone. An unlock
+> *Settings → Secrets* since 0006 §13; the `secrets` CLI is gone), nothing is sealed with `systemd-creds` and `agent-gate enroll` is gone. An unlock
 > then takes the passkey **and** an OTP in one step: the store opens, the key in it logs in with the OTP as described
 > below (same OTP limits, error classes, logout and wipe), and the records of both sources are served together; a
 > name in both refuses the unlock ([credentials.md](credentials.md)). §4.1 and §4.2 below describe the former

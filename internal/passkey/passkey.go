@@ -342,6 +342,16 @@ func (s *Service) BeginApproval(oid string, binding Binding) (optionsJSON, pendi
 	return s.beginAssertion(kindApprove, oid, binding, nil, nil)
 }
 
+// BeginApprovalOnly is BeginApproval offering only the passkeys only names
+// (credential ids; ErrNoCredentials if none of the person's is left) – e.g.
+// those that hold the gate's secret store. FinishApproval finishes it.
+func (s *Service) BeginApprovalOnly(oid string, binding Binding, only [][]byte) (optionsJSON, pending []byte, err error) {
+	if only == nil {
+		only = [][]byte{}
+	}
+	return s.beginAssertion(kindApprove, oid, binding, nil, only)
+}
+
 // BeginVault starts a ceremony that opens the gate's own secret store
 // (internal/vault/local) with one of the person's passkeys: an assertion like
 // an approval's – user verification required, the challenge derived from a

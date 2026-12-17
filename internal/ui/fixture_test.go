@@ -111,9 +111,12 @@ func (f *fakeGate) VaultPeople(p access.Principal) ([]gate.VaultPerson, error) {
 	if f.state().Vault == "first" {
 		return nil, nil
 	}
+	if f.state().Vault == "granted" {
+		return []gate.VaultPerson{{OID: fixAdmin.OID, Name: fixAdmin.Name, Granted: 2, LastHolder: true}, {OID: fixOther.OID, Waiting: 1}}, nil
+	}
 	return []gate.VaultPerson{{OID: fixAdmin.OID, Name: fixAdmin.Name, Granted: 2}, {OID: fixMember.OID, Name: fixMember.Name, Granted: 1, Waiting: 1}, {OID: fixOther.OID, Waiting: 1}}, nil
 }
-func (f *fakeGate) RemoveVaultPerson(context.Context, access.Principal, string) (int, error) {
+func (f *fakeGate) RemoveVaultPerson(context.Context, access.Principal, string, bool) (int, error) {
 	return 0, errPreviewVault
 }
 

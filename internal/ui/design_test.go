@@ -105,7 +105,7 @@ func renderAllPages(t *testing.T) []renderedPage {
 		}{{"member", member}, {"admin", admin}} {
 			pages := []struct{ name, p string }{{"dashboard", "/"}, {"passkeys", "/passkeys"}}
 			if c.who == "admin" {
-				pages = append(pages, struct{ name, p string }{"settings", "/settings"})
+				pages = append(pages, struct{ name, p string }{"settings", "/settings"}, struct{ name, p string }{"secrets", "/settings/secrets"})
 			}
 			for _, pg := range pages {
 				r, b := c.cl.get(t, path(pg.p))
@@ -155,6 +155,14 @@ func renderAllPages(t *testing.T) []renderedPage {
 		{"settings-import-admin", "/settings/import"},
 		{"settings-change-admin", "/settings/change/" + fixChangeID},
 		{"settings-seal-admin", "/settings/seal"},
+		// the secrets (0006 step 5)
+		{"settings-secrets-admin", "/settings/secrets"},
+		{"settings-secret-put-admin", "/settings/secrets/new?op=put"},
+		{"settings-secret-replace-admin", "/settings/secrets/new?op=put&name=token:api"},
+		{"settings-secret-ssh-admin", "/settings/secrets/new?op=generate-ssh"},
+		{"settings-secret-cert-admin", "/settings/secrets/new?op=generate-cert"},
+		{"settings-secret-passbolt-admin", "/settings/secrets/new?op=passbolt-key"},
+		{"settings-secret-change-admin", "/settings/secrets/change/" + fixSecretChangeID},
 	} {
 		r, b = admin.get(t, path(pg.p))
 		add(pg.name, "admin", r, b)

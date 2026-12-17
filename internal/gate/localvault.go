@@ -88,6 +88,12 @@ type localVault struct {
 	// before the store exists uses it, so that the store is created with the
 	// salt its creator's passkey answered to, whoever finishes first.
 	salt []byte
+
+	// What the last unlock in this process found (secrets.go): records that
+	// did not open (name → reason), records Passbolt added, and when.
+	broken       map[string]string
+	fromPassbolt []SecretRecord
+	openedAt     time.Time
 }
 
 // pb is the Passbolt source in effect (nil: the store alone).
@@ -167,7 +173,7 @@ func errNotLocal() *Error {
 // errPassboltKey: Passbolt is configured but the store does not hold the
 // account key (vault.PassboltRecord), or it is unusable.
 func errPassboltKey(err error) *Error {
-	return &Error{Code: CodeUnavailable, err: err, Msg: "this gate also loads credentials from Passbolt, but the Passbolt account key in the secret store is missing or unusable – an administrator adds it with `agent-gate secrets passbolt-key` (docs/credentials.md)"}
+	return &Error{Code: CodeUnavailable, err: err, Msg: "this gate also loads credentials from Passbolt, but the Passbolt account key in the secret store is missing or unusable – an administrator adds it on the settings page (Settings → Secrets → Passbolt account key)"}
 }
 
 // vaultError maps an error of the store, or of the Passbolt source behind
@@ -199,7 +205,7 @@ func (g *Gate) vaultError(err error) *Error {
 		return errPassboltKey(err)
 	case errors.Is(err, vault.ErrClash):
 		// The names are not secret; the person needs them to have it fixed.
-		return &Error{Code: CodeUnavailable, err: err, Msg: "nothing was unlocked: " + err.Error() + " – an administrator must remove one of each (agent-gate secrets remove <name>, or the resource in Passbolt)"}
+		return &Error{Code: CodeUnavailable, err: err, Msg: "nothing was unlocked: " + err.Error() + " – an administrator must remove one of each (Settings → Secrets, or the resource in Passbolt)"}
 	case errors.Is(err, local.ErrCorrupt), errors.Is(err, local.ErrFileProblem), errors.Is(err, local.ErrInvalid):
 		return &Error{Code: CodeUnavailable, err: err, Msg: "the secret store cannot be used – the operator must look at it (the audit log has the detail)"}
 	}
@@ -371,14 +377,16 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 	wasActive, _, _ := g.vault.Status(p.OID)
 	start := time.Now()
 	var sealKey []byte
+	var broken []local.BrokenRecord
+	var fromPassbolt []SecretRecord
 	n, fetchErr := g.vault.ActivateWith(ctx, p.OID, ttl, func(ctx context.Context) (map[string]vault.Resource, error) {
 		vault.Report(ctx, vault.StageOpen, 0, 0)
-		records, key, err := g.lv.store.UnlockSealed(ctx, p.OID, credentialID, prf)
+		records, key, brk, err := g.lv.store.UnlockSealed(ctx, p.OID, credentialID, prf)
 		if err != nil {
 			return nil, err
 		}
 		vault.Wipe(sealKey)
-		sealKey = key
+		sealKey, broken = key, brk
 		// The policy is verified with the store's key before the activation
 		// takes effect (policy.go); the Passbolt connection is the verified
 		// policy's. On a mismatch Passbolt is not contacted.
@@ -393,10 +401,20 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 			vault.DropAccountKey(records)
 			return records, nil
 		}
-		return pb.Merge(ctx, records, otp) // consumes records, wipes them on an error
+		inStore := make(map[string]bool, len(records))
+		for name := range records {
+			inStore[name] = true
+		}
+		merged, err := pb.Merge(ctx, records, otp) // consumes records, wipes them on an error
+		if err == nil {
+			fromPassbolt = passboltRecords(merged, inStore)
+		}
+		return merged, err
 	})
 	if fetchErr == nil && sealKey != nil {
 		g.pol.setKey(sealKey) // held while anybody is activated (dropped with the secrets)
+		g.lv.opened(broken, fromPassbolt, g.now())
+		g.auditBroken(ctx, p, broken)
 	} else {
 		vault.Wipe(sealKey)
 	}
@@ -655,7 +673,7 @@ type VaultAccess struct {
 	// Passbolt: unlocking also takes an OTP of the gate's Passbolt account
 	// (0006 §5.5). PassboltKeyMissing: Passbolt is configured but the store
 	// does not hold the account key, so nobody can unlock until an
-	// administrator adds it (agent-gate secrets passbolt-key).
+	// administrator adds it (Settings → Secrets).
 	Passbolt, PassboltKeyMissing bool
 	// Problem is set when the store cannot be used at all (unreadable,
 	// damaged); it is meant for the operator.
@@ -708,6 +726,9 @@ type VaultPerson struct {
 	Name    string // the name last seen for the oid in this process ("" if unknown)
 	Granted int    // passkeys that open the store
 	Waiting int    // enrolled passkeys waiting for a grant
+	// LastHolder: nobody else holds the store (removing them needs the
+	// confirmation that the recovery key is at hand).
+	LastHolder bool
 }
 
 // VaultPeople lists everybody enrolled in the secret store (administrators
@@ -736,6 +757,15 @@ func (g *Gate) VaultPeople(p access.Principal) ([]VaultPerson, error) {
 		}
 		out = append(out, vp)
 	}
+	holders := 0
+	for _, vp := range out {
+		if vp.Granted > 0 {
+			holders++
+		}
+	}
+	for i := range out {
+		out[i].LastHolder = holders == 1 && out[i].Granted > 0
+	}
 	slices.SortFunc(out, func(a, b VaultPerson) int { return strings.Compare(a.OID, b.OID) })
 	return out, nil
 }
@@ -743,13 +773,27 @@ func (g *Gate) VaultPeople(p access.Principal) ([]VaultPerson, error) {
 // RemoveVaultPerson takes the secret store away from the person oid: every
 // enrolled passkey of theirs is removed and their activation ends
 // (administrators only). Their registered passkeys stay (approvals).
-func (g *Gate) RemoveVaultPerson(ctx context.Context, p access.Principal, oid string) (int, error) {
+//
+// Removing the last person who holds the store leaves nobody who can unlock
+// or grant: only the offline recovery (agent-gate recover, with the
+// recovery key) gives it back. That removal is refused unless
+// recoveryAtHand says the administrator has made sure the recovery key is
+// available (the form's explicit confirmation).
+func (g *Gate) RemoveVaultPerson(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool) (int, error) {
 	if !access.IsAdmin(p) {
 		g.denied(ctx, p, "vault_remove_person", "", "", CodeForbidden)
 		return 0, errf(CodeForbidden, "administrators only")
 	}
 	if g.lv == nil {
 		return 0, errNotLocal()
+	}
+	if info, err := g.lv.store.Info(); err == nil && info.Person(oid).Granted() && !recoveryAtHand {
+		others := slices.ContainsFunc(info.People, func(x local.Person) bool { return x.OID != oid && x.Granted() })
+		if !others {
+			ge := errf(CodeConflict, "%s is the last person who holds the secret store: after the removal nobody can unlock or grant it, and only the offline recovery with the recovery key gives it back – confirm that the recovery key is at hand, or grant the store to somebody else first", g.personLabel(oid))
+			g.vaultDenied(ctx, p, "vault_remove_person", ge)
+			return 0, ge
+		}
 	}
 	n, err := g.lv.store.RemovePerson(oid)
 	if err != nil {

@@ -33,13 +33,12 @@ const usage = `usage:
       validate a policy to import (a complete agent-gate.toml or an export of the settings
       page): what the import would take, and what it ignores
 
-  agent-gate secrets …
-      the gate's own secret store: add / seal / import / remove / list, revoke, and
-      passbolt-key (the Passbolt account key) – "agent-gate secrets" lists them
-
   agent-gate recover <secrets.json> <oid>
       offline, on a copy of secrets.json: give the store to a person's enrolled passkeys
       with the recovery key (asked for) – when no passkey that unlocks is left
+
+ Secrets are entered on the settings page (Settings → Secrets), with an administrator's
+ passkey; there is no command for them.
 `
 
 func main() {
@@ -55,9 +54,9 @@ func main() {
 	case "assignments":
 		fail(2, "agent-gate assignments is no longer used: assignments are part of the policy – change them on the settings page (with your passkey), or import a policy with an [assignments] section")
 	case "enroll":
-		fail(2, "agent-gate enroll is no longer used: nothing is sealed – the Passbolt account key is a record of the gate's secret store, added with `agent-gate secrets passbolt-key`")
+		fail(2, "agent-gate enroll is no longer used: nothing is sealed – the Passbolt account key is a record of the gate's secret store, entered on the settings page (Settings → Secrets)")
 	case "secrets":
-		secretsCmd(os.Args[2:])
+		fail(2, "agent-gate secrets is no longer used: secrets are entered, generated and removed on the settings page (Settings → Secrets), confirmed with an administrator's passkey; people are granted and removed on the passkeys page")
 	case "recover":
 		recoverCmd(os.Args[2:])
 	case "serve":

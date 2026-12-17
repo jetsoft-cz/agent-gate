@@ -29,10 +29,13 @@ const (
 //
 // Version 2 of the file (0006) changed only the KEK: it is derived from the
 // PRF output alone, without the gate key of version 1. Its label says so, so
-// that a version 1 entry can never be taken for a version 2 one; the other
-// constructions are unchanged and keep their labels.
+// that a version 1 entry can never be taken for a version 2 one. Version 3
+// (0006 §5.3) changed only the records: a record's binding – name, kind,
+// username, URI, description, public half, who added it and when – is the
+// associated data of its encryption (recordAAD, store.go), under a label of
+// its own. The other constructions are unchanged and keep their labels.
 const (
-	labelRecord   = "agent-gate local v1 record\x00"
+	labelRecord   = "agent-gate local v3 record\x00"
 	labelStoreKey = "agent-gate local v1 store key\x00"
 	labelRecovery = "agent-gate local v1 recovery\x00"
 	labelPerson   = "agent-gate local v1 person key\x00"
@@ -98,6 +101,53 @@ func openWith(priv []byte, info string, ciphertext []byte) ([]byte, error) {
 		return nil, err
 	}
 	return hpke.Open(sk, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte(info), ciphertext)
+}
+
+// hpkeEncSize is the size of the encapsulated key of DHKEM(X25519).
+const hpkeEncSize = 32
+
+// sealWithAAD is sealTo with associated data: the same HPKE suite, one
+// message of a single-use context, aad authenticated but not encrypted.
+// The result is enc || ciphertext.
+func sealWithAAD(pub []byte, info string, aad, plaintext []byte) ([]byte, error) {
+	k, err := ecdh.X25519().NewPublicKey(pub)
+	if err != nil {
+		return nil, fmt.Errorf("public key: %w", err)
+	}
+	pk, err := hpke.NewDHKEMPublicKey(k)
+	if err != nil {
+		return nil, err
+	}
+	enc, snd, err := hpke.NewSender(pk, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte(info))
+	if err != nil {
+		return nil, err
+	}
+	ct, err := snd.Seal(aad, plaintext)
+	if err != nil {
+		return nil, err
+	}
+	return append(enc, ct...), nil
+}
+
+// openWithAAD reverses sealWithAAD; a change of aad, info or the ciphertext
+// makes it fail.
+func openWithAAD(priv []byte, info string, aad, box []byte) ([]byte, error) {
+	if len(box) < hpkeEncSize {
+		return nil, errWrongKey
+	}
+	k, err := ecdh.X25519().NewPrivateKey(priv)
+	if err != nil {
+		return nil, fmt.Errorf("private key: %w", err)
+	}
+	sk, err := hpke.NewDHKEMPrivateKey(k)
+	if err != nil {
+		return nil, err
+	}
+	rcp, err := hpke.NewRecipient(box[:hpkeEncSize], sk, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte(info))
+	if err != nil {
+		return nil, err
+	}
+	return rcp.Open(aad, box[hpkeEncSize:])
 }
 
 // kek derives the key that wraps a person's private key:

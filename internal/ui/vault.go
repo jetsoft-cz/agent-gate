@@ -191,7 +191,7 @@ func (s *Server) vaultGrant(w http.ResponseWriter, r *http.Request, ss *session)
 }
 
 func (s *Server) vaultRemove(w http.ResponseWriter, r *http.Request, ss *session) {
-	n, err := s.gate.RemoveVaultPerson(r.Context(), ss.p, r.PostFormValue("oid"))
+	n, err := s.gate.RemoveVaultPerson(r.Context(), ss.p, r.PostFormValue("oid"), r.PostFormValue("recovery") == "yes")
 	var ge *gate.Error
 	switch {
 	case errors.As(err, &ge) && ge.Code == gate.CodeForbidden:

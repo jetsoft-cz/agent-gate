@@ -102,6 +102,12 @@ people are granted by an activated administrator, as in 0004.
   The same for a service principal's certificate (the gate creates the key, the person uploads the public
   certificate to Entra). Typed secrets remain for tokens and passwords that a system issues.
 
+
+*As built 2026-12-17 (§13):* all of the above, with these differences. The store need not be **open** to add a
+record (records are sealed to the store's public key), but the confirming passkey must be one that **holds** the store;
+the person need not be activated. The binding covers name, kind, username, URI, description (with the read-only and
+pin lines), the public half and who added it when. The gesture is bound to the change's hash, which covers the binding
+and a digest of the sealed record, not of the plain secret.
 ### 5.4 Recovery
 
 The recovery key opens S when every passkey is lost. `agent-gate recover` run **offline** on an
@@ -282,8 +288,8 @@ nothing without its owner's activation, never sees a secret, an address or a run
    runs as a container (targets still from an imported file).
 3. **Policy in the UI.** Pages for allowlists, rw filters, sources, all target kinds; import of a TOML; policy seal;
    passkey always required; secret entry and "generate key" in the UI; binding as associated data.
-   *(As built 2026-12-17, §12: everything but secret entry, "generate key" and binding as associated data, which
-   follow as a step of their own.)*
+   *(As built 2026-12-17: the policy in §12; secret entry, "generate key" and binding as associated data in §13, with the
+   `secrets` CLI removed.)*
 4. **Runners.** Dialer interface in the executors, tunnel protocol, registration and approval, gate identity key, `via`, runner page,
    local destination list and log.
 5. **Passbolt behind the passkey** (§5.5).
@@ -442,5 +448,93 @@ in the UI, the decisions are:
 - **A stored policy that does not validate** any more (e.g. after an upgrade with a stricter rule) is not put into
   effect: the gate runs with the bootstrap only and the settings page names the problem; an import or a change repairs it.
 - **Not built in this step:** entering secrets in the UI, "generate key", binding as associated data of the record
-  (§5.3); runners and `via` (§7); removing the VM documents (§10 step 6). The UI-side `Gate.SetAssignment` remains for a
+  (§5.3; built in §13); runners and `via` (§7); removing the VM documents (§10 step 6). The UI-side `Gate.SetAssignment` remains for a
   gate without a stored policy (tests) and is refused on one with a stored policy.
+
+## 13. As built: secrets in the UI (step 3, continued, 2026-12-17)
+
+Code: `internal/vault/local/store.go` and `crypto.go` (record format, binding), `internal/gate/secrets.go` (view,
+changes, generation), `internal/vault/accountkey.go` (Passbolt account key check), `internal/ui/secrets.go` (pages).
+Tests: `internal/vault/local/store_test.go`, `internal/gate/secrets_test.go`, `internal/ui/secrets_test.go`.
+
+### 13.1 Record format and binding (file version 3)
+
+Each record is sealed on its own with HPKE (DHKEM X25519, HKDF-SHA256, ChaCha20-Poly1305) to the store's public
+key, `info = "agent-gate local v3 record\x00"`, with associated data
+
+```
+"agent-gate record binding v3\x00" ‖ for each of
+    kind, name, username, uri, description, public, added_by, added_by_oid, added_at (UTC, RFC 3339 nano):
+    uint32 big-endian length ‖ bytes
+```
+
+`kind` is the name's prefix; the description carries the `agent-gate:read-only` and `agent-gate:tls-fingerprint`
+lines, so both are bound; `public` is the public half of a generated key (authorized_keys line, certificate PEM).
+Length prefixes make the encoding unambiguous. The plaintext is the secret alone. The file's `version` is 3;
+versions 1 and 2 are refused with a message naming the version – no migration (the secrets are entered again on
+the Secrets page; nothing was in production).
+
+### 13.2 A record that does not open
+
+Unlock **continues**: a record whose AEAD check fails (binding, secret or name changed in the file, a record moved
+under another name) is left out of the activation and returned to the gate, which writes an `error` audit record
+`vault_record_broken` per record and shows it on the Secrets page (“does not open”) until it is entered again or
+removed. A failing record never silently vanishes: it is named in the audit log and on the page, and a target using
+it fails at use with "no such credential". Refusing the whole unlock instead would let anybody able to write one byte
+of `secrets.json` take every credential away (a denial of service), without protecting anything more: the changed
+record is never used either way. Store-level failures (the person's grant, the store key, the file's structure)
+still refuse the unlock.
+
+### 13.3 A change and its gesture
+
+Add, replace, generate, the Passbolt account key and remove go through the same steps as a policy change (§12.3):
+prepare → review page → passkey ceremony → apply, one attempt per ceremony, a prepared change kept 15 minutes, at
+most 10 per person, only for the person who prepared it.
+
+- **Prepare** checks the form (kind, binding, a key that parses, a passphrase that opens the Passbolt key, a
+  certificate that matches its key), seals the record at once and wipes the plaintext. The prepared change holds the
+  binding and the sealed record only; the plain secret exists in the gate only during that request.
+- **Hash** = SHA-256 over length-prefixed fields: `"agent-gate secret change v1"`, operation, name, kind, username,
+  URI, description, public half, added by (name, oid), added at, the digest of the record it replaces or removes, and
+  the digest of the new sealed record (SHA-256 of its associated data and ciphertext). The hash is the passkey
+  challenge's content hash (request id `secret:<id>`). It binds the randomized ciphertext, not a hash of the plain
+  secret, so the hash shown on the page reveals nothing about a weak password.
+- **Who confirms:** an administrator, with a passkey that **holds the store** (the ceremony offers only such passkeys,
+  and the gate checks again after verification). A person whose passkey was never granted cannot write records.
+- **Activation is not required.** Records are sealed to the store's public key; adding one needs no open store, and
+  they are not part of the policy seal. The gesture already defeats a stolen session or a browser-driving agent
+  (H4, H9). Requiring an activation would also deadlock a gate with Passbolt: it cannot be unlocked while the
+  Passbolt account key is missing, and that key is entered here.
+- **Apply** writes only if the record is still what the change was prepared against (digest), so two
+  administrators cannot overwrite each other silently. A removal is refused (and re-checked at apply) while a target
+  or the Passbolt connection uses the record; the refusal lists the users.
+- **Audit** (`vault` records `record_added`, `record_replaced`, `record_generated`, `record_removed`): name, kind,
+  username, URI, read-only, pins, public fingerprint (SSH SHA256, certificate SHA-256, OpenPGP fingerprint) and the
+  change's hash; never the secret.
+
+### 13.4 Generated keys
+
+- **SSH:** Ed25519; the private key in OpenSSH format, unencrypted, sealed at once; the public line
+  `ssh-ed25519 AAAA… agent-gate:<name>` is part of the record (and its binding) and stays visible and downloadable.
+- **Service principal:** RSA 3072, a self-signed certificate (CN `agent-gate <name>`, client authentication, one
+  year); the record's secret is the key (PKCS#8) and the certificate as one PEM bundle, as minting expects; the
+  certificate is the public half, downloadable as PEM or CER. The existing expiry warning of minted credentials
+  applies.
+- **GitHub App:** not generated (GitHub creates the key); the form says to paste it.
+
+### 13.5 Removed
+
+- The `secrets` CLI (`add`, `seal`, `import`, `remove`, `list`, `revoke`, `passbolt-key`), the sealed bundle format
+  and the CLI's own audit file. The binary keeps `serve`, `check-config` and the offline `recover`.
+- `revoke` (taking the store from a person) exists in the UI already: the passkeys page's "Remove" in the list of
+  people who hold the store. It now refuses to remove the **last** person who holds the store unless the
+  administrator ticks that the recovery key is at hand (offline recovery is then the only way back).
+
+### 13.6 Residuals
+
+- The secret passes through the administrator's browser and the HTTP form parser (H9). Go strings cannot be wiped:
+  the parser's copy lives until the garbage collector frees it; the gate's own copies are wiped.
+- Records from Passbolt are not under this binding (their metadata is checked as before, 0002 §2).
+- Who may write `secrets.json` can still **delete** records or roll the file back to an older valid state; the
+  first is visible (missing record, audit of the failing target), the second is the rollback residual of §12.8.
+- Removing a person from the store has no passkey gesture (as before); it is administrator-only and audited.

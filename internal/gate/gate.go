@@ -201,6 +201,8 @@ type Gate struct {
 	// lv is the gate's own secret store with the optional Passbolt source
 	// (localvault.go); nil only in tests that activate through a vault Source.
 	lv *localVault
+	// sec holds the prepared changes of secrets (secrets.go).
+	sec secretState
 
 	// Passkeys at approval (passkeys.go).
 	pk      passkeys

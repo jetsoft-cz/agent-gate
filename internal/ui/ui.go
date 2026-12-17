@@ -136,7 +136,18 @@ type Gate interface {
 	BeginVaultGrant(ctx context.Context, p access.Principal, toOID string) (options, pending []byte, err error)
 	FinishVaultGrant(ctx context.Context, p access.Principal, toOID string, proof *gate.VaultProof) (int, error)
 	VaultPeople(p access.Principal) ([]gate.VaultPerson, error)
-	RemoveVaultPerson(ctx context.Context, p access.Principal, oid string) (int, error)
+	RemoveVaultPerson(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool) (int, error)
+
+	// The secrets of the gate's own store (gate/secrets.go): entered here,
+	// every change confirmed with a passkey that holds the store.
+	Secrets(p access.Principal) (*gate.SecretsView, error)
+	SecretPublic(p access.Principal, name string) (string, error)
+	PrepareSecret(ctx context.Context, p access.Principal, form gate.SecretForm) (*gate.SecretChange, error)
+	PrepareSecretRemove(ctx context.Context, p access.Principal, name string) (*gate.SecretChange, error)
+	SecretChangeGet(p access.Principal, id string) (*gate.SecretChange, error)
+	CancelSecretChange(p access.Principal, id string)
+	BeginSecretChange(ctx context.Context, p access.Principal, id string) (options, pending []byte, err error)
+	ApplySecretChange(ctx context.Context, p access.Principal, id, hash string, proof *gate.PasskeyProof) (*gate.SecretChange, error)
 
 	PasskeyHolders(p access.Principal) ([]gate.PasskeyHolder, error)
 	RemovePersonPasskeys(ctx context.Context, p access.Principal, oid string) (int, error)
@@ -318,6 +329,7 @@ func (s *Server) routes() []route {
 		{"POST " + path("/passkeys/people/remove"), s.withSession(s.passkeyPeopleRemove)},
 	}
 	rs = append(rs, s.vaultRoutes()...)
+	rs = append(rs, s.secretRoutes()...)
 	for _, f := range staticFiles {
 		rs = append(rs, route{"GET " + f.path, serveStatic(f.contentType, f.content)})
 	}

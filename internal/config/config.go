@@ -167,7 +167,7 @@ type Entra struct {
 
 // Passbolt is the optional Passbolt folder the gate loads credentials from,
 // in addition to its own store (0006 §5.5). The account's key is a record of
-// that store (agent-gate secrets passbolt-key), not part of the
+// that store (added on the settings page), not part of the
 // configuration.
 type Passbolt struct {
 	URL      string `toml:"url,omitempty"`
@@ -760,7 +760,7 @@ func (c *Config) policyErrors() []error {
 
 	// Passbolt is an optional additional source behind the passkey.
 	if c.Passbolt.Credential != "" {
-		add("passbolt.credential is no longer used: the Passbolt account key is a record of the gate's secret store (agent-gate secrets passbolt-key), nothing is sealed – remove it")
+		add("passbolt.credential is no longer used: the Passbolt account key is a record of the gate's secret store (added on the settings page), nothing is sealed – remove it")
 	}
 	if c.PassboltEnabled() {
 		if u, err := url.Parse(c.Passbolt.URL); err != nil || u.Scheme != "https" || u.Host == "" {
