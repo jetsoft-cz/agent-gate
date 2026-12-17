@@ -378,7 +378,8 @@ used with the gate at all (0006 H12 – *My passkeys* detects and says so).
    shows the store's **recovery key once**, on a page of its own: write it down or print it and **keep it offline** (a safe), then tick
    *I have stored the recovery key offline*. The gate does not keep the key and cannot show it again, not after a reload. It is the
    only way back when every passkey is lost (§15). Whoever holds it **and** a copy of `secrets.json` can read every secret.
-   Audited as `vault` / `created` (and `recovery_stored`), never with the key. Until you confirm that page the gate serves nothing else.
+   Audited as `vault` / `created` (and `recovery_stored`), never with the key. The confirmation is a step in
+   the UI and an audit record; the gate does not wait for it (a closed tab would otherwise lock a gate whose key cannot be shown again).
 3. **Dashboard → UNLOCK** with the passkey (an administrator without targets can unlock on a gate like this one – changing the
    policy needs a live unlock).
 4. **Further people** register a passkey and enrol it on *My passkeys*; an administrator who can unlock grants them the store

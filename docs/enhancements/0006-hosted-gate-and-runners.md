@@ -85,7 +85,8 @@ people choose weak ones. The recovery key (§5.4) covers the case of a lost pass
 
 There is no `secrets init`. The first person with the `agent-gate-admin` role who enrols a passkey creates the
 store in that step: the gate generates S and the recovery key pair, grants S to that passkey and shows the recovery
-key **once**, for the person to store offline. Until that page is confirmed the gate serves nothing else. Further
+key **once**, for the person to store offline. As built: the confirmation is a UI step and an
+audit record; the gate does not block on it (a closed tab would lock a gate whose key cannot be shown again). Further
 people are granted by an activated administrator, as in 0004.
 
 ### 5.3 Entering secrets
