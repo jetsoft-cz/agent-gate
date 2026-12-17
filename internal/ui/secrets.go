@@ -353,7 +353,7 @@ var adminSecretChangePage = parse("adminsecretchange", `{{template "start" .}}{{
 <dl class="facts"><div class="full"><dt>Change hash (sha256)</dt><dd class="mono">{{$c.Hash}}</dd></div></dl>
 <div class="actions">
 <form class="act act-reject" method="post" action="{{path "/settings/secrets/change/"}}{{$c.ID}}/cancel"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn-danger-outline btn-act">{{icon "x"}}Cancel</button></form>
-{{if .CanChange}}<form id="sc-{{$c.ID}}" class="act act-approve" method="post" action="{{path "/settings/secrets/change/"}}{{$c.ID}}/apply"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="hash" value="{{$c.Hash}}"><input type="hidden" name="passkey" value="">
+{{if .CanChange}}<form id="sc-{{$c.ID}}" class="act act-approve" method="post" action="{{path "/settings/secrets/change/"}}{{$c.ID}}/apply"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="hash" value="{{$c.Hash}}"><input type="hidden" name="passkey" value=""><input type="hidden" name="prf" value="">
 <button type="button" class="btn-approve btn-act" data-passkey-approve data-form="sc-{{$c.ID}}" data-begin="{{path "/settings/secrets/change/"}}{{$c.ID}}/begin" data-field="passkey">{{icon "key"}}Confirm with passkey</button>
 <span class="status-line" data-status role="status" aria-live="polite"></span>
 <noscript><span class="status-line">Confirming needs your passkey, and that needs JavaScript – enable it for this page.</span></noscript></form>
@@ -432,7 +432,7 @@ func (s *Server) secretChangeApply(w http.ResponseWriter, r *http.Request, ss *s
 		errorPage(w, http.StatusNotFound, "no such change")
 		return
 	}
-	proof := &gate.PasskeyProof{Response: []byte(r.PostFormValue("passkey"))}
+	proof := &gate.PasskeyProof{Response: []byte(r.PostFormValue("passkey")), PRF: r.PostFormValue("prf")}
 	if c != nil && c.requestID == "secret:"+id {
 		proof.Pending = c.pending
 	}

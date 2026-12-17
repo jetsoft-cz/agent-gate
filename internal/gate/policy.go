@@ -358,12 +358,18 @@ func (g *Gate) policyRefusal() error {
 
 // SourceLimits returns the source restrictions in effect for MCP and the UI
 // (the router asks on every request). They are honoured unverified while
-// nobody has unlocked since the start; while the seal does not match, the
-// UI is open to any source (so that an administrator can repair it) and MCP
-// is refused by the gate anyway.
+// nobody has unlocked since the start. While the seal does not match, the
+// verified ones stay if this process verified the policy before; if it
+// never did, the UI is open to any source (an administrator must reach it
+// to repair; Entra and the passkey still guard it – the policy_seal audit
+// record says so) and MCP is refused by the gate anyway.
 func (g *Gate) SourceLimits() (mcp, ui []netip.Prefix) {
 	cfg := g.conf()
-	if g.sealState() == SealMismatch {
+	s := &g.pol
+	s.mu.Lock()
+	open := s.dir != "" && s.state == SealMismatch && !s.verified
+	s.mu.Unlock()
+	if open {
 		return cfg.MCPAllowedSources(), nil
 	}
 	return cfg.MCPAllowedSources(), cfg.UIAllowedSources()
@@ -406,6 +412,11 @@ func (s *policyState) withKey(f func(key []byte) error) error {
 // administrator repairs it. It reports whether the policy may be used.
 func (g *Gate) verifyPolicy(ctx context.Context, key []byte) bool {
 	s := &g.pol
+	// defMu before pol.mu, the order of every other path (an agent's call
+	// holds defMu and asks the seal's state under pol.mu; applyPolicyChange
+	// takes both in this order). The other order deadlocks the gate.
+	g.defMu.Lock()
+	defer g.defMu.Unlock()
 	s.mu.Lock()
 	if s.dir == "" {
 		s.mu.Unlock()
@@ -416,6 +427,9 @@ func (g *Gate) verifyPolicy(ctx context.Context, key []byte) bool {
 	switch {
 	case jerr != nil:
 		notes = append(notes, "a journal of an interrupted change does not parse and was not used: "+jerr.Error())
+	case j != nil && s.verified && j.Revision < s.rev:
+		// a valid journal of an older revision is a replay: never written
+		notes = append(notes, fmt.Sprintf("a journal of an older revision (%d) than the one in effect (%d) was not used", j.Revision, s.rev))
 	case j != nil && verifySeal(key, &sealDoc{Version: sealVersion, Revision: j.Revision, MAC: j.MAC}, jfiles):
 		if err := completeJournal(s.dir, j.Revision, j.MAC, jfiles); err != nil {
 			notes = append(notes, "completing an interrupted change failed: "+err.Error())
@@ -451,13 +465,26 @@ func (g *Gate) verifyPolicy(ctx context.Context, key []byte) bool {
 		}
 		report := !s.reported
 		s.reported = true
+		// The configuration in effect is a verified one if this process
+		// ever verified (or wrote) the policy: then its source restrictions
+		// and its audit forwarding stay. Only an unverified one – what the
+		// files said at start – is let go (UI open to every source,
+		// forwarding off), so that changing the files cannot keep an
+		// administrator out or steer the forwarding.
+		verified := s.verified
 		cfg := g.conf()
 		s.mu.Unlock()
 		if report && g.Audit != nil {
+			effect := "the source restrictions and audit forwarding of the policy verified earlier stay in effect"
+			if !verified {
+				effect = "the UI source restriction (read unverified at start) is lifted and audit forwarding is stopped"
+			}
 			g.Audit.Record(clipEvent(audit.Event{Type: audit.TypeError, Code: "policy_seal", Message: "the stored policy does not verify: " + reason +
-				" – agents are refused until an administrator re-seals, restores or imports the policy"}))
+				" – agents are refused until an administrator re-seals, restores or imports the policy; " + effect}))
 		}
-		g.firePolicy(cfg, SealMismatch)
+		if !verified {
+			g.firePolicy(cfg, SealMismatch)
+		}
 		return false
 	}
 	changed := !files.equal(s.files) || !s.verified
@@ -466,7 +493,6 @@ func (g *Gate) verifyPolicy(ctx context.Context, key []byte) bool {
 		if perr != nil {
 			doc, a = newPolicyDoc(), &access.Assignments{}
 		}
-		g.defMu.Lock()
 		old := g.conf()
 		s.doc, s.files = doc, files
 		g.applyLocked(a)
@@ -474,7 +500,6 @@ func (g *Gate) verifyPolicy(ctx context.Context, key []byte) bool {
 			s.problem = perr.Error()
 		}
 		g.definitionsChangedLocked(ctx, access.Principal{}, old, g.conf())
-		g.defMu.Unlock()
 	}
 	s.rev, s.state, s.verified, s.mismatch, s.reported = seal.Revision, SealOK, true, nil, false
 	if len(notes) > 0 && g.Audit != nil {
@@ -1354,15 +1379,7 @@ func (g *Gate) BeginPolicyChange(ctx context.Context, p access.Principal, id str
 	if err != nil {
 		return nil, nil, err
 	}
-	svc, err := g.passkeyService()
-	if err != nil {
-		return nil, nil, errPasskeyUnavailable(err)
-	}
-	options, pending, err = svc.BeginApproval(p.OID, b)
-	if err != nil {
-		return nil, nil, g.passkeyError(err)
-	}
-	return options, pending, nil
+	return g.beginHolder(p, b)
 }
 
 // ApplyPolicyChange puts p's prepared change into effect. In order: p is an
@@ -1409,7 +1426,7 @@ func (g *Gate) applyPolicyChange(ctx context.Context, p access.Principal, src ne
 	if active, _, _ := g.vault.Status(p.OID); !active {
 		return errNeedActivation()
 	}
-	use, err := g.verifyCeremony(ctx, p, policyBinding(c), "", "", proof)
+	use, _, err := g.verifyHolder(ctx, p, policyBinding(c), "", "", proof)
 	if err != nil {
 		return err
 	}
@@ -1482,10 +1499,9 @@ func (g *Gate) applyPolicyChange(ctx context.Context, p access.Principal, src ne
 			s.mismatch.disk = d
 		}
 		s.reported = true
-		cfg := g.conf()
 		s.mu.Unlock()
+		// the verified configuration stays in effect (sources, forwarding)
 		g.record(ctx, p, audit.Event{Type: audit.TypeError, Code: "policy_write", Message: werr.Error()})
-		g.firePolicy(cfg, SealMismatch)
 		return &Error{Code: CodeUnavailable, err: werr, Msg: "the policy could not be written – agents are refused until it is repaired (unlock again to complete it, or import)"}
 	}
 	old := g.conf()
@@ -1527,13 +1543,6 @@ func changeSubject(c *PolicyChange) string {
 	return strings.Join(c.changed, ", ")
 }
 
-func shortHash(h string) string {
-	if h == "" {
-		return "none"
-	}
-	return h[:12]
-}
-
 // PolicyStatus is the state of the policy for the server log: its revision,
 // the seal's state, a problem that keeps it out of effect, the number of
 // targets in effect.
@@ -1553,4 +1562,17 @@ func (s *policyState) stored() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.dir != ""
+}
+
+// operatorText returns an administrator's free text of a target (its
+// description, its notes for agents) for a sheet or a list – or "" while the
+// stored policy is not verified (before the first unlock, or while its seal
+// does not match): text read from files that anybody able to write the
+// state directory could have written is not put in front of an agent.
+func (g *Gate) operatorText(s string) string {
+	switch g.sealState() {
+	case SealNone, SealOK:
+		return s
+	}
+	return ""
 }

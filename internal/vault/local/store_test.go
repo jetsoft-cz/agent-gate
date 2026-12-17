@@ -265,10 +265,83 @@ func TestTampering(t *testing.T) {
 		pk := f.granted(alice)
 		_, pub := keyPair()
 		edit(f, func(d *fileDoc) { d.Store.PublicKey = b64(pub) })
-		if _, err := f.unlock(alice, pk); !errors.Is(err, ErrCorrupt) {
+		// the person's key is bound to the store's key (version 4)
+		if _, err := f.unlock(alice, pk); !errors.Is(err, ErrWrongKey) {
 			t.Fatalf("got %v", err)
 		}
 	})
+	t.Run("store substituted with every grant", func(t *testing.T) {
+		// A writer of the file puts a store key of their own and encrypts it
+		// to every person's (public) key: the file is consistent, but the
+		// people's wrapped keys were made for the real store key.
+		f := newFixture(t)
+		pk := f.granted(alice)
+		sPriv, sPub := keyPair()
+		edit(f, func(d *fileDoc) {
+			d.Store.PublicKey = b64(sPub)
+			pub, _ := unb64(d.People[alice][0].PublicKey, "", KeySize)
+			box, err := sealTo(pub, personInfo(alice, pk.id), sPriv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.People[alice][0].StoreKey = b64(box)
+		})
+		if _, err := f.unlock(alice, pk); !errors.Is(err, ErrWrongKey) {
+			t.Fatalf("unlock: got %v", err)
+		}
+		if _, _, err := f.s.Holder(alice, pk.id, pk.prf); !errors.Is(err, ErrWrongKey) {
+			t.Fatalf("holder: got %v", err)
+		}
+	})
+	t.Run("person public key replaced", func(t *testing.T) {
+		// a grant would encrypt the store key to whatever public key the
+		// file names; the entry's own key must be the one that opens
+		f := newFixture(t)
+		apk := f.granted(alice)
+		bpk := f.enrolled(bob)
+		_, evil := keyPair()
+		edit(f, func(d *fileDoc) { d.People[bob][0].PublicKey = b64(evil) })
+		if _, err := f.s.Enroll(bob, bpk.id, bpk.prf, t0); err != nil {
+			t.Fatal(err) // the entry no longer opens as it is: it is made again
+		}
+		info, _ := f.s.Info()
+		if info.Person(bob).Granted() {
+			t.Fatal("granted")
+		}
+		// a grant to entries nobody confirmed is refused
+		n, err := f.s.GrantTrusted(alice, apk.id, apk.prf, bob, t0, func(string, string) bool { return false })
+		if n != 0 || !errors.Is(err, ErrUnconfirmed) {
+			t.Fatalf("grant to an unconfirmed entry: n %d, %v", n, err)
+		}
+	})
+}
+
+func TestEnrollKeyProvesThePublicKey(t *testing.T) {
+	f := newFixture(t)
+	apk := f.granted(alice)
+	bpk := newPasskey()
+	_, pub, err := f.s.EnrollKey(bob, bpk.id, bpk.prf, t0)
+	if err != nil || pub == "" {
+		t.Fatal(pub, err)
+	}
+	already, pub2, err := f.s.EnrollKey(bob, bpk.id, bpk.prf, t0)
+	if err != nil || !already || pub2 != pub {
+		t.Fatal(already, pub2, err)
+	}
+	trust := func(cred, key string) bool { return cred == b64(bpk.id) && key == pub }
+	if n, err := f.s.GrantTrusted(alice, apk.id, apk.prf, bob, t0, trust); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if _, err := f.unlock(bob, bpk); err != nil {
+		t.Fatal(err)
+	}
+	storePub, seal, err := f.s.Holder(bob, bpk.id, bpk.prf)
+	if err != nil || storePub == "" || len(seal) != KeySize {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.Holder(bob, bpk.id, random(KeySize)); !errors.Is(err, ErrWrongKey) {
+		t.Fatalf("holder with another PRF output: %v", err)
+	}
 }
 
 func unlockBroken(f *fixture, oid string, pk passkey) (map[string]vault.Resource, []BrokenRecord, error) {
@@ -541,7 +614,7 @@ func TestFileProblems(t *testing.T) {
 	for name, content := range map[string]string{
 		"not json":      "{",
 		"unknown field": strings.Replace(string(good), `"version"`, `"extra": 1, "version"`, 1),
-		"other version": strings.Replace(string(good), `"version": 3`, `"version": 4`, 1),
+		"other version": strings.Replace(string(good), `"version": 4`, `"version": 5`, 1),
 		"trailing data": string(good) + "{}",
 	} {
 		if err := os.WriteFile(f.s.Path(), []byte(content), 0o600); err != nil {

@@ -125,7 +125,9 @@ type Gate interface {
 	Passkeys(p access.Principal) ([]passkey.Credential, error)
 	BeginPasskeyRegistration(ctx context.Context, p access.Principal) (options, pending []byte, err error)
 	FinishPasskeyRegistration(ctx context.Context, p access.Principal, pending, response []byte, label string) (passkey.Credential, error)
-	RemovePasskey(ctx context.Context, p access.Principal, credentialID string) error
+	RemovePasskey(ctx context.Context, p access.Principal, credentialID string, proof *gate.PasskeyProof) error
+	PasskeyRemovalNeedsGesture(p access.Principal, credentialID string) bool
+	BeginRemovePasskey(ctx context.Context, p access.Principal, credentialID string) (options, pending []byte, err error)
 	// The gate's own secret store, unlocked with a passkey (vault.go).
 	VaultAccess(p access.Principal) gate.VaultAccess
 	BeginVaultUnlock(ctx context.Context, p access.Principal) (options, pending []byte, err error)
@@ -136,7 +138,8 @@ type Gate interface {
 	BeginVaultGrant(ctx context.Context, p access.Principal, toOID string) (options, pending []byte, err error)
 	FinishVaultGrant(ctx context.Context, p access.Principal, toOID string, proof *gate.VaultProof) (int, error)
 	VaultPeople(p access.Principal) ([]gate.VaultPerson, error)
-	RemoveVaultPerson(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool) (int, error)
+	BeginRemoveVaultPerson(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool) (options, pending []byte, err error)
+	RemoveVaultPerson(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool, proof *gate.PasskeyProof) (int, error)
 
 	// The secrets of the gate's own store (gate/secrets.go): entered here,
 	// every change confirmed with a passkey that holds the store.
@@ -158,7 +161,8 @@ type Gate interface {
 	DismissRunner(ctx context.Context, p access.Principal, id string) error
 
 	PasskeyHolders(p access.Principal) ([]gate.PasskeyHolder, error)
-	RemovePersonPasskeys(ctx context.Context, p access.Principal, oid string) (int, error)
+	BeginRemovePersonPasskeys(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool) (options, pending []byte, err error)
+	RemovePersonPasskeys(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool, proof *gate.PasskeyProof) (int, error)
 
 	// RecordUnauthenticated audits a request refused before sign-in within the
 	// process-wide budget for unauthenticated requests.
@@ -333,7 +337,9 @@ func (s *Server) routes() []route {
 		{"POST " + path("/passkeys/step-up"), s.withSession(s.passkeyStepUp)},
 		{"POST " + path("/passkeys/register/begin"), s.withSession(s.passkeyRegisterBegin)},
 		{"POST " + path("/passkeys/register"), s.withSession(s.passkeyRegister)},
+		{"POST " + path("/passkeys/remove/begin"), s.withSession(s.passkeyRemoveBegin)},
 		{"POST " + path("/passkeys/remove"), s.withSession(s.passkeyRemove)},
+		{"POST " + path("/passkeys/people/remove/begin"), s.withSession(s.passkeyPeopleRemoveBegin)},
 		{"POST " + path("/passkeys/people/remove"), s.withSession(s.passkeyPeopleRemove)},
 	}
 	rs = append(rs, s.vaultRoutes()...)

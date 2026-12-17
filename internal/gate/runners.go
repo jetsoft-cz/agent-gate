@@ -211,6 +211,11 @@ func (g *Gate) takeIdentity(records map[string]vault.Resource, sealKey []byte) (
 		vault.Wipe(e.Secret)
 		if perr != nil {
 			clear(priv)
+			if errors.Is(perr, local.ErrConflict) {
+				// the record is there but did not open (changed, damaged, or
+				// sealed to another store): it is not overwritten
+				return nil, &audit.Event{Type: audit.TypeError, Code: "gate_identity", Message: "the gate's identity record in secrets.json does not open (changed, damaged or sealed to another store) – runners cannot be used until it is replaced: remove the record gate:identity from secrets.json and unlock (a new key is generated; put its public key into every runner's gate_key), see docs/runner.md"}
+			}
 			return nil, &audit.Event{Type: audit.TypeError, Code: "gate_identity", Message: "storing the gate's identity key failed: " + perr.Error()}
 		}
 		return priv, &audit.Event{Type: audit.TypeVault, Code: "gate_identity", Message: "the gate's identity key for runners was generated: " + e.Public}

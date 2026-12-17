@@ -213,7 +213,7 @@ func TestPasskeyApprovalInUI(t *testing.T) {
 		t.Fatal("second begin did not replace the first")
 	}
 	// answering the first (replaced) ceremony fails, and the attempt clears the session
-	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}, "passkey": {string(a.Assert(t, []byte(opts1), []byte(alice.OID), passkeytest.Tweak{}))}})
+	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}, "passkey": {string(a.Assert(t, []byte(opts1), []byte(alice.OID), passkeytest.Tweak{}))}, "prf": {a.PRF(t, []byte(opts1))}})
 	if b.session(t).approval != nil || e.state(t, r.ID) != approval.Pending {
 		t.Fatal("finish attempt did not clear the ceremony / approved a replaced ceremony")
 	}
@@ -221,7 +221,7 @@ func TestPasskeyApprovalInUI(t *testing.T) {
 		t.Fatalf("message: %s", page)
 	}
 	// the ceremony was deleted: the right answer to the second one now fails too
-	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}, "passkey": {string(a.Assert(t, []byte(opts2), []byte(alice.OID), passkeytest.Tweak{}))}})
+	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}, "passkey": {string(a.Assert(t, []byte(opts2), []byte(alice.OID), passkeytest.Tweak{}))}, "prf": {a.PRF(t, []byte(opts2))}})
 	if e.state(t, r.ID) != approval.Pending {
 		t.Fatal("approved without a ceremony in the session")
 	}
@@ -229,7 +229,7 @@ func TestPasskeyApprovalInUI(t *testing.T) {
 	// the full flow
 	_, opts := b.beginApproval(t, r.ID)
 	pend := b.session(t).approval.pending
-	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}, "passkey": {string(a.Assert(t, []byte(opts), []byte(alice.OID), passkeytest.Tweak{}))}})
+	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}, "passkey": {string(a.Assert(t, []byte(opts), []byte(alice.OID), passkeytest.Tweak{}))}, "prf": {a.PRF(t, []byte(opts))}})
 	if _, page := b.get(t, "/rw/"+r.ID); !strings.Contains(page, "approved – running") && !strings.Contains(page, "approved by") {
 		t.Fatalf("approval: %s", page)
 	}
@@ -295,7 +295,7 @@ func TestPasskeyRoutesRefuse(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"publicKey"`) {
 		t.Fatalf("same-origin begin: %d %s", resp.StatusCode, body)
 	}
-	resp, _ = b.do(t, "POST", finish, b.form("hash", r.Hash, "passkey", string(a.Assert(t, []byte(body), []byte(alice.OID), passkeytest.Tweak{}))), own)
+	resp, _ = b.do(t, "POST", finish, b.form("hash", r.Hash, "passkey", string(a.Assert(t, []byte(body), []byte(alice.OID), passkeytest.Tweak{})), "prf", a.PRF(t, []byte(body))), own)
 	if resp.StatusCode != http.StatusSeeOther || e.state(t, r.ID) == approval.Pending {
 		t.Fatalf("same-origin finish: %d %s", resp.StatusCode, e.state(t, r.ID))
 	}
@@ -502,7 +502,14 @@ func TestPasskeyManagementUI(t *testing.T) {
 	if resp, _ := ad.do(t, "POST", "/passkeys/people/remove", url.Values{"oid": {alice.OID}}, nil); resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("remove all without the form token: %d", resp.StatusCode)
 	}
-	resp, _ := ad.do(t, "POST", "/passkeys/people/remove", ad.form("oid", alice.OID), nil)
+	// a signed-in session alone removes nothing: the gesture is needed
+	ad.do(t, "POST", "/passkeys/people/remove", ad.form("oid", alice.OID), nil)
+	if cs, _ := e.Gate.Passkeys(principalOf(alice)); len(cs) == 0 {
+		t.Fatal("removed without a gesture")
+	}
+	f := ad.gestureForm(t, ad.passkey(t), admin, "/passkeys/people/remove/begin", "oid", alice.OID)
+	f.Set("csrf", ad.csrf)
+	resp, _ := ad.do(t, "POST", "/passkeys/people/remove", f, nil)
 	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != path("/passkeys") {
 		t.Fatalf("remove all: %d %s", resp.StatusCode, resp.Header.Get("Location"))
 	}

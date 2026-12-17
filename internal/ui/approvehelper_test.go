@@ -36,6 +36,7 @@ func (b *browser) approveForm(t *testing.T, id string, form url.Values) url.Valu
 	}
 	if resp, opts := b.beginApproval(t, id); resp.StatusCode == http.StatusOK {
 		form.Set("passkey", string(a.Assert(t, []byte(opts), []byte(p.OID), passkeytest.Tweak{})))
+		form.Set("prf", a.PRF(t, []byte(opts)))
 	}
 	return form
 }

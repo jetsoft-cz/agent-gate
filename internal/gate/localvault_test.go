@@ -309,16 +309,34 @@ func TestLocalVaultGrantAndRemove(t *testing.T) {
 	}
 
 	// Removing a passkey drops its enrolment; removing the person locks them.
-	if err := e.g.RemovePasskey(ctx, erin, passkeytest.B64(ae2.CredID)); err != nil {
+	// it holds the store: without the gesture refused, with it removed
+	if err := e.g.RemovePasskey(ctx, erin, passkeytest.B64(ae2.CredID), nil); code(err) != CodePasskeyRequired {
+		t.Fatalf("removing a passkey that holds the store without a gesture: %v", err)
+	}
+	if err := e.g.RemovePasskey(ctx, erin, passkeytest.B64(ae2.CredID), gesture(t, erin, ae2, func() ([]byte, []byte, error) {
+		return e.g.BeginRemovePasskey(ctx, erin, passkeytest.B64(ae2.CredID))
+	})); err != nil {
 		t.Fatal(err)
 	}
 	if va := e.g.VaultAccess(erin); len(va.Passkeys) != 1 || !va.CanUnlock {
 		t.Fatalf("after removing one passkey: %+v", va)
 	}
-	if _, err := e.g.RemoveVaultPerson(ctx, erin, erin.OID, false); code(err) != CodeForbidden {
+	if _, err := e.g.RemoveVaultPerson(ctx, erin, erin.OID, false, nil); code(err) != CodeForbidden {
 		t.Fatalf("member removing a person: %v", err)
 	}
-	if n, err := e.g.RemoveVaultPerson(ctx, boss, erin.OID, false); err != nil || n != 1 {
+	// a signed-in session alone (an agent in the administrator's browser)
+	// cannot take the store from anybody
+	if _, err := e.g.RemoveVaultPerson(ctx, boss, erin.OID, false, nil); code(err) != CodePasskeyRequired {
+		t.Fatalf("remove person without a gesture: %v", err)
+	}
+	// a gesture for another person does not remove this one
+	other := gesture(t, boss, ab, func() ([]byte, []byte, error) { return e.g.BeginRemoveVaultPerson(ctx, boss, alice.OID, false) })
+	if _, err := e.g.RemoveVaultPerson(ctx, boss, erin.OID, false, other); code(err) != CodePasskeyFailed {
+		t.Fatalf("gesture of another removal: %v", err)
+	}
+	if n, err := e.g.RemoveVaultPerson(ctx, boss, erin.OID, false, gesture(t, boss, ab, func() ([]byte, []byte, error) {
+		return e.g.BeginRemoveVaultPerson(ctx, boss, erin.OID, false)
+	})); err != nil || n != 1 {
 		t.Fatalf("remove person: %d %v", n, err)
 	}
 	if e.active(t, erin) {
@@ -489,13 +507,27 @@ func TestLocalVaultRemoveLastHolder(t *testing.T) {
 	if err != nil || len(people) != 1 || !people[0].LastHolder {
 		t.Fatalf("people: %+v %v", people, err)
 	}
-	if _, err := e.g.RemoveVaultPerson(ctx, root, root.OID, false); code(err) != CodeConflict || !strings.Contains(err.Error(), "recovery key") {
+	if _, _, err := e.g.BeginRemoveVaultPerson(ctx, root, root.OID, false); code(err) != CodeConflict || !strings.Contains(err.Error(), "recovery key") {
 		t.Fatalf("removing the last holder: %v", err)
+	}
+	// nor by removing all their passkeys, or their own last one
+	if _, _, err := e.g.BeginRemovePersonPasskeys(ctx, root, root.OID, false); code(err) != CodeConflict {
+		t.Fatalf("removing the last holder's passkeys: %v", err)
+	}
+	if _, _, err := e.g.BeginRemovePasskey(ctx, root, passkeytest.B64(e.rootKey.CredID)); code(err) != CodeConflict {
+		t.Fatalf("the last holder removing their last passkey: %v", err)
+	}
+	if err := e.g.RemovePasskey(ctx, root, passkeytest.B64(e.rootKey.CredID), nil); code(err) != CodeConflict {
+		t.Fatalf("the last holder removing their last passkey: %v", err)
 	}
 	if info, _ := e.store.Info(); !info.Person(root.OID).Granted() {
 		t.Fatal("removed anyway")
 	}
-	if n, err := e.g.RemoveVaultPerson(ctx, root, root.OID, true); err != nil || n != 1 {
+	// the gesture binds the confirmation: one made without it does not
+	// serve a removal with it, and the other way round
+	if n, err := e.g.RemoveVaultPerson(ctx, root, root.OID, true, gesture(t, root, e.rootKey, func() ([]byte, []byte, error) {
+		return e.g.BeginRemoveVaultPerson(ctx, root, root.OID, true)
+	})); err != nil || n != 1 {
 		t.Fatalf("with the recovery key at hand: %d %v", n, err)
 	}
 }

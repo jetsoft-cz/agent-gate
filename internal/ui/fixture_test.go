@@ -116,7 +116,10 @@ func (f *fakeGate) VaultPeople(p access.Principal) ([]gate.VaultPerson, error) {
 	}
 	return []gate.VaultPerson{{OID: fixAdmin.OID, Name: fixAdmin.Name, Granted: 2}, {OID: fixMember.OID, Name: fixMember.Name, Granted: 1, Waiting: 1}, {OID: fixOther.OID, Waiting: 1}}, nil
 }
-func (f *fakeGate) RemoveVaultPerson(context.Context, access.Principal, string, bool) (int, error) {
+func (f *fakeGate) BeginRemoveVaultPerson(context.Context, access.Principal, string, bool) ([]byte, []byte, error) {
+	return nil, nil, errPreviewVault
+}
+func (f *fakeGate) RemoveVaultPerson(context.Context, access.Principal, string, bool, *gate.PasskeyProof) (int, error) {
 	return 0, errPreviewVault
 }
 
@@ -482,7 +485,11 @@ func (f *fakeGate) BeginPasskeyRegistration(ctx context.Context, p access.Princi
 func (f *fakeGate) FinishPasskeyRegistration(ctx context.Context, p access.Principal, pending, response []byte, label string) (passkey.Credential, error) {
 	return passkey.Credential{}, preview("no passkey ceremonies in the preview")
 }
-func (f *fakeGate) RemovePasskey(ctx context.Context, p access.Principal, id string) error {
+func (f *fakeGate) PasskeyRemovalNeedsGesture(access.Principal, string) bool { return false }
+func (f *fakeGate) BeginRemovePasskey(context.Context, access.Principal, string) ([]byte, []byte, error) {
+	return nil, nil, preview("no passkey ceremonies in the preview")
+}
+func (f *fakeGate) RemovePasskey(ctx context.Context, p access.Principal, id string, proof *gate.PasskeyProof) error {
 	return preview("nothing is removed")
 }
 func (f *fakeGate) PasskeyHolders(p access.Principal) ([]gate.PasskeyHolder, error) {
@@ -495,7 +502,10 @@ func (f *fakeGate) PasskeyHolders(p access.Principal) ([]gate.PasskeyHolder, err
 	}
 	return hs, nil
 }
-func (f *fakeGate) RemovePersonPasskeys(ctx context.Context, p access.Principal, oid string) (int, error) {
+func (f *fakeGate) BeginRemovePersonPasskeys(context.Context, access.Principal, string, bool) ([]byte, []byte, error) {
+	return nil, nil, preview("no passkey ceremonies in the preview")
+}
+func (f *fakeGate) RemovePersonPasskeys(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool, proof *gate.PasskeyProof) (int, error) {
 	return 0, preview("nothing is removed")
 }
 func (f *fakeGate) RecordUnauthenticated(e audit.Event) ratelimit.Decision { return ratelimit.Record }

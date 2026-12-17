@@ -39,7 +39,7 @@ func (e *polEnv) confirmSecret(t *testing.T, p access.Principal, a *passkeytest.
 	if err != nil {
 		return nil, err
 	}
-	return e.g.ApplySecretChange(ctx, p, c.ID, c.Hash, &PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{})})
+	return e.g.ApplySecretChange(ctx, p, c.ID, c.Hash, &PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{}), PRF: a.PRF(t, opts)})
 }
 
 func (e *polEnv) putSecret(t *testing.T, form SecretForm) *SecretChange {
@@ -105,7 +105,7 @@ func TestSecretPutReplaceRemove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof := &PasskeyProof{Pending: pend, Response: e.rootKey.Assert(t, opts, []byte(root.OID), passkeytest.Tweak{})}
+	proof := &PasskeyProof{Pending: pend, Response: e.rootKey.Assert(t, opts, []byte(root.OID), passkeytest.Tweak{}), PRF: e.rootKey.PRF(t, opts)}
 	if _, err := e.g.ApplySecretChange(ctx, root, c.ID, strings.Repeat("0", 64), proof); code(err) != CodeConflict {
 		t.Fatalf("wrong hash: %v", err)
 	}
@@ -252,7 +252,7 @@ func TestSecretRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof := &PasskeyProof{Pending: pend, Response: e.rootKey.Assert(t, opts, []byte(root.OID), passkeytest.Tweak{})}
+	proof := &PasskeyProof{Pending: pend, Response: e.rootKey.Assert(t, opts, []byte(root.OID), passkeytest.Tweak{}), PRF: e.rootKey.PRF(t, opts)}
 	if _, err := e.g.ApplySecretChange(ctx, root, c3.ID, c3.Hash, proof); code(err) != CodePasskeyFailed {
 		t.Fatalf("ceremony of another change: %v", err)
 	}

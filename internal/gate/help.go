@@ -271,7 +271,7 @@ func (g *Gate) TargetSheet(ctx context.Context, p access.Principal, target strin
 
 // sheet builds the sheet of a target p is authorized to see.
 func (g *Gate) sheet(p access.Principal, name string, t config.Target) *TargetSheet {
-	s := &TargetSheet{Name: name, Kind: t.Kind, Description: t.Description, AgentNotes: t.AgentNotes,
+	s := &TargetSheet{Name: name, Kind: t.Kind, Description: g.operatorText(t.Description), AgentNotes: g.operatorText(t.AgentNotes),
 		TTL: g.conf().TargetTTL(name), UIURL: g.UIURL}
 	if until, live := g.liveFor(p, name); live {
 		s.Active, s.Until = true, until

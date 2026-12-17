@@ -36,7 +36,8 @@ import (
 //	                                                                                 the response shows the recovery key once)
 //	              POST /passkeys/vault/recovery         (field stored=yes: the recovery key was stored offline)
 //	grant         POST /passkeys/vault/grant/begin    → POST /passkeys/vault/grant     (field oid)
-//	remove person POST /passkeys/vault/remove                                        (administrators)
+//	remove person POST /passkeys/vault/remove/begin   → POST /passkeys/vault/remove    (administrators; a gesture with a
+//	                                                                                 passkey that holds the store – passkeys.go)
 
 // vaultCeremony is a vault ceremony in flight: what it was begun for and the
 // pending blob.
@@ -55,6 +56,7 @@ func (s *Server) vaultRoutes() []route {
 		{"POST " + path("/passkeys/vault/recovery"), s.withSession(s.vaultRecoveryConfirm)},
 		{"POST " + path("/passkeys/vault/grant/begin"), s.withSession(s.vaultGrantBegin)},
 		{"POST " + path("/passkeys/vault/grant"), s.withSession(s.vaultGrant)},
+		{"POST " + path("/passkeys/vault/remove/begin"), s.withSession(s.vaultRemoveBegin)},
 		{"POST " + path("/passkeys/vault/remove"), s.withSession(s.vaultRemove)},
 	}
 }
@@ -190,8 +192,15 @@ func (s *Server) vaultGrant(w http.ResponseWriter, r *http.Request, ss *session)
 	http.Redirect(w, r, path("/passkeys"), http.StatusSeeOther)
 }
 
+func (s *Server) vaultRemoveBegin(w http.ResponseWriter, r *http.Request, ss *session) {
+	oid, rec := r.PostFormValue("oid"), recoveryField(r)
+	options, pending, err := s.gate.BeginRemoveVaultPerson(r.Context(), ss.p, oid, rec)
+	s.beginGesture(w, ss, gestureKey("vault-remove", oid, strconv.FormatBool(rec)), options, pending, err)
+}
+
 func (s *Server) vaultRemove(w http.ResponseWriter, r *http.Request, ss *session) {
-	n, err := s.gate.RemoveVaultPerson(r.Context(), ss.p, r.PostFormValue("oid"), r.PostFormValue("recovery") == "yes")
+	oid, rec := r.PostFormValue("oid"), recoveryField(r)
+	n, err := s.gate.RemoveVaultPerson(r.Context(), ss.p, oid, rec, s.gestureProof(r, ss, gestureKey("vault-remove", oid, strconv.FormatBool(rec))))
 	var ge *gate.Error
 	switch {
 	case errors.As(err, &ge) && ge.Code == gate.CodeForbidden:

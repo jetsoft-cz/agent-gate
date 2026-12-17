@@ -585,7 +585,7 @@ func (g *Gate) rwPut(ctx context.Context, l *lease, pf *approval.PutFile) approv
 	if err != nil || res.ExitCode != 0 {
 		why := ""
 		if err != nil {
-			why = err.Error()
+			why = stepError(err, m)
 		} else {
 			why = fmt.Sprintf("exit code %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
 		}
@@ -594,7 +594,7 @@ func (g *Gate) rwPut(ctx context.Context, l *lease, pf *approval.PutFile) approv
 	res, err = g.putSSH(ctx, l, key, putInstallCmd(tmp, pf.Dest, pf.Mode, pf.Old.Owner, pf.Old.Exists), nil)
 	switch {
 	case err != nil:
-		return fail("installing the file failed (%s); the outcome is uncertain – read %q before submitting again.%s", clipText(err.Error(), 512), pf.Dest, cleanup())
+		return fail("installing the file failed (%s); the outcome is uncertain – read %q before submitting again.%s", clipText(stepError(err, m), 512), pf.Dest, cleanup())
 	case res.ExitCode == installChanged:
 		return approval.StepResult{Error: errTargetChanged(pf.Dest, "it appeared, disappeared or changed type while it was written") + cleanup()}
 	case res.ExitCode != 0:

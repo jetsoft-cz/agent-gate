@@ -436,7 +436,7 @@ var adminPolicyChangePage = parse("adminpolicychange", `{{template "start" .}}{{
 <div><dt>Policy revision</dt><dd>{{$c.Revision}}</dd></div><div><dt>Prepared</dt><dd>{{ts $c.Created}}</dd></div><div><dt>Expires</dt><dd>{{ts $c.Expires}}</dd></div></dl>
 <div class="actions">
 <form id="pc-cancel" class="act act-reject" method="post" action="{{path "/settings/change/"}}{{$c.ID}}/cancel"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn-danger-outline btn-act">{{icon "x"}}Cancel</button></form>
-{{if .HasPasskey}}<form id="pc-{{$c.ID}}" class="act act-approve" method="post" action="{{path "/settings/change/"}}{{$c.ID}}/apply"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="hash" value="{{$c.Hash}}"><input type="hidden" name="passkey" value="">
+{{if .HasPasskey}}<form id="pc-{{$c.ID}}" class="act act-approve" method="post" action="{{path "/settings/change/"}}{{$c.ID}}/apply"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="hash" value="{{$c.Hash}}"><input type="hidden" name="passkey" value=""><input type="hidden" name="prf" value="">
 <button type="button" class="btn-approve btn-act" data-passkey-approve data-form="pc-{{$c.ID}}" data-begin="{{path "/settings/change/"}}{{$c.ID}}/begin" data-field="passkey">{{icon "key"}}Confirm with passkey</button>
 <span class="status-line" data-status role="status" aria-live="polite"></span>
 <noscript><span class="status-line">Confirming needs your passkey, and that needs JavaScript – enable it for this page.</span></noscript></form>
@@ -532,7 +532,7 @@ func (s *Server) policyChangeApply(w http.ResponseWriter, r *http.Request, ss *s
 		errorPage(w, http.StatusNotFound, "no such policy change")
 		return
 	}
-	proof := &gate.PasskeyProof{Response: []byte(r.PostFormValue("passkey"))}
+	proof := &gate.PasskeyProof{Response: []byte(r.PostFormValue("passkey")), PRF: r.PostFormValue("prf")}
 	if c != nil && c.requestID == "policy:"+id {
 		proof.Pending = c.pending
 	}

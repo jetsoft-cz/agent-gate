@@ -98,6 +98,35 @@ type localVault struct {
 	// identityProblemMsg is what the last unlock found wrong with the gate's
 	// identity record (runners.go); "" when it was fine.
 	identityProblemMsg string
+
+	// confirmed are the waiting entries whose public key an enrolment in
+	// this process proved (local.Store.EnrollKey): oid NUL credential →
+	// public key, both base64url as in the file. A grant encrypts the store
+	// key only to these – never to a public key secrets.json merely names,
+	// which whoever can write the file could have put there. Not kept across
+	// a restart: a person whose passkey waits enrols it again.
+	confirmed map[string]string
+}
+
+func confirmKey(oid, credential string) string { return oid + "\x00" + credential }
+
+func (lv *localVault) confirm(oid string, credentialID []byte, publicKey string) {
+	lv.mu.Lock()
+	defer lv.mu.Unlock()
+	if lv.confirmed == nil || len(lv.confirmed) >= 10000 {
+		lv.confirmed = map[string]string{}
+	}
+	lv.confirmed[confirmKey(oid, base64.RawURLEncoding.EncodeToString(credentialID))] = publicKey
+}
+
+// trusted is the trust filter of a grant to oid (local.Store.GrantTrusted).
+func (lv *localVault) trusted(oid string) func(credential, publicKey string) bool {
+	return func(credential, publicKey string) bool {
+		lv.mu.Lock()
+		defer lv.mu.Unlock()
+		k, ok := lv.confirmed[confirmKey(oid, credential)]
+		return ok && k == publicKey
+	}
 }
 
 // pb is the Passbolt source in effect (nil: the store alone).
@@ -152,6 +181,9 @@ type VaultProof struct {
 	Pending  []byte
 	Response []byte
 	PRF      string
+	// target and request label the audit record of a suspected clone
+	// (a gesture for a write request – holder.go).
+	target, request string
 }
 
 // What a vault ceremony is for, as its binding.
@@ -197,6 +229,9 @@ func (g *Gate) vaultError(err error) *Error {
 		return &Error{Code: CodePasskeyFailed, err: err, Msg: "this passkey does not open its entry in the secret store (the browser returned other key material than at the enrolment, or the entry was changed) – enrol it again on " + g.passkeyPage()}
 	case errors.Is(err, local.ErrNothingToGrant):
 		return &Error{Code: CodeBadRequest, err: err, Msg: "that person has no enrolled passkey waiting for a grant"}
+	case errors.Is(err, local.ErrUnconfirmed):
+		return &Error{Code: CodeConflict, err: err, Msg: "the waiting passkey was not enrolled since the gate last started (or its entry was changed) – the person enrols it again on " + g.passkeyPage() + ", then grant"}
+
 	case errors.Is(err, local.ErrLimit):
 		return &Error{Code: CodeBadRequest, err: err, Msg: "the secret store's limit is reached: " + err.Error()}
 	case errors.Is(err, local.ErrNoStore):
@@ -273,12 +308,13 @@ func (g *Gate) verifyVault(ctx context.Context, p access.Principal, b passkey.Bi
 	}
 	use, err = svc.FinishVault(p.OID, b, proof.Pending, proof.Response, g.now())
 	if errors.Is(err, passkey.ErrCloneSuspected) {
-		g.record(ctx, p, audit.Event{Type: audit.TypeError, Code: "passkey_clone_suspected",
+		g.record(ctx, p, audit.Event{Type: audit.TypeError, Code: "passkey_clone_suspected", Target: proof.target, Request: proof.request,
 			Message: err.Error() + " – two copies of this passkey may exist; remove it and register a new one"})
 	}
 	switch {
 	case errors.Is(err, passkey.ErrNoCredentials), errors.Is(err, passkey.ErrFileProblem):
 		return use, nil, nil, g.passkeyError(err)
+
 	case err != nil:
 		return use, nil, nil, &Error{Code: CodePasskeyFailed, err: err, Msg: "the passkey check failed – start again"}
 	}
@@ -423,6 +459,14 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 	if fetchErr == nil && sealKey != nil {
 		g.pol.setKey(sealKey) // held while anybody is activated (dropped with the secrets)
 		g.setIdentity(ctx, p, identity, identityEvent)
+		// The keys are handed over after the activation took effect, outside
+		// the vault's lock: a lock or expiry in between already ran OnWipe /
+		// OnEnd and found nothing to drop. Checked after setting them, so a
+		// lock that comes later drops them itself.
+		if !g.vault.Loaded() {
+			g.pol.dropKey()
+			g.hub.Lock()
+		}
 		g.lv.opened(broken, fromPassbolt, g.now())
 		g.auditBroken(ctx, p, broken)
 	} else {
@@ -577,10 +621,12 @@ func (g *Gate) finishVaultEnroll(ctx context.Context, p access.Principal, proof 
 			return VaultEnrolled{}, g.vaultError(err)
 		}
 	}
-	out.Already, err = g.lv.store.Enroll(p.OID, credentialID, prf, g.now())
+	var pub string
+	out.Already, pub, err = g.lv.store.EnrollKey(p.OID, credentialID, prf, g.now())
 	if err != nil {
 		return VaultEnrolled{}, g.vaultError(err)
 	}
+	g.lv.confirm(p.OID, credentialID, pub)
 	if !out.Already {
 		g.record(ctx, p, audit.Event{Type: audit.TypeVault, Code: "enrolled", Message: fmt.Sprintf(
 			"passkey %q (credential %s) enrolled for unlocking the secret store; it opens nothing until it is granted",
@@ -621,6 +667,14 @@ func (g *Gate) beginVaultGrant(p access.Principal, toOID string) (options, pendi
 	if !slices.ContainsFunc(to.Passkeys, func(e local.Enrollment) bool { return !e.Granted }) {
 		return nil, nil, g.vaultError(fmt.Errorf("%w: %s", local.ErrNothingToGrant, toOID))
 	}
+	// said before the gesture; FinishVaultGrant checks it on the file again
+	trust := g.lv.trusted(toOID)
+	if !slices.ContainsFunc(to.Passkeys, func(e local.Enrollment) bool {
+		return !e.Granted && trust(base64.RawURLEncoding.EncodeToString(e.CredentialID), e.PublicKey)
+	}) {
+		return nil, nil, g.vaultError(fmt.Errorf("%w: %s", local.ErrUnconfirmed, toOID))
+	}
+
 	var only [][]byte
 	for _, e := range info.Person(p.OID).Passkeys {
 		if e.Granted {
@@ -659,7 +713,7 @@ func (g *Gate) finishVaultGrant(ctx context.Context, p access.Principal, toOID s
 		return 0, err
 	}
 	defer vault.Wipe(prf)
-	n, err := g.lv.store.Grant(p.OID, credentialID, prf, toOID, g.now())
+	n, err := g.lv.store.GrantTrusted(p.OID, credentialID, prf, toOID, g.now(), g.lv.trusted(toOID))
 	if err != nil {
 		return 0, g.vaultError(err)
 	}
@@ -795,21 +849,24 @@ func (g *Gate) VaultPeople(p access.Principal) ([]VaultPerson, error) {
 // recovery key) gives it back. That removal is refused unless
 // recoveryAtHand says the administrator has made sure the recovery key is
 // available (the form's explicit confirmation).
-func (g *Gate) RemoveVaultPerson(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool) (int, error) {
-	if !access.IsAdmin(p) {
-		g.denied(ctx, p, "vault_remove_person", "", "", CodeForbidden)
-		return 0, errf(CodeForbidden, "administrators only")
+//
+// It is a gesture with the administrator's own passkey that holds the store
+// (holder.go), bound to the person and the recovery confirmation
+// (BeginRemoveVaultPerson): an agent driving a signed-in administrator's
+// browser could otherwise take the store from everybody – ticking the
+// confirmation as well – and leave it to the offline recovery.
+func (g *Gate) RemoveVaultPerson(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool, proof *PasskeyProof) (int, error) {
+	if err := g.mayRemoveVaultPerson(ctx, p, oid, recoveryAtHand); err != nil {
+		return 0, err
 	}
-	if g.lv == nil {
-		return 0, errNotLocal()
+	use, _, err := g.verifyHolder(ctx, p, removeVaultBinding(oid, recoveryAtHand), "", "", proof)
+	if err != nil {
+		g.vaultDenied(ctx, p, "vault_remove_person", err)
+		return 0, err
 	}
-	if info, err := g.lv.store.Info(); err == nil && info.Person(oid).Granted() && !recoveryAtHand {
-		others := slices.ContainsFunc(info.People, func(x local.Person) bool { return x.OID != oid && x.Granted() })
-		if !others {
-			ge := errf(CodeConflict, "%s is the last person who holds the secret store: after the removal nobody can unlock or grant it, and only the offline recovery with the recovery key gives it back – confirm that the recovery key is at hand, or grant the store to somebody else first", g.personLabel(oid))
-			g.vaultDenied(ctx, p, "vault_remove_person", ge)
-			return 0, ge
-		}
+	// again after the gesture: the store may have changed meanwhile
+	if err := g.mayRemoveVaultPerson(ctx, p, oid, recoveryAtHand); err != nil {
+		return 0, err
 	}
 	n, err := g.lv.store.RemovePerson(oid)
 	if err != nil {
@@ -819,8 +876,73 @@ func (g *Gate) RemoveVaultPerson(ctx context.Context, p access.Principal, oid st
 	}
 	g.vault.Lock(oid)
 	g.record(ctx, p, audit.Event{Type: audit.TypeVault, Code: "removed", Message: fmt.Sprintf(
-		"%d passkey(s) of %s removed from the secret store by an administrator; their activation ended", n, g.personLabel(oid))})
+		"%d passkey(s) of %s removed from the secret store by an administrator, with passkey %q (%s)%s; their activation ended",
+		n, g.personLabel(oid), use.Label, shortID(use.CredentialID), recoveryNote(recoveryAtHand))})
 	return n, nil
+}
+
+func recoveryNote(recoveryAtHand bool) string {
+	if recoveryAtHand {
+		return ", confirming that the recovery key is at hand"
+	}
+	return ""
+}
+
+func removeVaultBinding(oid string, recoveryAtHand bool) passkey.Binding {
+	return actionBinding("vault-remove", oid, recoveryNote(recoveryAtHand))
+}
+
+// BeginRemoveVaultPerson starts the gesture of RemoveVaultPerson; the
+// refusals that need no gesture come first.
+func (g *Gate) BeginRemoveVaultPerson(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool) (options, pending []byte, err error) {
+	if err := g.mayRemoveVaultPerson(ctx, p, oid, recoveryAtHand); err != nil {
+		return nil, nil, err
+	}
+	options, pending, err = g.beginHolder(p, removeVaultBinding(oid, recoveryAtHand))
+	if err != nil {
+		g.vaultDenied(ctx, p, "vault_remove_person_begin", err)
+	}
+	return options, pending, err
+}
+
+func (g *Gate) mayRemoveVaultPerson(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool) error {
+	if !access.IsAdmin(p) {
+		g.denied(ctx, p, "vault_remove_person", "", "", CodeForbidden)
+		return errf(CodeForbidden, "administrators only")
+	}
+	if g.lv == nil {
+		return errNotLocal()
+	}
+	if err := g.lastHolderCheck(oid, nil, recoveryAtHand); err != nil {
+		g.vaultDenied(ctx, p, "vault_remove_person", err)
+		return err
+	}
+	return nil
+}
+
+// lastHolderCheck refuses a removal (the person oid from the store, or only
+// their passkey credentialID) that would leave nobody who holds the store,
+// unless recoveryAtHand: only the offline recovery would then give it back.
+func (g *Gate) lastHolderCheck(oid string, credentialID []byte, recoveryAtHand bool) error {
+	if g.lv == nil || recoveryAtHand {
+		return nil
+	}
+	info, err := g.lv.store.Info()
+	if err != nil {
+		return nil // no store, nothing to lose; a broken one is reported where it is used
+	}
+	left := false
+	for _, x := range info.People {
+		for _, e := range x.Passkeys {
+			if e.Granted && !(x.OID == oid && (credentialID == nil || bytes.Equal(e.CredentialID, credentialID))) {
+				left = true
+			}
+		}
+	}
+	if left || !info.Person(oid).Granted() {
+		return nil
+	}
+	return errf(CodeConflict, "%s holds the secret store as the last person: after the removal nobody can unlock or grant it, and only the offline recovery with the recovery key gives it back – confirm that the recovery key is at hand, or grant the store to somebody else first", g.personLabel(oid))
 }
 
 // vaultForget drops a removed passkey from the secret store too (its entry

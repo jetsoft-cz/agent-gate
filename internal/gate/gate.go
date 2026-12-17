@@ -826,7 +826,7 @@ func (g *Gate) Status(p access.Principal) (*Status, error) {
 		if !ok {
 			continue
 		}
-		ti := TargetInfo{Name: name, Kind: t.Kind, Description: t.Description, ROMode: t.RO.Mode}
+		ti := TargetInfo{Name: name, Kind: t.Kind, Description: g.operatorText(t.Description), ROMode: t.RO.Mode}
 		if sc, err := g.access.WriteScope(p, name); err == nil {
 			ti.RW, ti.RWScope = true, RWUnrestricted
 			if !sc.Unrestricted {

@@ -72,7 +72,7 @@ func (e *pkEnv) proof(t *testing.T, p access.Principal, id string, a *passkeytes
 	if err != nil {
 		t.Fatalf("begin approval: %v", err)
 	}
-	return &PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{})}
+	return &PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{}), PRF: a.PRF(t, opts)}
 }
 
 func (e *pkEnv) state(t *testing.T, id string) string {
@@ -188,7 +188,7 @@ func (e *pkEnv) proofFor(t *testing.T, p access.Principal, b passkey.Binding, a 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{})}
+	return &PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{}), PRF: a.PRF(t, opts)}
 }
 
 func TestPasskeyApprovalBypasses(t *testing.T) {
@@ -213,7 +213,7 @@ func TestPasskeyApprovalBypasses(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.mustRefuse(t, "another person's authenticator", alice, r1,
-		&PasskeyProof{Pending: pend, Response: d.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{})}, CodePasskeyFailed)
+		&PasskeyProof{Pending: pend, Response: d.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{}), PRF: d.PRF(t, opts)}, CodePasskeyFailed)
 	// erin cannot even start a ceremony for alice's request: not_found
 	if _, _, err := e.g.BeginPasskeyApproval(context.Background(), erin, r1.ID); code(err) != CodeNotFound {
 		t.Fatalf("erin begins for alice's request: %v", err)
@@ -234,9 +234,9 @@ func TestPasskeyApprovalBypasses(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.mustRefuse(t, "first try, wrong authenticator", alice, r1,
-		&PasskeyProof{Pending: pend, Response: d.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{})}, CodePasskeyFailed)
+		&PasskeyProof{Pending: pend, Response: d.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{}), PRF: d.PRF(t, opts)}, CodePasskeyFailed)
 	e.mustRefuse(t, "reuse after a failure", alice, r1,
-		&PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{})}, CodePasskeyFailed)
+		&PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{}), PRF: a.PRF(t, opts)}, CodePasskeyFailed)
 
 	// reuse after a successful verification: the passkey verified, but the
 	// approval failed later (the hash the person saw differs); the request
@@ -293,7 +293,7 @@ func TestPasskeyCloneSuspected(t *testing.T) {
 	}
 	stale := a.Counter // the counter stored at registration: not increased
 	e.mustRefuse(t, "counter did not increase", alice, r,
-		&PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{Counter: &stale})}, CodePasskeyFailed)
+		&PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{Counter: &stale}), PRF: a.PRF(t, opts)}, CodePasskeyFailed)
 	found := false
 	for _, ev := range e.rec.all() {
 		if ev.Type == audit.TypeError && ev.Code == "passkey_clone_suspected" && ev.Request == r.ID && ev.Principal == alice.OID {
@@ -485,27 +485,34 @@ func TestPasskeyManagement(t *testing.T) {
 		t.Fatalf("registration reuse: %v", err)
 	}
 	// erin cannot remove alice's passkey; alice removes her own
-	if err := e.g.RemovePasskey(ctx, erin, ca.IDString()); code(err) != CodeNotFound {
+	if err := e.g.RemovePasskey(ctx, erin, ca.IDString(), nil); code(err) != CodeNotFound {
 		t.Fatalf("erin removes alice's: %v", err)
 	}
-	if err := e.g.RemovePasskey(ctx, alice, ca.IDString()); err != nil {
+	if err := e.g.RemovePasskey(ctx, alice, ca.IDString(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.g.RemovePasskey(ctx, alice, "not base64!"); code(err) != CodeNotFound {
+	if err := e.g.RemovePasskey(ctx, alice, "not base64!", nil); code(err) != CodeNotFound {
 		t.Fatalf("garbage id: %v", err)
 	}
 	// administrators: overview and removal; members may not
 	if _, err := e.g.PasskeyHolders(alice); code(err) != CodeForbidden {
 		t.Fatalf("member overview: %v", err)
 	}
-	if _, err := e.g.RemovePersonPasskeys(ctx, alice, erin.OID); code(err) != CodeForbidden {
+	if _, err := e.g.RemovePersonPasskeys(ctx, alice, erin.OID, false, nil); code(err) != CodeForbidden {
 		t.Fatalf("member removal: %v", err)
 	}
 	hs, err := e.g.PasskeyHolders(admin)
 	if err != nil || len(hs) != 2 || hs[0].OID != alice.OID || hs[0].Count != 1 || hs[0].Name != "Alice" || hs[1].Count != 1 {
 		t.Fatalf("holders %+v %v", hs, err)
 	}
-	if n, err := e.g.RemovePersonPasskeys(ctx, admin, erin.OID); err != nil || n != 1 {
+	if _, err := e.g.RemovePersonPasskeys(ctx, admin, erin.OID, false, nil); code(err) == "" {
+		t.Fatal("admin removal without a gesture")
+	}
+	ka := passkeytest.New(t, false)
+	e.register(t, admin, ka, "admin")
+	if n, err := e.g.RemovePersonPasskeys(ctx, admin, erin.OID, false, gesture(t, admin, ka, func() ([]byte, []byte, error) {
+		return e.g.BeginRemovePersonPasskeys(ctx, admin, erin.OID, false)
+	})); err != nil || n != 1 {
 		t.Fatalf("admin removal: %d %v", n, err)
 	}
 	var types []string
@@ -516,7 +523,7 @@ func TestPasskeyManagement(t *testing.T) {
 		}
 	}
 	want := []string{"passkey_registered/oid-alice", "passkey_registered/oid-alice", "passkey_registered/oid-erin",
-		"passkey_removed/oid-alice", "passkey_removed/oid-admin"}
+		"passkey_removed/oid-alice", "passkey_registered/oid-admin", "passkey_removed/oid-admin"}
 	if strings.Join(types, ",") != strings.Join(want, ",") {
 		t.Fatalf("records %v", types)
 	}

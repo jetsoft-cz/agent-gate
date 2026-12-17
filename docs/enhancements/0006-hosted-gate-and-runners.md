@@ -420,7 +420,9 @@ mismatched. The `Status` of a person (the dashboard) is not refused.
 Nothing is served to agents before an unlock. But three settings act from the start, read from the unverified files:
 `ui_allowed_sources`, `mcp_allowed_sources` and audit forwarding. A mismatch at the first unlock reverts them: the UI
 is open to every source (an administrator must reach it to repair; Entra and the passkey still guard it), MCP keeps
-its restriction and is refused by the gate anyway, forwarding stops. Passbolt is used only after verification.
+its restriction and is refused by the gate anyway, forwarding stops. A mismatch after this process verified the policy
+reverts nothing: the verified restrictions and forwarding stay (§15). Passbolt is used only after verification. The
+operator's free text of a target (description, agent notes) is not shown to agents until the policy is verified.
 
 ### 12.7 The former rules of UI targets
 
@@ -447,8 +449,9 @@ in the UI, the decisions are:
   the revision in the store's own sealed data, or an external append-only log); not done. The audit record of every
   change (with its revision) is the check – another reason for forwarding (H11).
 - **`passkeys.json` is outside the seal.** Somebody who can write the directory can add a passkey for an
-  administrator's `oid`; to use it for a policy change they also need that administrator's Entra session and a live
-  activation (S). The same was true of write approvals before. Candidate for the seal later.
+  administrator's `oid`. Since the review (§15) such a passkey confirms nothing: every gesture must open the secret
+  store. It can still be listed on the page and sign nothing; removing it is the person's own (no gesture needed for a
+  passkey that holds no store).
 - **Comments are not kept** across export / import (each definition is stored as written in the editor, but an
   import takes the tables, not the comments between them).
 - **A stored policy that does not validate** any more (e.g. after an upgrade with a stricter rule) is not put into
@@ -463,7 +466,7 @@ Code: `internal/vault/local/store.go` and `crypto.go` (record format, binding), 
 changes, generation), `internal/vault/accountkey.go` (Passbolt account key check), `internal/ui/secrets.go` (pages).
 Tests: `internal/vault/local/store_test.go`, `internal/gate/secrets_test.go`, `internal/ui/secrets_test.go`.
 
-### 13.1 Record format and binding (file version 3)
+### 13.1 Record format and binding (file version 3; 4 since §15)
 
 Each record is sealed on its own with HPKE (DHKEM X25519, HKDF-SHA256, ChaCha20-Poly1305) to the store's public
 key, `info = "agent-gate local v3 record\x00"`, with associated data
@@ -543,7 +546,10 @@ most 10 per person, only for the person who prepared it.
 - Records from Passbolt are not under this binding (their metadata is checked as before, 0002 §2).
 - Who may write `secrets.json` can still **delete** records or roll the file back to an older valid state; the
   first is visible (missing record, audit of the failing target), the second is the rollback residual of §12.8.
-- Removing a person from the store has no passkey gesture (as before); it is administrator-only and audited.
+- ~~Removing a person from the store has no passkey gesture.~~ Changed in §15: it needs a gesture with a passkey that
+  holds the store, bound to the person and the recovery confirmation.
+- A secret is entered with a passkey that holds the store; since §15 the gate also checks that the store it is sealed
+  to is the store that passkey opens.
 
 ## 14. As built: runners (step 6, 2026-12-17)
 
@@ -666,3 +672,51 @@ The old process treats 4005 as `rejected` (60 s): two processes with one key tak
 - The gate's proof is per connection and per open; it is not repeated during a long stream.
 - The race detector could not be run on the development machine (no C toolchain for cgo); the tests were run
   repeatedly instead.
+
+## 15. Review of the whole (2026-12-17)
+
+An adversarial review of the whole branch, against: the agent with an MCP token (a), an agent driving a signed-in
+administrator's browser without a passkey gesture (b), write access to the state directory without a passkey (c), a
+member (d), an unauthenticated client (e), a rogue runner (f), an imposter gate (g), a client bypassing the trusted
+proxy (h). The trade-offs of §9 (H1–H13) were not counted as findings.
+
+### 15.1 Findings and fixes
+
+| # | Severity | Finding | Fix | Test |
+|---|---|---|---|---|
+| 1 | High | A passkey written into `passkeys.json` (c) could confirm policy changes and secret changes and approve writes in a session driven by (b): only its registration was checked | every gesture that confirms something is a *holder gesture*: the ceremony asks for the PRF output, which must open the person's entry of the store (`gate/holder.go`); approving, policy and secret changes, removals | `gate/review_test.go` `TestPlantedPasskeyCannot*` |
+| 2 | High | (c) could replace the store's key pair in `secrets.json` (new public key, every person's store-key box re-sealed to it): the next unlock opened the attacker's store, its key keyed the policy seal (a forged policy then verified) and new secrets were sealed to the attacker | file version 4: the person key's AAD binds the store's public key, and the opened person key must match its public key; a gesture compares the store key it opens with the one in memory (`vault_substituted`); a secret is written only when sealed to the store the passkey opened | `vault/local/store_test.go` `store substituted with every grant`, `person public key replaced`, `TestEnrollKeyProvesThePublicKey` |
+| 3 | High | A grant sealed the store to the waiting entry's public key as read from the file: (c) could put a key of their own there and receive the store at the administrator's next grant | a grant seals only to an entry this process saw enrolled with its passkey (`localVault.confirmed`, `Store.GrantTrusted`); otherwise the person enrols again (`ErrUnconfirmed`, refused before the gesture) | `TestGrantOnlyToConfirmedEnrolment`, store tests |
+| 4 | High | Lock-order inversion: `verifyPolicy` took `pol.mu` then `defMu`, a write request's checks `defMu` (read) then `pol.mu`: an unlock during agent traffic could deadlock the gate | `verifyPolicy` takes `defMu` first | `TestVerifyPolicyLockOrder` (fails within 60 s with the old order) |
+| 5 | Medium | (b) could take the store from people (`RemoveVaultPerson`), remove all of a person's passkeys (which also removed their store entries without the last-holder check) and remove a passkey that holds the store, without a gesture | holder gesture bound to the action, the person and the recovery confirmation; the last-holder check on every removal path | `TestLocalVaultGrantAndRemove`, `TestLocalVaultRemoveLastHolder`, `TestPasskeyManagement`, UI tests |
+| 6 | Medium | An unlock that finished after a lock installed the seal key and the gate's identity key with nobody activated | dropped again when the vault is not loaded after the unlock | – (race window; reviewed) |
+| 7 | Medium | A seal mismatch lifted the UI source restriction and stopped audit forwarding even when this process had verified the policy: (c) could open the UI and silence forwarding by changing a byte | only a policy never verified since the start is reverted; the `policy_seal` record says which | `TestMismatchAfterVerificationKeepsSources` |
+| 8 | Medium | Target descriptions and agent notes (unverified operator text) were served to agents before the seal was verified or while it mismatched | `Gate.operatorText`: left out unless the seal is ok (or there is no stored policy) | `TestMismatchAfterVerificationKeepsSources` |
+| 9 | Medium | The runner hub refused every connection from a source over the failure limit before the hello: junk from a shared address kept approved runners out | the limit is decided after the hello: approved keys are served, others refused | `TestHubFailuresPerSource` |
+| 10 | Low | Runners were matched by their 64-bit id only, never the whole key; a pending entry could be taken over by another key with the same id | whole-key comparison for control, stream and pending | `TestHubComparesTheWholeKey` |
+| 11 | Low | An older journal could be replayed after a verification and rewritten | a journal older than the verified revision is ignored (noted) | reviewed |
+| 12 | Low | `put_file` errors used `err.Error()` and could show a runner's details to the agent | `stepError` as in other steps | reviewed |
+| 13 | Low | An identity record that does not open gave "storing … failed: conflict" | names the record and the repair | reviewed |
+| 14 | Low | `Hub.Close` could race a closer's `WaitGroup.Go` | closers started after `Close` run untracked | `go test -count=3` |
+| 15 | Low | Settings example `tcp+tls://` (not a valid scheme); dead `shortHash` | `syslog+tls://`; removed | – |
+
+Existing `secrets.json` files of version 3 are refused (no migration; nothing in production): the store is created
+again and the secrets entered again. Every gesture now needs a passkey enrolled for the store (PRF); a person who
+registered a passkey but does not hold the store cannot approve.
+
+### 15.2 Residuals that remain open
+
+| Severity | Residual |
+|---|---|
+| Medium | Rollback to an older validly sealed state across a restart (§12.8) – unchanged |
+| Medium | The offline `recover` command grants to the waiting entry of the file it is given without the enrolment check: run it on a fresh copy, after checking who waits |
+| Low | Social engineering of a grant: an administrator grants to whoever is waiting under a person's name; the page shows the passkey's label and date only |
+| Low | A passkey written into `passkeys.json` is listed on the person's page (it confirms nothing) |
+| Low | Runner side: one goroutine per open before the checks (`runner.go`), the hello names the destination list before the gate has proven itself, the Runners page shows the key the runner reported |
+| Low | Pending runner registrations can be churned by many keys (bounded, rate-limited; an approved runner is unaffected) |
+| Low | `trusted_proxy_hops ≥ 1` with the gate also directly reachable lets a client choose its source address; only documented (deploy.md) |
+| Low | `SameDest` compares host names with Unicode case folding |
+| Low | Lock, lock-all, rejecting a write, dismissing a pending runner, confirming the recovery key and exporting the policy need no gesture (none grants anything) |
+
+To verify by hand: a real browser with a real passkey (PRF on every gesture: approve, policy change, secret change,
+removals), the gate on App Service behind its proxy, and a real runner (approval, an imposter gate, a shared address).

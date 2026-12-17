@@ -100,8 +100,9 @@ func serve(args []string) {
 
 	// Audit forwarding follows the policy (OnPolicy): switched on, changed
 	// or off whenever the policy in effect changes. Before the first unlock
-	// the stored setting is used unverified; a policy whose seal does not
-	// match switches it off.
+	// the stored setting is used unverified; a seal mismatch switches it off
+	// only if this process never verified the policy (gate.verifyPolicy: a
+	// verified forwarding stays, so changing the files cannot silence it).
 	fw := &forwarding{log: auditLog}
 	defer fw.close()
 	g.AuditForward = fw

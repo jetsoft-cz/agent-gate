@@ -18,9 +18,12 @@
   }
 
   async function begin(url, form) {
+    // the form's own fields (what the ceremony is for: the person, the
+    // passkey, the recovery confirmation), never a response or a PRF output
     const body = new URLSearchParams();
-    body.set("csrf", form.elements.csrf.value);
-    if (form.elements.oid) { body.set("oid", form.elements.oid.value); } // a grant names the person it is for
+    new FormData(form).forEach(function (v, k) {
+      if (typeof v === "string" && k !== "passkey" && k !== "prf" && k !== "response" && k !== "otp") { body.set(k, v); }
+    });
     const r = await fetch(url, {
       method: "POST", body: body, credentials: "same-origin",
       headers: { "Accept": "application/json" }
@@ -49,7 +52,7 @@
         setStatus(btn, "waiting for your passkey…");
         try {
           const options = await begin(btn.getAttribute("data-begin"), form);
-          form.elements[btn.getAttribute("data-field")].value = await run(options);
+          form.elements[btn.getAttribute("data-field")].value = await run(options, form);
           form.submit();
         } catch (e) {
           setStatus(btn, "not done: " + (e && e.message ? e.message : String(e)));
@@ -221,7 +224,19 @@
 
   function init() {
     busyForms();
-    wire("[data-passkey-approve]", function (o) { return window.agentGatePasskey.approve(o); });
+    // A gesture with a passkey that holds the gate's secret store: the
+    // options ask for the PRF, whose output goes into the form's "prf" field
+    // (the gate opens the store key with it to check the passkey holds it).
+    wire("[data-passkey-approve]", async function (o, form) {
+      const pk = JSON.parse(o).publicKey;
+      if (pk && pk.extensions && pk.extensions.prf && form.elements.prf) {
+        const out = await window.agentGatePasskey.unlock(o);
+        form.elements.prf.value = out.prf;
+        return out.response;
+      }
+      return window.agentGatePasskey.approve(o);
+    });
+
     wire("[data-passkey-register]", function (o) { return window.agentGatePasskey.register(o); });
     wireUnlock();
     localize();

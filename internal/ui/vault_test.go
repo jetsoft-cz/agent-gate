@@ -148,7 +148,26 @@ func TestVaultUnlockInUI(t *testing.T) {
 	if _, page := ab.get(t, "/passkeys"); !strings.Contains(page, "who can unlock") || !strings.Contains(page, alice.OID) {
 		t.Fatalf("admin's passkeys page: %s", page)
 	}
+	// without a gesture (a signed-in session alone) nothing is removed
 	if resp := ab.action(t, "/passkeys/vault/remove", url.Values{"oid": {alice.OID}}); resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("admin removing a person: %d", resp.StatusCode)
+	}
+	if _, page := b.get(t, "/"); !strings.Contains(page, "active until") {
+		t.Fatal("removed without a gesture")
+	}
+	// the administrator's own passkey that holds the store
+	aa := passkeytest.New(t, false)
+	ab.registerPasskey(t, admin, aa, "Admin")
+	if code, _, page := ab.ceremony(t, aa, admin, "/passkeys/vault/enroll/begin", "/passkeys/vault/enroll"); code != 200 {
+		t.Fatalf("admin enrolment: %d %s", code, page)
+	}
+	if _, err := store.GrantWithRecovery(recovery, admin.OID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, page := ab.get(t, "/passkeys"); !strings.Contains(page, `data-begin="/admin/passkeys/vault/remove/begin"`) {
+		t.Fatalf("remove without the gesture button: %s", page)
+	}
+	if resp := ab.action(t, "/passkeys/vault/remove", ab.gestureForm(t, aa, admin, "/passkeys/vault/remove/begin", "oid", alice.OID)); resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("admin removing a person: %d", resp.StatusCode)
 	}
 	if _, page := b.get(t, "/"); strings.Contains(page, "active until") {

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -333,13 +332,35 @@ func TestHubFailuresPerSource(t *testing.T) {
 	for range 3 {
 		e.connect(t, r, proto.PurposeControl, "", func(m *proto.Msg) { m.Sig[0] ^= 1 })
 	}
-	resp, err := http.Get(e.srv.URL + proto.ControlPath)
-	if err != nil {
-		t.Fatal(err)
+	// a source over the limit: an unknown key is refused after its hello …
+	if c := e.connect(t, newFakeRunner(), proto.PurposeControl, "", nil); c.closeCode != proto.CloseRateLimited {
+		t.Fatalf("unknown key from a limited source: close %d", c.closeCode)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" {
-		t.Fatalf("status %d", resp.StatusCode)
+	// … an approved runner behind the same address is served (junk from a
+	// shared NAT must not keep it out)
+	ok := newFakeRunner()
+	e.approve(ok)
+	e.control(t, ok)
+}
+
+// The id is a prefix of the key's hash: a key that is not the approved one
+// is refused even under the approved runner's id.
+func TestHubComparesTheWholeKey(t *testing.T) {
+	e := newHub(t, Limits{})
+	r := newFakeRunner()
+	e.approve(r)
+	if !e.h.isApproved(r.pub) {
+		t.Fatal("approved runner")
+	}
+	e.h.mu.Lock()
+	other := newFakeRunner()
+	e.h.runners[proto.RunnerID(other.pub)] = e.h.runners[proto.RunnerID(r.pub)] // as if the ids collided
+	e.h.mu.Unlock()
+	if e.h.isApproved(other.pub) {
+		t.Fatal("another key under the same id is approved")
+	}
+	if c := e.connect(t, other, proto.PurposeControl, "", nil); c.closeCode != proto.CloseInvalid {
+		t.Fatalf("another key under the same id: close %d %+v", c.closeCode, c.first)
 	}
 }
 

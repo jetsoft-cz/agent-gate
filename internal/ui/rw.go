@@ -225,7 +225,7 @@ func (s *Server) rwApprove(w http.ResponseWriter, r *http.Request, ss *session) 
 	// refuses (passkey_required)
 	var proof *gate.PasskeyProof
 	if resp := r.PostFormValue("passkey"); resp != "" {
-		proof = &gate.PasskeyProof{Response: []byte(resp)}
+		proof = &gate.PasskeyProof{Response: []byte(resp), PRF: r.PostFormValue("prf")}
 		if c != nil {
 			proof.Pending = c.pending // the gate checks it is bound to this request
 		}

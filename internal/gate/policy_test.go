@@ -112,7 +112,7 @@ func (e *polEnv) confirm(t *testing.T, p access.Principal, a *passkeytest.Authen
 	if err != nil {
 		return err
 	}
-	return e.g.ApplyPolicyChange(ctx, p, adminAddr, c.ID, c.Hash, &PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{})})
+	return e.g.ApplyPolicyChange(ctx, p, adminAddr, c.ID, c.Hash, &PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{}), PRF: a.PRF(t, opts)})
 }
 
 // must prepares with prepare and confirms as root; the change must apply.
@@ -327,7 +327,7 @@ func TestPolicyChangeRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrong := &PasskeyProof{Pending: pend, Response: e.rootKey.Assert(t, opts, []byte(root.OID), passkeytest.Tweak{})}
+	wrong := &PasskeyProof{Pending: pend, Response: e.rootKey.Assert(t, opts, []byte(root.OID), passkeytest.Tweak{}), PRF: e.rootKey.PRF(t, opts)}
 	if err := e.g.ApplyPolicyChange(ctx, root, adminAddr, c1.ID, c1.Hash, wrong); code(err) != CodePasskeyFailed {
 		t.Fatalf("ceremony of another change: %v", err)
 	}
@@ -467,7 +467,7 @@ func TestPolicySealMismatch(t *testing.T) {
 				t.Fatalf("write while mismatched: %v", err)
 			}
 			if _, ui := e.g.SourceLimits(); ui != nil {
-				t.Fatal("the UI must be open to any source while mismatched")
+				t.Fatal("no UI restriction was set")
 			}
 			// one error record, also after another unlock
 			e.g.LockAll(ctx, root)

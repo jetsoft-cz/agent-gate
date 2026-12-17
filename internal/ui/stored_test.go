@@ -93,7 +93,7 @@ func confirmAs(t *testing.T, b *browser, u entratest.User, a *passkeytest.Authen
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("begin: %d %s", resp.StatusCode, opts)
 	}
-	resp, _ = b.do(t, "POST", loc+"/apply", b.form("hash", m[1], "passkey", string(a.Assert(t, []byte(opts), []byte(u.OID), passkeytest.Tweak{}))), nil)
+	resp, _ = b.do(t, "POST", loc+"/apply", b.form("hash", m[1], "passkey", string(a.Assert(t, []byte(opts), []byte(u.OID), passkeytest.Tweak{})), "prf", a.PRF(t, []byte(opts))), nil)
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("apply: %d", resp.StatusCode)
 	}

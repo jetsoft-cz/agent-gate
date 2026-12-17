@@ -87,7 +87,9 @@ const (
 	// version 3 makes it the associated data of the secret's encryption
 	// (0006 §5.3). A version 2 file is refused too: its records do not open
 	// with the version 3 construction (nothing was deployed with it either).
-	FileVersion = 3
+	// Version 4 binds every person's wrapped key to the store's public key
+	// (personAAD): a version 3 file's people do not open with it.
+	FileVersion = 4
 
 	// MaxFileSize bounds secrets.json (read and write).
 	MaxFileSize = 8 << 20
@@ -148,6 +150,10 @@ var (
 	// ErrConflict: the record changed between preparing a change and writing
 	// it, or the store's key did.
 	ErrConflict = errors.New("the secret store changed meanwhile")
+	// ErrUnconfirmed: the person's waiting passkeys were not confirmed by an
+	// enrolment the gate saw (GrantTrusted): their public keys are only what
+	// the file says.
+	ErrUnconfirmed = errors.New("the waiting passkey's entry was not confirmed by its enrolment")
 )
 
 // ── the file ────────────────────────────────────────────────────────────────
@@ -225,6 +231,8 @@ func parseDoc(data []byte) (*fileDoc, error) {
 		return nil, fmt.Errorf("version 1 is not supported: its passkey entries need the gate key of a gate VM, which this gate no longer has (docs/enhancements/0006 §5.1) – move the file away and let the first administrator create the store again by enrolling a passkey")
 	case v.Version == 2:
 		return nil, fmt.Errorf("version 2 is not supported: its records keep their binding (URI, username, description) beside the secret instead of inside its encryption (docs/enhancements/0006 §5.3), and do not open with this version – move the file away, let the first administrator create the store again by enrolling a passkey and enter the secrets on the settings page")
+	case v.Version == 3:
+		return nil, fmt.Errorf("version 3 is not supported: its people's keys are not bound to the store's key, so whoever could write the file could substitute the store (docs/enhancements/0006, review of the whole) – move the file away, let the first administrator create the store again by enrolling a passkey and enter the secrets on the settings page")
 	case v.Version != FileVersion:
 		return nil, fmt.Errorf("version %d is not supported (this gate writes version %d)", v.Version, FileVersion)
 	}
@@ -541,13 +549,13 @@ func (s *Store) CreateSealed(oid string, credentialID, prf, prfSalt []byte, now 
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, nil, fmt.Errorf("%w: %v", ErrFileProblem, err)
 	}
-	entry, err := newEntry(oid, credentialID, prf, now)
+	sPriv, sPub := keyPair()
+	defer wipe(sPriv)
+	entry, err := newEntry(oid, credentialID, prf, b64(sPub), now)
 	if err != nil {
 		return nil, nil, err
 	}
 	recoveryPriv, recoveryPub := keyPair()
-	sPriv, sPub := keyPair()
-	defer wipe(sPriv)
 	fail := func(err error) ([]byte, []byte, error) {
 		wipe(recoveryPriv)
 		return nil, nil, err
@@ -560,7 +568,7 @@ func (s *Store) CreateSealed(oid string, credentialID, prf, prfSalt []byte, now 
 		Store:    fileStore{PublicKey: b64(sPub), PRFSalt: b64(prfSalt), CreatedAt: now.UTC()},
 		Recovery: []fileRecovery{{PublicKey: b64(recoveryPub), StoreKey: b64(forRecovery)}},
 		People:   map[string][]filePerson{oid: {entry}}}
-	if _, err := grant(d, sPriv, oid, GrantedByCreation, credentialID, now); err != nil {
+	if _, err := grant(d, sPriv, oid, GrantedByCreation, credentialID, nil, now); err != nil {
 		return fail(err)
 	}
 	if err := s.write(d); err != nil {
@@ -574,7 +582,8 @@ func (s *Store) CreateSealed(oid string, credentialID, prf, prfSalt []byte, now 
 // Enrollment is one enrolled passkey of a person.
 type Enrollment struct {
 	CredentialID []byte
-	Granted      bool // it can open the store
+	PublicKey    string // the entry's public key as the file says it (base64url)
+	Granted      bool   // it can open the store
 	EnrolledAt   time.Time
 	GrantedAt    time.Time
 	GrantedBy    string // oid of the granter, or GrantedByRecovery
@@ -647,7 +656,7 @@ func (s *Store) Info() (*Info, error) {
 	for oid, ps := range d.People {
 		p := Person{OID: oid}
 		for _, fp := range ps {
-			e := Enrollment{Granted: fp.StoreKey != "", EnrolledAt: fp.EnrolledAt, GrantedBy: fp.GrantedBy}
+			e := Enrollment{Granted: fp.StoreKey != "", PublicKey: fp.PublicKey, EnrolledAt: fp.EnrolledAt, GrantedBy: fp.GrantedBy}
 			e.CredentialID, _ = unb64(fp.Credential, "", maxCredentialIDLen)
 			if fp.GrantedAt != nil {
 				e.GrantedAt = *fp.GrantedAt
@@ -685,9 +694,15 @@ func personKey(d *fileDoc, oid string, credentialID, prf []byte) (priv []byte, e
 	}
 	defer wipe(k)
 	box, _ := unb64(entry.PrivateKey, "", 1024)
-	priv, err = unwrap(k, personAAD(oid, credentialID), box)
+	priv, err = unwrap(k, personAAD(oid, credentialID, d.Store.PublicKey), box)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: person %s, credential %s: the passkey's entry does not open (other key material than at the enrolment, or the entry was changed) – enrol the passkey again", ErrWrongKey, oid, b64(credentialID))
+		return nil, nil, fmt.Errorf("%w: person %s, credential %s: the passkey's entry does not open (other key material than at the enrolment, the entry or the store's key was changed) – enrol the passkey again", ErrWrongKey, oid, b64(credentialID))
+	}
+	// The public half is what a grant encrypts the store key to: it must be
+	// this private key's, not one put into the file beside it.
+	if pub, perr := publicOf(priv); perr != nil || b64(pub) != entry.PublicKey {
+		wipe(priv)
+		return nil, nil, fmt.Errorf("%w: person %s, credential %s: the passkey's public key in the file is not its own – the entry was changed; enrol the passkey again", ErrWrongKey, oid, b64(credentialID))
 	}
 	return priv, entry, nil
 }
@@ -807,24 +822,35 @@ func (s *Store) unlock(ctx context.Context, oid string, credentialID, prf []byte
 // not open – it was changed, or made from other key material – is replaced,
 // and needs a new grant.
 func (s *Store) Enroll(oid string, credentialID, prf []byte, now time.Time) (already bool, err error) {
+	already, _, err = s.EnrollKey(oid, credentialID, prf, now)
+	return already, err
+}
+
+// EnrollKey is Enroll that also returns the public key of the passkey's
+// entry (base64url, as in the file) – the key a grant will encrypt the store
+// key to, proven by this enrolment: it belongs to the private key that the
+// passkey's PRF output just wrapped or opened. The gate grants only to entries
+// proven this way (GrantTrusted), never to a public key the file merely says.
+func (s *Store) EnrollKey(oid string, credentialID, prf []byte, now time.Time) (already bool, publicKey string, err error) {
 	if err := checkOID(oid); err != nil {
-		return false, err
+		return false, "", err
 	}
 	if len(credentialID) == 0 || len(credentialID) > maxCredentialIDLen {
-		return false, fmt.Errorf("%w: credential id", ErrInvalid)
+		return false, "", fmt.Errorf("%w: credential id", ErrInvalid)
 	}
 	err = s.mutate(func(d *fileDoc) error {
-		if priv, _, perr := personKey(d, oid, credentialID, prf); perr == nil {
+		if priv, e, perr := personKey(d, oid, credentialID, prf); perr == nil {
 			wipe(priv)
-			already = true
+			already, publicKey = true, e.PublicKey
 			return nil
 		} else if !errors.Is(perr, ErrNotEnrolled) && !errors.Is(perr, ErrWrongKey) {
 			return perr
 		}
-		entry, err := newEntry(oid, credentialID, prf, now)
+		entry, err := newEntry(oid, credentialID, prf, d.Store.PublicKey, now)
 		if err != nil {
 			return err
 		}
+		publicKey = entry.PublicKey
 		if i := findPasskey(d, oid, credentialID); i >= 0 {
 			d.People[oid][i] = entry
 			return nil
@@ -841,12 +867,16 @@ func (s *Store) Enroll(oid string, credentialID, prf []byte, now time.Time) (alr
 		d.People[oid] = append(d.People[oid], entry)
 		return nil
 	})
-	return already, err
+	if err != nil {
+		publicKey = ""
+	}
+	return already, publicKey, err
 }
 
 // newEntry makes a new key pair P for a passkey, the private half wrapped by
-// the key derived from prf; not granted.
-func newEntry(oid string, credentialID, prf []byte, now time.Time) (filePerson, error) {
+// the key derived from prf and bound to the store's public key storePub;
+// not granted.
+func newEntry(oid string, credentialID, prf []byte, storePub string, now time.Time) (filePerson, error) {
 	k, err := kek(prf, credentialID, oid)
 	if err != nil {
 		return filePerson{}, err
@@ -854,7 +884,7 @@ func newEntry(oid string, credentialID, prf []byte, now time.Time) (filePerson, 
 	defer wipe(k)
 	pPriv, pPub := keyPair()
 	defer wipe(pPriv)
-	box, err := wrap(k, personAAD(oid, credentialID), pPriv)
+	box, err := wrap(k, personAAD(oid, credentialID, storePub), pPriv)
 	if err != nil {
 		return filePerson{}, err
 	}
@@ -862,12 +892,18 @@ func newEntry(oid string, credentialID, prf []byte, now time.Time) (filePerson, 
 }
 
 // grant encrypts S to every enrolled passkey of toOID that does not hold it
-// yet (only: just that credential).
-func grant(d *fileDoc, sPriv []byte, toOID, by string, only []byte, now time.Time) (int, error) {
-	n := 0
+// yet (only: just that credential; trust, if not nil: only the entries whose
+// credential and public key it accepts – ErrUnconfirmed if it accepts none
+// of the waiting ones).
+func grant(d *fileDoc, sPriv []byte, toOID, by string, only []byte, trust func(credential, publicKey string) bool, now time.Time) (int, error) {
+	n, untrusted := 0, 0
 	for i := range d.People[toOID] {
 		p := &d.People[toOID][i]
 		if p.StoreKey != "" || (only != nil && p.Credential != b64(only)) {
+			continue
+		}
+		if trust != nil && !trust(p.Credential, p.PublicKey) {
+			untrusted++
 			continue
 		}
 		pub, _ := unb64(p.PublicKey, "", KeySize)
@@ -880,6 +916,9 @@ func grant(d *fileDoc, sPriv []byte, toOID, by string, only []byte, now time.Tim
 		p.StoreKey, p.GrantedAt, p.GrantedBy = b64(box), &t, by
 		n++
 	}
+	if n == 0 && untrusted > 0 {
+		return 0, fmt.Errorf("%w: %s", ErrUnconfirmed, toOID)
+	}
 	if n == 0 {
 		return 0, fmt.Errorf("%w: %s", ErrNothingToGrant, toOID)
 	}
@@ -891,6 +930,15 @@ func grant(d *fileDoc, sPriv []byte, toOID, by string, only []byte, now time.Tim
 // (which must be enrolled and granted). The caller has verified the
 // granter's assertion. It returns how many passkeys were granted.
 func (s *Store) Grant(granterOID string, credentialID, prf []byte, toOID string, now time.Time) (n int, err error) {
+	return s.GrantTrusted(granterOID, credentialID, prf, toOID, now, nil)
+}
+
+// GrantTrusted is Grant to only the waiting entries trust accepts (nil:
+// all). The file says which public key a waiting passkey has, and whoever
+// can write the file could put their own there and receive the store key
+// with the next grant; the gate therefore passes the keys that the person's
+// own enrolment proved (EnrollKey).
+func (s *Store) GrantTrusted(granterOID string, credentialID, prf []byte, toOID string, now time.Time, trust func(credential, publicKey string) bool) (n int, err error) {
 	if err := checkOID(toOID); err != nil {
 		return 0, err
 	}
@@ -900,10 +948,30 @@ func (s *Store) Grant(granterOID string, credentialID, prf []byte, toOID string,
 			return err
 		}
 		defer wipe(sPriv)
-		n, err = grant(d, sPriv, toOID, granterOID, nil, now)
+		n, err = grant(d, sPriv, toOID, granterOID, nil, trust, now)
 		return err
 	})
 	return n, err
+}
+
+// Holder opens the store key through a granted passkey (credentialID of
+// oid, with the PRF output prf that came with a verified assertion) and
+// returns what proves it: the store's public key (base64url) and the policy
+// seal key derived from S (PolicySealKey; the caller wipes it). A passkey
+// that is only registered, or an entry somebody wrote into the file, opens
+// nothing here: the store key exists only in the grants of passkeys that
+// held it.
+func (s *Store) Holder(oid string, credentialID, prf []byte) (storePub string, sealKey []byte, err error) {
+	d, err := s.read()
+	if err != nil {
+		return "", nil, err
+	}
+	sPriv, err := storeKey(d, oid, credentialID, prf)
+	if err != nil {
+		return "", nil, err
+	}
+	defer wipe(sPriv)
+	return d.Store.PublicKey, PolicySealKey(sPriv), nil
 }
 
 // GrantWithRecovery is Grant with the store key opened by a recovery private
@@ -932,7 +1000,7 @@ func (s *Store) GrantWithRecovery(recoveryPriv []byte, toOID string, now time.Ti
 		if err := checkStoreKey(d, sPriv); err != nil {
 			return err
 		}
-		n, err = grant(d, sPriv, toOID, GrantedByRecovery, nil, now)
+		n, err = grant(d, sPriv, toOID, GrantedByRecovery, nil, nil, now)
 		return err
 	})
 	return n, err
@@ -1023,6 +1091,9 @@ type Sealed struct {
 
 // Name is the record's name.
 func (sd *Sealed) Name() string { return sd.name }
+
+// StoreKey is the store public key (base64url) the record is sealed to.
+func (sd *Sealed) StoreKey() string { return sd.storeKey }
 
 // Record is the sealed record's binding.
 func (sd *Sealed) Record() Record { return recordOf(sd.name, sd.rec) }

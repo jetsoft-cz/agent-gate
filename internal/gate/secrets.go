@@ -799,23 +799,17 @@ func (g *Gate) BeginSecretChange(ctx context.Context, p access.Principal, id str
 	if err != nil {
 		return nil, nil, err
 	}
+	if g.lv == nil {
+		return nil, nil, errNotLocal()
+	}
 	info, err := g.lv.store.Info()
 	if err != nil {
 		return nil, nil, g.vaultError(err)
 	}
-	only := holderCreds(info, p.OID)
-	if len(only) == 0 {
+	if len(holderCreds(info, p.OID)) == 0 {
 		return nil, nil, errNotHolder()
 	}
-	svc, err := g.passkeyService()
-	if err != nil {
-		return nil, nil, errPasskeyUnavailable(err)
-	}
-	options, pending, err = svc.BeginApprovalOnly(p.OID, b, only)
-	if err != nil {
-		return nil, nil, g.passkeyError(err)
-	}
-	return options, pending, nil
+	return g.beginHolder(p, b)
 }
 
 // ApplySecretChange writes p's prepared change. In order: p is an
@@ -860,18 +854,25 @@ func (g *Gate) applySecretChange(ctx context.Context, p access.Principal, id, ha
 	if err != nil {
 		return nil, err
 	}
-	use, err := g.verifyCeremony(ctx, p, secretBinding(c), "", "", proof)
+	if g.lv == nil {
+		return c, errNotLocal()
+	}
+	// The passkey's PRF output opens the store key through its grant
+	// (holder.go): a passkey that is merely registered, or an entry written
+	// into secrets.json, cannot confirm.
+	use, storePub, err := g.verifyHolder(ctx, p, secretBinding(c), "", "", proof)
 	if err != nil {
 		return c, err
 	}
-	info, err := g.lv.store.Info()
-	if err != nil {
-		return c, g.vaultError(err)
+	// A record is sealed at prepare to the public key the file named then.
+	// It is written only if that is the key the confirming passkey just
+	// opened: a key substituted in the file would otherwise receive the
+	// secret (PutSealed checks the file's key as it is now).
+	if c.sealed != nil && c.sealed.StoreKey() != storePub {
+		g.record(ctx, p, audit.Event{Type: audit.TypeError, Code: "vault_substituted", Message: "the record " + c.Name + " was sealed to a store key that is not the store's: secrets.json was changed outside the gate; the record was not written"})
+		return c, errf(CodeUnavailable, "the secret store's key in the file is not the store's – it was changed outside the gate; nothing was written (the operator must look at it)")
 	}
-	cred, err := passkey.ParseCredentialID(use.CredentialID)
-	if err != nil || !slices.ContainsFunc(holderCreds(info, p.OID), func(id []byte) bool { return bytes.Equal(id, cred) }) {
-		return c, errNotHolder()
-	}
+
 	if c.Op == SecretRemove {
 		// the references again: the policy may have changed meanwhile
 		if uses := secretUses(g.conf(), c.Name); len(uses) > 0 {

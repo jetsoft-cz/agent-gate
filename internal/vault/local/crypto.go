@@ -33,12 +33,14 @@ const (
 // (0006 §5.3) changed only the records: a record's binding – name, kind,
 // username, URI, description, public half, who added it and when – is the
 // associated data of its encryption (recordAAD, store.go), under a label of
-// its own. The other constructions are unchanged and keep their labels.
+// its own. Version 4 (the review of 0006) binds a person's wrapped key to the
+// store's public key as well (personAAD), under a new label.
+// The other constructions are unchanged and keep their labels.
 const (
 	labelRecord   = "agent-gate local v3 record\x00"
 	labelStoreKey = "agent-gate local v1 store key\x00"
 	labelRecovery = "agent-gate local v1 recovery\x00"
-	labelPerson   = "agent-gate local v1 person key\x00"
+	labelPerson   = "agent-gate local v4 person key\x00"
 	labelKEK      = "agent-gate local v2 kek\x00"
 )
 
@@ -165,8 +167,16 @@ func kek(prf, credentialID []byte, oid string) ([]byte, error) {
 	return hkdf.Key(sha256.New, prf, credentialID, labelKEK+oid, KeySize)
 }
 
-func personAAD(oid string, credentialID []byte) []byte {
-	return []byte(labelPerson + oid + "\x00" + b64(credentialID))
+// personAAD binds a wrapped person key to its person, its passkey and the
+// store's public key (base64url, as in the file). The last one is what makes
+// the store's identity something the file alone cannot change (version 4):
+// whoever can write secrets.json can put another public key and, for every
+// person, another store key encrypted to their (public) person key – but the
+// wrapped person keys were made by the people's passkeys for the real store
+// key and no longer open, so such a file unlocks nothing and nothing new is
+// sealed to the substituted key (Holder, the gate's checks at a change).
+func personAAD(oid string, credentialID []byte, storePub string) []byte {
+	return []byte(labelPerson + oid + "\x00" + b64(credentialID) + "\x00" + storePub)
 }
 
 func personInfo(oid string, credentialID []byte) string {

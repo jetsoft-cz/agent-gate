@@ -17,7 +17,7 @@ PRF verified by the PoC (§7); **implemented** as described in §9 (what was bui
 > (`add`, `seal`, `import`, `list`, `remove`, `revoke`, `passbolt-key`) and the sealed bundle are gone too. Secrets
 > are entered, generated and removed on *Settings → Secrets*, each change confirmed with a passkey that holds the
 > store; a record's binding (name, kind, username, URI, description) is the associated data of its encryption (store
-> file version 3; versions 1 and 2 are refused). Taking the store from a person is *Remove* on the passkeys page.
+> file version 4 since 0006 §15; older versions are refused). Taking the store from a person is *Remove* on the passkeys page, confirmed with a passkey that holds the store.
 
 ## 1. Why
 

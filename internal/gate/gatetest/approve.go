@@ -45,5 +45,5 @@ func Approve(t testing.TB, g *gate.Gate, ctx context.Context, p access.Principal
 	if err != nil {
 		return g.ApproveWithPasskey(ctx, p, id, hash, nil)
 	}
-	return g.ApproveWithPasskey(ctx, p, id, hash, &gate.PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{})})
+	return g.ApproveWithPasskey(ctx, p, id, hash, &gate.PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{}), PRF: a.PRF(t, opts)})
 }

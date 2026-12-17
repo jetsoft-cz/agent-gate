@@ -128,6 +128,8 @@ type Hub struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // closers started by the hub
+	wgMu   sync.Mutex     // orders wg.Go against Close's Wait
+	closed bool           // Close has begun waiting (under wgMu)
 
 	mu        sync.Mutex
 	identity  ed25519.PrivateKey // nil while nobody is activated
@@ -162,7 +164,22 @@ func New(opt Options) *Hub {
 // Close ends every connection and waits for the hub's own goroutines.
 func (h *Hub) Close() {
 	h.cancel()
+	h.wgMu.Lock()
+	h.closed = true
+	h.wgMu.Unlock()
 	h.wg.Wait()
+}
+
+// goCloser runs f as a closer Close waits for – or, once Close is waiting,
+// on its own (a WaitGroup must not grow from zero while Wait runs).
+func (h *Hub) goCloser(f func()) {
+	h.wgMu.Lock()
+	defer h.wgMu.Unlock()
+	if h.closed {
+		go f()
+		return
+	}
+	h.wg.Go(f)
 }
 
 // runner is an approved runner and its connections.
@@ -579,7 +596,7 @@ func (cc *controlConn) prove(identity ed25519.PrivateKey, gateURL string, r *run
 // kill closes cc with a close code the runner reads as its state.
 func (cc *controlConn) kill(h *Hub, code int, reason string) {
 	cc.killOnce.Do(func() {
-		h.wg.Go(func() {
+		h.goCloser(func() {
 			cc.ws.Close(websocket.StatusCode(code), reason)
 			cc.cancel()
 		})
@@ -634,11 +651,13 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	src, _ := ratelimit.RemoteAddr(r)
-	if n, left := h.failures.Count(ratelimit.SourceKey(src)); n >= h.lim.MaxFailures {
-		w.Header().Set("Retry-After", fmt.Sprint(int(left.Round(time.Second)/time.Second)+1))
-		http.Error(w, "too many failed attempts", http.StatusTooManyRequests)
-		return
-	}
+	// A source over the limit of failed handshakes is still let through to
+	// the hello (bounded by the server's connection caps and the handshake
+	// deadline): an approved runner proves itself there and is served, so
+	// that junk requests from the same address (a shared NAT, an office)
+	// cannot keep it out. Anybody else is refused after the hello.
+	n, left := h.failures.Count(ratelimit.SourceKey(src))
+	limited := n >= h.lim.MaxFailures
 	// The server's read and write deadlines of the request would stay on the
 	// hijacked connection: a runner's connection lives for hours. The
 	// handshake has its own deadline (proto.HandshakeTimeout).
@@ -673,6 +692,10 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.failed(src, purpose, err.Error())
 		ws.Close(proto.CloseInvalid, "invalid hello")
+		return
+	}
+	if limited && !h.isApproved(key) {
+		ws.Close(proto.CloseRateLimited, proto.RetryAfterReason(max(left, time.Minute)))
 		return
 	}
 	if purpose == proto.PurposeControl {
@@ -765,6 +788,15 @@ func srcString(src netip.Addr) string {
 	return ""
 }
 
+// isApproved reports whether key is an approved runner's (the whole key, not
+// only its id).
+func (h *Hub) isApproved(key ed25519.PublicKey) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.runners[proto.RunnerID(key)]
+	return r != nil && r.key.Equal(key)
+}
+
 // serveControl serves an authenticated control connection until it ends.
 func (h *Hub) serveControl(ws *websocket.Conn, src netip.Addr, gateNonce []byte, hello *proto.Msg, key ed25519.PublicKey) {
 	id := proto.RunnerID(key)
@@ -780,6 +812,14 @@ func (h *Hub) serveControl(ws *websocket.Conn, src netip.Addr, gateNonce []byte,
 				id, clip(hello.Info.Machine), clip(hello.Info.Version), len(hello.Info.Destinations))})
 		}
 		ws.Close(websocket.StatusCode(code), reason)
+		return
+	}
+	if !r.key.Equal(key) {
+		// the id is a 64-bit prefix of the key's hash: another key with
+		// the same id is not this runner
+		h.mu.Unlock()
+		h.failed(src, proto.PurposeControl, fmt.Sprintf("runner %s: another key with the same id", id))
+		ws.Close(proto.CloseInvalid, "invalid key")
 		return
 	}
 	if r.disabled {
@@ -874,6 +914,10 @@ func (h *Hub) pendingLocked(id string, key ed25519.PublicKey, hello *proto.Msg, 
 		h.pending[id] = p
 		newEntry = true
 	}
+	if p.Key != proto.FormatKey(key) {
+		// another key with the same id: it does not take this entry over
+		return proto.CloseInvalid, "invalid key", false
+	}
 	p.Info = *hello.Info
 	p.Source, p.LastSeen = srcString(src), now
 	p.Attempts++
@@ -952,7 +996,7 @@ func (h *Hub) serveStream(ws *websocket.Conn, src netip.Addr, gateNonce []byte, 
 	id := proto.RunnerID(key)
 	h.mu.Lock()
 	op := h.opens[hello.OpenID]
-	if op == nil || op.r.id != id || h.runners[id] != op.r || op.r.disabled || !h.opt.Now().Before(op.expires) {
+	if op == nil || op.r.id != id || h.runners[id] != op.r || !op.r.key.Equal(key) || op.r.disabled || !h.opt.Now().Before(op.expires) {
 		h.mu.Unlock()
 		h.failed(src, "stream", fmt.Sprintf("runner %s: unknown, used or expired open id", id))
 		ws.Close(proto.CloseInvalid, "unknown open")

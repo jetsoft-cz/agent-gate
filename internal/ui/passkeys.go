@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -218,8 +219,63 @@ func (s *Server) passkeyRegister(w http.ResponseWriter, r *http.Request, ss *ses
 	http.Redirect(w, r, path("/passkeys"), http.StatusSeeOther)
 }
 
+// ── removals with a gesture ─────────────────────────────────────────────────
+//
+// Removing a passkey that holds the secret store, removing a person's
+// passkeys and taking the store from a person are gestures with a passkey
+// that holds the store (gate/holder.go): a begin route keeps the ceremony in
+// the session's approval slot under a key naming the action and its subject,
+// the form's POST carries the response and the PRF output, and the gate
+// verifies. A form whose ceremony does not match its fields gets no pending
+// blob, and the gate refuses it.
+
+func gestureKey(action string, fields ...string) string {
+	return "gesture\x00" + action + "\x00" + strings.Join(fields, "\x00")
+}
+
+func (s *Server) beginGesture(w http.ResponseWriter, ss *session, key string, options, pending []byte, err error) {
+	if err != nil {
+		jsonError(w, http.StatusForbidden, errMsg(err))
+		return
+	}
+	s.mu.Lock()
+	ss.approval = &ceremony{requestID: key, pending: pending} // replaces any earlier one
+	s.mu.Unlock()
+	jsonOptions(w, options)
+}
+
+// gestureProof takes the session's ceremony (one finish attempt) and returns
+// the proof of the form; nil when the form carries no response.
+func (s *Server) gestureProof(r *http.Request, ss *session, key string) *gate.PasskeyProof {
+	c := s.takeApproval(ss)
+	resp := r.PostFormValue("passkey")
+	if resp == "" {
+		return nil
+	}
+	proof := &gate.PasskeyProof{Response: []byte(resp), PRF: r.PostFormValue("prf")}
+	if c != nil && c.requestID == key {
+		proof.Pending = c.pending
+	}
+	return proof
+}
+
+func recoveryField(r *http.Request) bool { return r.PostFormValue("recovery") == "yes" }
+
+func (s *Server) passkeyRemoveBegin(w http.ResponseWriter, r *http.Request, ss *session) {
+	id := r.PostFormValue("id")
+	options, pending, err := s.gate.BeginRemovePasskey(r.Context(), ss.p, id)
+	s.beginGesture(w, ss, gestureKey("passkey-remove", id), options, pending, err)
+}
+
+func (s *Server) passkeyPeopleRemoveBegin(w http.ResponseWriter, r *http.Request, ss *session) {
+	oid, rec := r.PostFormValue("oid"), recoveryField(r)
+	options, pending, err := s.gate.BeginRemovePersonPasskeys(r.Context(), ss.p, oid, rec)
+	s.beginGesture(w, ss, gestureKey("passkeys-remove", oid, strconv.FormatBool(rec)), options, pending, err)
+}
+
 func (s *Server) passkeyRemove(w http.ResponseWriter, r *http.Request, ss *session) {
-	if err := s.gate.RemovePasskey(r.Context(), ss.p, r.PostFormValue("id")); err != nil {
+	id := r.PostFormValue("id")
+	if err := s.gate.RemovePasskey(r.Context(), ss.p, id, s.gestureProof(r, ss, gestureKey("passkey-remove", id))); err != nil {
 		s.setFlash(ss, toneDanger, "not removed: "+errMsg(err))
 	} else {
 		s.setFlash(ss, toneSuccess, "passkey removed")
@@ -233,6 +289,7 @@ type credView struct {
 	ID, Label, Created, LastUsed string
 	Synced                       string // badge: synced, syncable or device
 	Vault                        string // the gate's own secret store: gate.VaultPasskey… or "" (not enrolled)
+	Gesture                      bool   // it holds the store: removing it is a gesture
 }
 
 func credViews(cs []passkey.Credential) []credView {
@@ -286,6 +343,7 @@ func (s *Server) passkeysPage(w http.ResponseWriter, r *http.Request, ss *sessio
 		d.Creds = credViews(cs)
 		for i := range d.Creds {
 			d.Creds[i].Vault = d.Vault.Passkeys[d.Creds[i].ID]
+			d.Creds[i].Gesture = d.Creds[i].Vault == gate.VaultPasskeyGranted
 		}
 	}
 	if d.Admin && d.Vault.Local && !d.Vault.NoStore {
@@ -306,8 +364,12 @@ func (s *Server) passkeysPage(w http.ResponseWriter, r *http.Request, ss *sessio
 			if err != nil {
 				d.PeopleUnavailable = errMsg(err)
 			}
+			last := map[string]bool{}
+			for _, vp := range d.VaultPeople {
+				last[vp.OID] = vp.LastHolder
+			}
 			for _, h := range hs {
-				d.People = append(d.People, holderView{OID: h.OID, Name: h.Name, Count: h.Count})
+				d.People = append(d.People, holderView{OID: h.OID, Name: h.Name, Count: h.Count, LastHolder: last[h.OID]})
 			}
 		}
 	}
@@ -315,12 +377,14 @@ func (s *Server) passkeysPage(w http.ResponseWriter, r *http.Request, ss *sessio
 }
 
 type holderView struct {
-	OID, Name string
-	Count     int
+	OID, Name  string
+	Count      int
+	LastHolder bool // the last person who holds the secret store
 }
 
 func (s *Server) passkeyPeopleRemove(w http.ResponseWriter, r *http.Request, ss *session) {
-	n, err := s.gate.RemovePersonPasskeys(r.Context(), ss.p, r.PostFormValue("oid"))
+	oid, rec := r.PostFormValue("oid"), recoveryField(r)
+	n, err := s.gate.RemovePersonPasskeys(r.Context(), ss.p, oid, rec, s.gestureProof(r, ss, gestureKey("passkeys-remove", oid, strconv.FormatBool(rec))))
 	var ge *gate.Error
 	switch {
 	case errors.As(err, &ge) && ge.Code == gate.CodeForbidden:
