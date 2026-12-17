@@ -734,6 +734,6 @@ systemd unit generated from one template (copies in `packaging/systemd/`, kept e
 
 **Hosting: options recorded, decision open.** Where the gate runs and who can reach it is not decided: (1) App Service / a container behind
 the platform's TLS; (2) an own server reachable on 443 – a certificate from an external ACME client, or issuance built into the gate
-(`tls = "acme"`, `autocert` with TLS-ALPN-01; **not built**, cannot do DNS-01); (3) an own server not reachable from the internet – Let's Encrypt
+(`tls = "acme"`, `autocert` with TLS-ALPN-01, host of `server.url` only, cache in `state_dir/acme`; **built, never run against a real CA**, cannot do DNS-01); (3) an own server not reachable from the internet – Let's Encrypt
 DNS-01 through an external client (win-acme, certbot, lego) writing `tls_cert`/`tls_key`, or a company CA. A cloud MCP connector needs (1) or (2);
 a self-signed certificate works in none (WebAuthn); runners need the gate's URL outbound on 443. Comparison: [deploy.md §4.5](../deploy.md).

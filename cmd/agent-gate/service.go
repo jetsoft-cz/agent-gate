@@ -45,7 +45,8 @@ const serviceUsage = `usage:
   --name     service name (default agent-gate / agent-gate-runner)
   --config   runner: its configuration file, required by install – it is copied into --data when it is
              elsewhere, the key and status files live beside it; gate: the bootstrap file, optional
-             (the bootstrap can come from --env alone, except tls_cert/tls_key, which are file-only)
+             (the bootstrap can come from --env alone, except tls_cert/tls_key, which are file-only;
+             tls = acme needs no file: --env AGENT_GATE_TLS=acme)
   --data     the service's directory, readable only by administrators and the service account
              (default %ProgramData%\<name> on Windows, /var/lib/<name> on Linux)
   --account  Windows: the service account (default NT SERVICE\<name>, a virtual account);

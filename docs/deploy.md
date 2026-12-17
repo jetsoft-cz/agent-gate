@@ -102,10 +102,12 @@ in the browser (§6).
 | proxies in front | `AGENT_GATE_TRUSTED_PROXY_HOPS` | 0 to 8, default 0; see §3.1 |
 | listen address | `AGENT_GATE_LISTEN` | no default; the image sets `0.0.0.0:8080`. If neither this nor a file gives one, `0.0.0.0:$PORT` when `PORT` is set |
 | state / audit directories | `AGENT_GATE_STATE_DIR`, `AGENT_GATE_AUDIT_DIR` | no default; the image sets `/data/state`, `/data/audit` (the gate creates them) |
-| TLS | `AGENT_GATE_TLS` | `on` or `off`; the image sets `off` (TLS ends in front of the gate) |
+| TLS | `AGENT_GATE_TLS` | `on` (own certificate files, default), `acme` (the gate obtains its own certificate, §4.5) or `off`; the image sets `off` (TLS ends in front of the gate) |
+| ACME directory | `AGENT_GATE_ACME_DIRECTORY` | only with `acme`; https URL, default Let's Encrypt **production**; use the staging URL for a first try (§4.5) |
+| ACME contact | `AGENT_GATE_ACME_EMAIL` | only with `acme`; optional e-mail the CA writes to about the certificate |
 | bootstrap file | `AGENT_GATE_CONFIG` | optional, default `/etc/agent-gate/agent-gate.toml` |
 
-The bootstrap file holds `[server]` (`url`, `listen`, `tls`, `tls_cert`, `tls_key`, `trusted_proxy_hops`, `state_dir`,
+The bootstrap file holds `[server]` (`url`, `listen`, `tls`, `tls_cert`, `tls_key`, `acme_directory`, `acme_email`, `trusted_proxy_hops`, `state_dir`,
 `audit_dir`) and `[entra]` (`tenant_id`, `client_id`, `mcp_client_ids`, and `mcp_scope` – default `mcp`, no variable). It is not
 secret. With everything in variables no file is needed; the default path may be missing, a path set in `AGENT_GATE_CONFIG` must
 exist. Precedence: the variables, then the file. An empty variable counts as not set; overrides are validated like the file.
@@ -206,7 +208,7 @@ binary where only administrators can write (`/usr/local/bin`, `C:\Program Files\
 and where the certificate comes from is §4.5 – decide that first: the host name is fixed by the first passkey.
 
 **Settings.** The same bootstrap as the container (§3): `AGENT_GATE_URL`, `AGENT_GATE_ENTRA_TENANT_ID`, `AGENT_GATE_ENTRA_CLIENT_ID`,
-`AGENT_GATE_MCP_CLIENT_IDS`, `AGENT_GATE_LISTEN` (e.g. `0.0.0.0:443`), and the TLS files. They reach the service in one of two ways:
+`AGENT_GATE_MCP_CLIENT_IDS`, `AGENT_GATE_LISTEN` (e.g. `0.0.0.0:443`), and the TLS files – or `AGENT_GATE_TLS=acme` (§4.5, no files). They reach the service in one of two ways:
 
 - **`--env KEY=VALUE` (repeatable) and `--env-file <file>`** at install – kept by the service: on Windows in the service's `Environment` registry
   value (read by the SCM and put into the process's environment; the service key is readable by any signed-in user, so only bootstrap
@@ -214,8 +216,9 @@ and where the certificate comes from is §4.5 – decide that first: the host na
   the unit reads it with `EnvironmentFile=-`). Only `AGENT_GATE_*`, `PORT`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` and
   `SSL_CERT_DIR` are accepted. Change them later by editing that file / value and restarting the service.
 - **`--config <bootstrap file>`** (`agent-gate.toml`, only the `[server]`/`[entra]` bootstrap, as in §3). **`tls_cert` and `tls_key` can be
-  given in a file only**, so a gate with its own certificate needs a file; the environment (higher precedence than the file) can still
-  override single values.
+  given in a file only**, so a gate with its own certificate *files* needs a file; with `tls = acme` there is no file to give
+  (`--env AGENT_GATE_TLS=acme`, optionally `AGENT_GATE_ACME_DIRECTORY` and `AGENT_GATE_ACME_EMAIL`, are accepted like every `AGENT_GATE_*`).
+  The environment (higher precedence than the file) can still override single values.
 
 Without `--config`, `service install` also sets `AGENT_GATE_STATE_DIR` and `AGENT_GATE_AUDIT_DIR` to `state` and `audit` under the data
 directory; with a file it does not (the environment would override the file's directories), so name them in the file.
@@ -246,7 +249,7 @@ By hand on Linux: copy [`packaging/systemd/agent-gate.service`](../packaging/sys
 writes with the defaults), create the user and the 0700 directory, write `/etc/agent-gate/agent-gate.env`. `uninstall` stops and removes
 the service and leaves the data directory (it is the gate's state; see §15 for backup), the user and the environment file.
 
-**The data directory is the gate's state** – the encrypted store, the passkey registry, the policy and the audit. Only Administrators, SYSTEM and
+**The data directory is the gate's state** – the encrypted store, the passkey registry, the policy, the audit and, with `tls = acme`, the certificate cache (`state/acme`, §4.5). Only Administrators, SYSTEM and
 the service account may read it (Windows: checked by reading the permissions back after they are set); keep backups equally closed. Files
 in the certificate path must be readable by the service account too (Linux: not under `/home`, which the unit hides; give the `agent-gate` group
 read access to the key, e.g. in a certbot deploy hook).
@@ -269,7 +272,7 @@ channel) and the permissions check are unit-tested; see §16.
 
 ### 4.5 Where to host and how the certificate is obtained – options, not decided
 
-Hosting and visibility are **not decided**; nothing below beyond §4.3 and §4.4 is built. What every option shares: **one certificate for
+Hosting and visibility are **not decided**; what is built is §4.3, §4.4 and the built-in issuance below. What every option shares: **one certificate for
 the one host name that serves `/admin`, `/mcp` and `/runner`**, and it must be **publicly trusted** (or trusted by every browser, MCP
 client and runner that connects). **A self-signed certificate does not work**: WebAuthn refuses a page with a certificate error, so no
 passkey can be registered, and runners and clients would reject it as well. Runners always need the gate's URL **outbound on 443**
@@ -277,13 +280,13 @@ passkey can be registered, and runners and clients would reject it as well. Runn
 
 | | 1. App Service / container behind the platform's TLS | 2. Own server on the internet, 443 open | 3. Own server, not reachable from the internet |
 |---|---|---|---|
-| certificate | the platform's (managed certificate / custom domain) | Let's Encrypt: external ACME client **or** built-in issuance (possible addition, not built) | Let's Encrypt **DNS-01** via an external client, or a company CA |
-| who renews | the platform | the ACME client (renewal written in place) | the ACME client, or the company's PKI |
-| restart on renewal | none (the platform) | none (see below) | none (see below) |
+| certificate | the platform's (managed certificate / custom domain) | Let's Encrypt: built-in issuance (`tls = "acme"`) **or** an external ACME client | Let's Encrypt **DNS-01** via an external client, or a company CA |
+| who renews | the platform | the gate itself, or the ACME client (renewal written in place) | the ACME client, or the company's PKI |
+| restart on renewal | none (the platform) | none (built-in: in memory; client: see below) | none (see below) |
 | claude.ai / cloud MCP connector | yes | yes | **no** – the connector calls from the internet |
 | Claude Code, other clients on the network | yes | yes | yes |
 | runners | outbound 443 | outbound 443 | outbound 443 to the internal name |
-| built | the image (§4.1, §4.2, unverified) | the service (§4.4, unverified) + a client | the service (§4.4, unverified) + a client |
+| built | the image (§4.1, §4.2, unverified) | the service (§4.4, unverified), built-in issuance (unverified against a real CA) or + a client | the service (§4.4, unverified) + a client |
 
 **1. App Service or a container behind the platform's TLS.** §4.1/§4.2: plain HTTP behind the platform, `AGENT_GATE_TLS=off`,
 `trusted_proxy_hops` set; certificates are the platform's business. Reachable from the internet, so every client (cloud connectors
@@ -293,9 +296,59 @@ included) can use it.
 - *An external ACME client* (certbot or lego on Linux, win-acme on Windows) writing `tls_cert` and `tls_key`. With the HTTP-01 challenge the
   client needs port 80 of this host for itself (the gate does not use it); TLS-ALPN-01 would need 443, which the gate holds, so it is not an option
   for an external client; DNS-01 (option 3) needs no open port at all.
-- *Built-in issuance in the gate* – **NOT built.** A possible addition: a setting `tls = "acme"` using `golang.org/x/crypto/acme/autocert`
-  (TLS-ALPN-01 on 443; certificates cached in the state directory). It adds a dependency, needs 443 reachable from Let's Encrypt, and **cannot do
-  DNS-01**, so it would not help option 3. Until someone decides it is wanted, use an external client.
+- *Built-in issuance in the gate* – `tls = "acme"` (below). Fits when this is **your own server, reachable from the internet on 443** under
+  its public name. It does **not** fit behind a reverse proxy or App Service (they end TLS; the CA could not validate the gate), and it
+  **cannot do DNS-01**, so an internal-only server (option 3) keeps using an external client.
+
+**Built-in issuance (`tls = "acme"`).** The gate obtains and renews a Let's Encrypt certificate for the host of `server.url` and nothing else
+(`golang.org/x/crypto/acme/autocert`, challenge **TLS-ALPN-01** only – no port 80, no HTTP-01).
+
+| Setting | Variable | |
+|---|---|---|
+| `[server] tls = "acme"` | `AGENT_GATE_TLS=acme` | switches it on; **this is your acceptance of the CA's subscriber agreement** (for Let's Encrypt: <https://letsencrypt.org/repository/>). The gate says so at every start and logs the agreement's URL when the CA presents it |
+| `acme_directory` | `AGENT_GATE_ACME_DIRECTORY` | https URL of the ACME directory; default `https://acme-v02.api.letsencrypt.org/directory` (**production**) |
+| `acme_email` | `AGENT_GATE_ACME_EMAIL` | optional contact the CA mails about expiry or problems |
+
+*Rules (refused at start otherwise):* `server.url` has a DNS name (not an IP address, not a single label) and **no port** – the CA validates on port
+443, and the passkey rule already forbids writing `:443` into the URL; `tls_cert` and `tls_key` absent; `trusted_proxy_hops` = 0 (a proxy
+in front would end TLS itself); `acme_directory` and `acme_email` only with `tls = "acme"`. The **listen address may be any port**: a
+port forward or NAT from 443 to it is fine (`AGENT_GATE_LISTEN=0.0.0.0:8443`); on Linux a listen port below 1024 gets `CAP_NET_BIND_SERVICE` in the
+unit as before. As a service: `agent-gate service install --mode gate --env AGENT_GATE_TLS=acme --env AGENT_GATE_URL=https://gate.example.com --env AGENT_GATE_LISTEN=0.0.0.0:443 …`
+needs no bootstrap file. The server also needs **outbound HTTPS** to the CA.
+
+**Try the staging directory first.** Let's Encrypt production has hard rate limits (among them five failed validations per hostname and hour, and a
+limited number of certificates per name and week); a wrong DNS record or a closed port tried repeatedly can lock the name out for days. Set
+`AGENT_GATE_ACME_DIRECTORY=https://acme-staging-v02.api.letsencrypt.org/directory` for the first start, reach the gate by its name and check the log for
+*certificate for <name> in use*. **A staging certificate is not trusted by browsers, MCP clients or runners (they verify against the system
+roots): staging only shows that issuance works; it is not a way to run the gate.** To go to production remove the variable and delete
+the `acme` directory under `state_dir` (it holds the staging certificate and the staging account key), then restart.
+
+*What happens.* At start the gate logs what must be true: the name resolves to this machine, 443 is reachable from the internet, and **nothing
+is issued until the first TLS handshake for that name arrives** (open `https://<name>/admin` in a browser). That first handshake **blocks while the
+certificate is issued** (seconds) and may time out on the client side; the issuance goes on and the next connection gets the certificate. The
+gate asks the CA for a certificate **only for the exact host of `server.url`**; any other name in the TLS hello (or none, i.e. a connection by IP address)
+is refused at once, without contacting the CA and without a log line of its own (the TLS handshake error goes to the server log's
+unauthenticated-noise budget). A failed issuance is logged with the CA's reason (`no certificate for <name>: …`) and **not retried for 15 minutes**,
+however many clients ask, so that a scanner that knows the name cannot burn the CA's failure limit; the CA's own validation connection is
+never held back.
+
+*Renewal (read from autocert v0.59.0, `acme/autocert/renewal.go`, `autocert.go`).* A background timer renews the certificate – by default
+30 days before expiry (the lesser of 30 days and a third of the lifetime, with up to 10% jitter, `renewal.go:143-158`) – and
+replaces it in memory and in the cache; **no restart and no handshake is needed at that moment, and no file is re-read**. After a failed
+attempt it tries again after 30 to 60 minutes (`renewal.go:76-83`). The timer is started when the certificate is first obtained
+(`autocert.go:607`, `createCert`) or first loaded from the cache in this process (`cert`, `autocert.go:438-466`); autocert itself would
+start it only at the first handshake after a restart, so the gate loads a cached certificate at start (`pki.ACME.Watch`) and the timer runs without
+waiting for a client. autocert **reports no renewal failure**, so the gate checks the cached certificate every six hours and warns
+(`the certificate for <name> expires … and has not been renewed`) when less than 14 days are left – that is the line to alert on.
+
+*Where the certificate lives.* `<state_dir>/acme/`: the certificate, **its private key** and the ACME **account key**, as files
+(`autocert.DirCache`: directory 0700, files 0600 on Linux; on Windows the service's data directory ACL – Administrators, SYSTEM and the
+service account – protects it). They are secrets of the same class as `tls_key`: never logged, never leave the host; §15 for backup.
+
+*Not verified:* issuance and renewal against a real CA (Let's Encrypt production or staging) were **never run from here** – tested are the
+configuration rules, the host policy, the TLS settings and the cache directory, a handshake on the gate's listener with a certificate taken from the cache,
+and that other names and a failing CA cause no repeated requests (against a fake directory that only counts and refuses); the whole ACME dialogue and a renewal
+were not. See §16.
 
 **3. Own server not reachable from the internet** (internal name such as `gate.corp.example.com`). Either **Let's Encrypt with DNS-01**
 through an external client that can edit the zone (win-acme with a DNS plugin on Windows; certbot with a DNS plugin or lego on Linux) –
@@ -304,7 +357,7 @@ trusted by every client, browser and runner; **not usable with cloud MCP connect
 reach an internal address). Clients: Claude Code and other MCP clients on a machine inside the network; a cloud connector needs option 1
 or 2 (a public address *and* a publicly trusted certificate). Runners and people must resolve the internal name.
 
-**Are the certificate files re-read without a restart? Yes.** `pki.FileCert` (`GetCertificate`, `internal/pki/reload.go:66-83`, set up by `pki.LoadFileCert` in `cmd/agent-gate/serve.go`)
+**With certificate files (`tls = on`): are they re-read without a restart? Yes.** `pki.FileCert` (`GetCertificate`, `internal/pki/reload.go:66-83`, set up by `pki.LoadFileCert` in `cmd/agent-gate/serve.go`)
 checks the modification time of both files (the later of the two, `reload.go:37-50`) at most once a minute, on a TLS handshake, and loads the new
 pair when it changed (`reload.go:75-76`, `reload()` at `:52`). A pair that does not load (certificate and key replaced one after the other,
 a broken file) keeps the previous certificate, is logged (`reload.go:77`) and is retried at the next check; so replace both files in one
@@ -545,7 +598,9 @@ authenticator reported a signature counter that did not increase – remove that
 secrets of the same value as a person's passkey provider account (a synced passkey is as safe as the Google / Apple / Microsoft account
 behind it). Encrypt backups, restrict who can read them, and keep the recovery key somewhere else entirely. An *older* state restored
 with its own seal is accepted after a restart (§11), so restore deliberately and read the audit log afterwards. A restored volume
-works only under the **same host name** (passkeys are bound to it).
+works only under the **same host name** (passkeys are bound to it). With `tls = acme`, `state/acme` (certificate, its key, the CA account key) **can be left out of a backup**:
+the gate issues a new certificate at the first handshake (mind the CA's rate limits when restoring often). Restoring it on another machine is harmless – the
+name must then resolve to the machine that runs the gate – except that it is a **private key**: keep it as closed as `secrets.json`.
 
 **Recovery when every passkey that unlocks is lost** (or the host name changed): `agent-gate recover`, **offline**, on an
 administrator's machine. Pasting the recovery key into the hosted UI would send the one key that opens everything through the
@@ -595,6 +650,10 @@ From 0006 and the code's own limits; check these at the first deployment:
   precedence, `mlockall` under `MemoryDenyWriteExecute`) were **never run** – only the argument handling, the unit text, the service state machine with a
   fake request channel, the log rotation and the permission check on a temporary directory are unit-tested. The release workflow was not run on GitHub.
   A real ACME client renewing the certificate files (§4.5) was not tried.
+- Built-in issuance (`tls = "acme"`, §4.5): never run against Let's Encrypt (production or staging) – the ACME dialogue, the TLS-ALPN-01 validation through a
+  real network path, the first handshake that waits for issuance, the renewal timer (a renewal was not waited for), the 15-minute back-off after a failure against a real
+  rate limit, and the file permissions of `state/acme` on Linux and the ACL on Windows. Tested without a network: configuration rules, host policy, TLS settings, a
+  cached certificate served through the gate's listener, no CA request for other names, the cache directory modes (Unix).
 - Azure and GitHub minted credentials were tested against fakes, not live services; `put_file` against a fake GitHub and an in-process
   sshd, not BusyBox, OpenWrt or a real Home Assistant.
 - The race detector could not be run on the development machine (no C toolchain for cgo); the tests were run repeatedly instead.

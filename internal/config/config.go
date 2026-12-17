@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/netip"
 	"net/url"
 	"os"
@@ -99,9 +100,18 @@ type Config struct {
 
 // Values of [server] tls.
 const (
-	TLSOn  = "on"
-	TLSOff = "off"
+	TLSOn   = "on"
+	TLSOff  = "off"
+	TLSACME = "acme"
 )
+
+// DefaultACMEDirectory is [server] acme_directory when none is given: Let's
+// Encrypt production (a test keeps it equal to autocert's).
+const DefaultACMEDirectory = "https://acme-v02.api.letsencrypt.org/directory"
+
+// ACMECacheDirName is the directory of the built-in issuance under state_dir:
+// the certificate, its private key and the ACME account key.
+const ACMECacheDirName = "acme"
 
 // MaxTrustedProxyHops bounds [server] trusted_proxy_hops (a larger value is a
 // typo, not a topology).
@@ -109,6 +119,21 @@ const MaxTrustedProxyHops = 8
 
 // TLSEnabled reports whether the gate terminates TLS itself.
 func (c *Config) TLSEnabled() bool { return c.Server.TLS != TLSOff }
+
+// ACME reports whether the gate obtains and renews its own certificate
+// (tls = "acme").
+func (c *Config) ACME() bool { return c.Server.TLS == TLSACME }
+
+// ACMEHost is the one name a certificate is issued for: the host of server.url.
+func (c *Config) ACMEHost() string {
+	if u, err := url.Parse(c.Server.URL); err == nil {
+		return strings.ToLower(u.Hostname())
+	}
+	return ""
+}
+
+// ACMECacheDir is where the issued certificate and the keys are kept.
+func (c *Config) ACMECacheDir() string { return filepath.Join(c.Server.StateDir, ACMECacheDirName) }
 
 // The gate serves everything on one address: the MCP endpoint, its
 // protected-resource metadata and the UI. These paths are fixed; the URLs are
@@ -132,14 +157,21 @@ type Server struct {
 	// slash). The MCP URL, the UI base and the OIDC redirect URI are derived
 	// from it.
 	URL string `toml:"url"`
-	// TLS is "on" (default: the gate terminates TLS with tls_cert/tls_key)
-	// or "off" (plain HTTP behind a TLS-terminating platform or reverse
+	// TLS is "on" (default: the gate terminates TLS with tls_cert/tls_key),
+	// "acme" (the gate obtains and renews its own certificate for the host of
+	// url, TLS-ALPN-01 on port 443; setting it accepts the CA's subscriber
+	// agreement) or "off" (plain HTTP behind a TLS-terminating platform or reverse
 	// proxy; tls_cert/tls_key must then be absent). URL stays https either
 	// way: it is the public URL (Secure cookies, the WebAuthn origin).
 	TLS string `toml:"tls"`
 	// One publicly trusted certificate (hot-reloaded).
 	TLSCert string `toml:"tls_cert"`
 	TLSKey  string `toml:"tls_key"`
+	// ACMEDirectory and ACMEEmail are for tls = "acme" only: the ACME directory
+	// (default Let's Encrypt production; the staging endpoint is for a first
+	// try) and an optional contact address the CA writes to about the certificate.
+	ACMEDirectory string `toml:"acme_directory"`
+	ACMEEmail     string `toml:"acme_email"`
 	// TrustedProxyHops is the number of reverse proxies in front of the gate
 	// that append to X-Forwarded-For. 0 (default): forwarded headers are
 	// ignored, the client is the connection's remote address. N >= 1: the
@@ -693,8 +725,37 @@ func (c *Config) bootstrapErrors() []error {
 		if s.TLSCert != "" || s.TLSKey != "" {
 			add("server.tls is \"off\" but tls_cert/tls_key are set: remove them (the gate would not use them)")
 		}
+	case TLSACME:
+		if s.TLSCert != "" || s.TLSKey != "" {
+			add("server.tls is \"acme\" but tls_cert/tls_key are set: remove them (the gate gets its own certificate)")
+		}
+		if s.TrustedProxyHops != 0 {
+			add("server.tls is \"acme\" with trusted_proxy_hops = %d: a proxy in front would end TLS, and the CA must reach the gate itself on port 443 – use tls = \"off\" behind a proxy", s.TrustedProxyHops)
+		}
+		if urlOK == nil {
+			u, _ := url.Parse(s.URL)
+			if p := u.Port(); p != "" && p != "443" {
+				add("server.url has port %s: with tls = \"acme\" the CA validates the name on port 443, so the public URL must be on 443 (leave the port out; listen may be another port behind a port forward)", p)
+			}
+			if h := u.Hostname(); !isIPLiteral(h) && (!strings.Contains(h, ".") || CheckTLSServerName(h) != nil) {
+				add("server.url host %q: tls = \"acme\" needs a fully qualified DNS name (e.g. gate.example.com) that resolves to this machine", h)
+			}
+		}
+		if s.ACMEDirectory == "" {
+			c.Server.ACMEDirectory = DefaultACMEDirectory
+		} else if u, err := url.Parse(s.ACMEDirectory); err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+			add("server.acme_directory must be an https URL, got %q", s.ACMEDirectory)
+		}
+		if s.ACMEEmail != "" {
+			if a, err := mail.ParseAddress(s.ACMEEmail); err != nil || a.Address != s.ACMEEmail {
+				add("server.acme_email must be a plain e-mail address, got %q", s.ACMEEmail)
+			}
+		}
 	default:
-		add("server.tls must be %q or %q, got %q", TLSOn, TLSOff, s.TLS)
+		add("server.tls must be %q, %q or %q, got %q", TLSOn, TLSACME, TLSOff, s.TLS)
+	}
+	if s.TLS != TLSACME && (s.ACMEDirectory != "" || s.ACMEEmail != "") {
+		add("server.acme_directory / acme_email are set but server.tls is not \"acme\": remove them (the gate would not use them)")
 	}
 	for _, p := range paths {
 		if !isAbs(p.path) {

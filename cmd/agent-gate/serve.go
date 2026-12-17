@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -40,6 +41,21 @@ func logAssignmentWarnings(logf func(string, ...any), d *access.Decider) {
 	}
 	for _, u := range d.UnusableFilters() {
 		logf("warning: assignment %s → %s = %s: %s", u.Role, u.Target, u.Grant(), u.Reason)
+	}
+}
+
+// logACMEStart says what tls = "acme" means, at every start: the agreement it
+// accepts, what must be true for issuance to work, and that nothing is issued
+// before the first handshake.
+func logACMEStart(logf func(string, ...any), cfg *config.Config) {
+	host := cfg.ACMEHost()
+	logf("agent-gate: tls = \"acme\": the gate obtains and renews its own certificate for %s from %s (cached in %s; secrets, never logged)",
+		host, cfg.Server.ACMEDirectory, cfg.ACMECacheDir())
+	logf("agent-gate: by this setting the operator accepts the certificate authority's subscriber agreement (the URL is logged when the CA presents it)")
+	logf("agent-gate: %s must resolve to this machine and be reachable from the internet on port 443 (the listen address %s may be a forwarded port); the CA validates it with TLS-ALPN-01 on 443. Nothing is issued until the first TLS handshake for that name arrives",
+		host, cfg.Server.Listen)
+	if strings.Contains(strings.ToLower(cfg.Server.ACMEDirectory), "staging") {
+		logf("warning: acme_directory is a staging endpoint: its certificates are not trusted by browsers, MCP clients or runners – use it only to check that issuance works")
 	}
 }
 
@@ -145,8 +161,22 @@ func serveRun(ctx context.Context, args []string) error {
 
 	// One publicly trusted certificate, renewed in place (e.g. lego / certbot)
 	// and re-read without a restart.
+	// With tls = "acme" the gate obtains and renews its own certificate for
+	// the host of server.url (internal/pki/acme.go).
 	var tlsConfig *tls.Config
-	if cfg.TLSEnabled() {
+	switch {
+	case cfg.ACME():
+		acmeCert, err := pki.NewACME(pki.ACMEOptions{
+			Host: cfg.ACMEHost(), Directory: cfg.Server.ACMEDirectory, Email: cfg.Server.ACMEEmail,
+			CacheDir: cfg.ACMECacheDir(), Logf: log.Printf,
+		})
+		if err != nil {
+			die(err)
+		}
+		tlsConfig = acmeCert.TLSConfig()
+		go acmeCert.Watch(ctx)
+		logACMEStart(log.Printf, cfg)
+	case cfg.TLSEnabled():
 		cert, err := pki.LoadFileCert(cfg.Server.TLSCert, cfg.Server.TLSKey)
 		if err != nil {
 			die(err)
@@ -201,6 +231,9 @@ func serveRun(ctx context.Context, args []string) error {
 	errc := make(chan error, 1)
 	go func() { errc <- listen.Serve(srv, cfg.TLSEnabled(), perSource) }()
 	mode := "TLS"
+	if cfg.ACME() {
+		mode = "TLS (certificate issued by the gate itself)"
+	}
 	if !cfg.TLSEnabled() {
 		mode = "plain HTTP (TLS ends in front of the gate)"
 	}

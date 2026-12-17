@@ -180,3 +180,38 @@ func TestPackagedUnitsMatch(t *testing.T) {
 		}
 	}
 }
+
+// A gate with its own certificate issuance needs no bootstrap file: the
+// environment carries tls = acme and its settings, the unit may write the
+// cache under the data directory, and port 443 gets the capability.
+func TestServiceACME(t *testing.T) {
+	args := []string{"install", "--mode", "gate",
+		"--env", "AGENT_GATE_TLS=acme", "--env", "AGENT_GATE_ACME_DIRECTORY=https://acme-staging-v02.api.letsencrypt.org/directory",
+		"--env", "AGENT_GATE_ACME_EMAIL=ops@example.net", "--env", "AGENT_GATE_LISTEN=0.0.0.0:443"}
+	o, err := parseServiceArgs("linux", args, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := planLinux(o, "/usr/local/bin/agent-gate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"AGENT_GATE_TLS=acme", "AGENT_GATE_ACME_DIRECTORY=https://acme-staging-v02.api.letsencrypt.org/directory", "AGENT_GATE_ACME_EMAIL=ops@example.net"} {
+		if !strings.Contains(p.EnvFile, want) {
+			t.Errorf("%s missing from the environment file:\n%s", want, p.EnvFile)
+		}
+	}
+	if !strings.Contains(p.Unit, "ReadWritePaths=/var/lib/agent-gate\n") || !strings.Contains(p.Unit, "AmbientCapabilities=CAP_NET_BIND_SERVICE") {
+		t.Errorf("unit:\n%s", p.Unit)
+	}
+	// the state directory the service gets by default is below the writable path
+	if !strings.Contains(p.Unit, "AGENT_GATE_STATE_DIR=/var/lib/agent-gate/state") {
+		t.Errorf("state directory:\n%s", p.Unit)
+	}
+	// forwarded port: no capability needed for a listen port above 1023
+	args[len(args)-1] = "AGENT_GATE_LISTEN=0.0.0.0:8443"
+	o, _ = parseServiceArgs("linux", args, func(string) string { return "" })
+	if p, err = planLinux(o, "/usr/local/bin/agent-gate"); err != nil || strings.Contains(p.Unit, "AmbientCapabilities") {
+		t.Errorf("port 8443: %v\n%s", err, p.Unit)
+	}
+}

@@ -136,3 +136,56 @@ func TestPortFallback(t *testing.T) {
 		t.Fatalf("no listen at all: %v", err)
 	}
 }
+
+func TestTLSACME(t *testing.T) {
+	acme := "tls = \"acme\"\n"
+	c, err := loadEnvMutated(t, certLines, acme, nil)
+	if err != nil || !c.ACME() || !c.TLSEnabled() {
+		t.Fatalf("acme: %v", err)
+	}
+	if c.Server.ACMEDirectory != DefaultACMEDirectory || c.Server.ACMEEmail != "" {
+		t.Errorf("defaults: %+v", c.Server)
+	}
+	if c.ACMEHost() != "gate.example.net" || c.ACMECacheDir() != filepath.Join("/var/lib/agent-gate", "acme") {
+		t.Errorf("host %q, cache %q", c.ACMEHost(), c.ACMECacheDir())
+	}
+	// from the environment alone, with the staging directory and a contact
+	c, err = loadEnvMutated(t, certLines, "", map[string]string{EnvTLS: "acme",
+		EnvACMEDirectory: "https://acme-staging-v02.api.letsencrypt.org/directory", EnvACMEEmail: "ops@example.net"})
+	if err != nil || c.Server.ACMEDirectory != "https://acme-staging-v02.api.letsencrypt.org/directory" || c.Server.ACMEEmail != "ops@example.net" {
+		t.Fatalf("env: %v %+v", err, c.Server)
+	}
+	// the file's own settings
+	c, err = loadEnvMutated(t, certLines, acme+"acme_directory = \"https://ca.example.net/dir\"\nacme_email = \"a@example.net\"\n", nil)
+	if err != nil || c.Server.ACMEDirectory != "https://ca.example.net/dir" {
+		t.Fatalf("file: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name, from, to string
+		env            map[string]string
+		want           string
+	}{
+		{"certificate files", certLines, acme + certLines, nil, "tls_cert/tls_key are set"},
+		{"proxy in front", certLines, acme + "trusted_proxy_hops = 1\n", nil, "trusted_proxy_hops = 1"},
+		{"proxy hops from the environment", certLines, acme, map[string]string{EnvTrustedProxyHop: "2"}, "trusted_proxy_hops = 2"},
+		{"url on another port", certLines, acme, map[string]string{EnvURL: "https://gate.example.net:8443"}, "must be on 443"},
+		{"url with an IP address", certLines, acme, map[string]string{EnvURL: "https://192.0.2.10"}, "IP address"},
+		{"url with a single label", certLines, acme, map[string]string{EnvURL: "https://gate"}, "fully qualified DNS name"},
+		{"directory over http", certLines, acme + "acme_directory = \"http://ca.example.net/dir\"\n", nil, "acme_directory must be an https URL"},
+		{"directory not a URL", certLines, acme, map[string]string{EnvACMEDirectory: "letsencrypt"}, "acme_directory must be an https URL"},
+		{"email with a name", certLines, acme + "acme_email = \"Ops <ops@example.net>\"\n", nil, "acme_email must be a plain e-mail"},
+		{"email garbage", certLines, acme, map[string]string{EnvACMEEmail: "ops"}, "acme_email must be a plain e-mail"},
+		{"directory without acme", certLines, certLines + "acme_directory = \"https://ca.example.net/dir\"\n", nil, "server.tls is not \"acme\""},
+		{"email with tls off", certLines, "tls = \"off\"\n", map[string]string{EnvACMEEmail: "ops@example.net"}, "server.tls is not \"acme\""},
+		{"unknown mode", certLines, "tls = \"lets-encrypt\"\n", nil, "must be \"on\", \"acme\" or \"off\""},
+	} {
+		if _, err := loadEnvMutated(t, tc.from, tc.to, tc.env); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: want %q, got %v", tc.name, tc.want, err)
+		}
+	}
+	// 443 written out is refused (by the passkey rule: browsers send the origin without it)
+	if _, err := loadEnvMutated(t, certLines, acme, map[string]string{EnvURL: "https://gate.example.net:443"}); err == nil {
+		t.Error("url with :443 accepted")
+	}
+}

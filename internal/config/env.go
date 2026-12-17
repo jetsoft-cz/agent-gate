@@ -18,7 +18,9 @@ const (
 	EnvListen          = "AGENT_GATE_LISTEN"
 	EnvStateDir        = "AGENT_GATE_STATE_DIR"
 	EnvAuditDir        = "AGENT_GATE_AUDIT_DIR"
-	EnvTLS             = "AGENT_GATE_TLS" // on | off
+	EnvTLS             = "AGENT_GATE_TLS" // on | acme | off
+	EnvACMEDirectory   = "AGENT_GATE_ACME_DIRECTORY"
+	EnvACMEEmail       = "AGENT_GATE_ACME_EMAIL"
 	EnvTrustedProxyHop = "AGENT_GATE_TRUSTED_PROXY_HOPS"
 	// EnvPort is set by hosting platforms (App Service, Cloud Run, ...): the
 	// port to listen on. Used only when no listen address is given anywhere.
@@ -42,6 +44,8 @@ func ApplyEnv(c *Config, getenv func(string) string) error {
 	set(EnvStateDir, &c.Server.StateDir)
 	set(EnvAuditDir, &c.Server.AuditDir)
 	set(EnvTLS, &c.Server.TLS)
+	set(EnvACMEDirectory, &c.Server.ACMEDirectory)
+	set(EnvACMEEmail, &c.Server.ACMEEmail)
 	if v := strings.TrimSpace(getenv(EnvMCPClientIDs)); v != "" {
 		var ids []string
 		for _, id := range strings.Split(v, ",") {

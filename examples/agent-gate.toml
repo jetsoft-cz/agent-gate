@@ -5,12 +5,13 @@
 #
 # Since 0006 a file like this holds two things (docs/deploy.md §3, §4):
 #
-#  - The BOOTSTRAP – server.url, listen, tls, tls_cert, tls_key,
+#  - The BOOTSTRAP – server.url, listen, tls, tls_cert, tls_key, acme_directory, acme_email,
 #    trusted_proxy_hops, state_dir, audit_dir and the entra table – is read when the
 #    gate starts: from a file holding only these (agent-gate serve --config,
 #    optional) and/or the environment (AGENT_GATE_URL, AGENT_GATE_ENTRA_TENANT_ID,
 #    AGENT_GATE_ENTRA_CLIENT_ID, AGENT_GATE_MCP_CLIENT_IDS, AGENT_GATE_LISTEN or
-#    PORT, AGENT_GATE_TLS, AGENT_GATE_TRUSTED_PROXY_HOPS, AGENT_GATE_STATE_DIR,
+#    PORT, AGENT_GATE_TLS, AGENT_GATE_ACME_DIRECTORY, AGENT_GATE_ACME_EMAIL,
+#    AGENT_GATE_TRUSTED_PROXY_HOPS, AGENT_GATE_STATE_DIR,
 #    AGENT_GATE_AUDIT_DIR). A bootstrap file with any policy in it is refused.
 #
 #  - Everything else is POLICY: imported as a whole on Settings → Import
@@ -38,6 +39,13 @@ tls_key      = "/etc/agent-gate/tls/privkey.pem"       # renewed in place (re-re
 # Each of these (and url, the Entra tenant_id / client_id / mcp_client_ids, listen, state_dir, audit_dir) can also come
 # from AGENT_GATE_* environment variables, which override this file; PORT is the listen port when listen is unset.
 # tls                = "off"                           # default "on": the gate serves TLS with tls_cert / tls_key
+# The gate's own certificate, issued and renewed by the gate (Let's Encrypt, TLS-ALPN-01 on 443; docs/deploy.md §4.5):
+# replace tls_cert / tls_key above by these. The URL's host (no port) must resolve to this machine and be reachable from
+# the internet on 443 (listen may be a forwarded port); trusted_proxy_hops must stay 0. tls = "acme" accepts the CA's
+# subscriber agreement. Try the staging directory first (its certificates are NOT trusted by browsers or runners).
+# tls                = "acme"
+# acme_directory     = "https://acme-staging-v02.api.letsencrypt.org/directory"   # default: Let's Encrypt production
+# acme_email         = "ops@example.net"                                           # optional contact for the CA
 # trusted_proxy_hops = 1                               # default 0: X-Forwarded-For ignored, the connection's address counts
 state_dir    = "/var/lib/agent-gate"                   # the sealed policy, assignments, secrets, passkeys
 audit_dir    = "/var/log/agent-gate"

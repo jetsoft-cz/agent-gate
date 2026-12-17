@@ -82,7 +82,7 @@ func systemdUnit(p unitParams) string {
 	w("Restart=on-failure")
 	w("RestartSec=5")
 	w("")
-	w("# The state directory holds the encrypted store, the passkeys, the policy and the audit (or the runner's key).")
+	w("# The state directory holds the encrypted store, the passkeys, the policy, the audit and, with tls = acme, the certificate cache (or the runner's key).")
 	w("ReadWritePaths=%s", p.Data)
 	w("UMask=0077")
 	w("NoNewPrivileges=yes")

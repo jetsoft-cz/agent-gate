@@ -14,7 +14,7 @@ ExecStart=/usr/local/bin/agent-gate runner --config /var/lib/agent-gate-runner/r
 Restart=on-failure
 RestartSec=5
 
-# The state directory holds the encrypted store, the passkeys, the policy and the audit (or the runner's key).
+# The state directory holds the encrypted store, the passkeys, the policy, the audit and, with tls = acme, the certificate cache (or the runner's key).
 ReadWritePaths=/var/lib/agent-gate-runner
 UMask=0077
 NoNewPrivileges=yes
