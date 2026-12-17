@@ -36,7 +36,7 @@ func (s *Server) secretRoutes() []route {
 	}
 }
 
-const secretsSubnav = `<nav class="subnav" aria-label="Sections"><a href="{{path "/settings"}}#policy">{{icon "settings"}}Policy</a><a href="{{path "/settings"}}#targets">{{icon "server"}}Targets</a><a href="{{path "/settings"}}#permissions">{{icon "users"}}Permissions</a><a href="{{path "/settings/secrets"}}" aria-current="page">{{icon "key"}}Secrets</a></nav>`
+const secretsSubnav = `<nav class="subnav" aria-label="Sections"><a href="{{path "/settings"}}#policy">{{icon "settings"}}Policy</a><a href="{{path "/settings"}}#targets">{{icon "server"}}Targets</a><a href="{{path "/settings"}}#permissions">{{icon "users"}}Permissions</a><a href="{{path "/settings/secrets"}}" aria-current="page">{{icon "key"}}Secrets</a><a href="{{path "/settings/runners"}}">{{icon "radio"}}Runners</a></nav>`
 
 // secretBinding is the binding of a record as a definition list.
 const secretBinding = `{{define "secretbinding"}}<dl class="facts">

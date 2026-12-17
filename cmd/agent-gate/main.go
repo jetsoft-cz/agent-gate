@@ -33,6 +33,14 @@ const usage = `usage:
       validate a policy to import (a complete agent-gate.toml or an export of the settings
       page): what the import would take, and what it ignores
 
+  agent-gate runner [--config /etc/agent-gate/runner.toml]
+      run a runner (0006 §7): keep outbound connections to the gate and open TCP
+      connections to the destinations listed in the file when the gate asks; it listens
+      on nothing (docs/runner.md)
+
+  agent-gate runner status [--config /etc/agent-gate/runner.toml]
+      the state of the runner of that file (exit 0 connected, 1 otherwise, 3 not running)
+
   agent-gate recover <secrets.json> <oid>
       offline, on a copy of secrets.json: give the store to a person's enrolled passkeys
       with the recovery key (asked for) – when no passkey that unlocks is left
@@ -61,6 +69,8 @@ func main() {
 		recoverCmd(os.Args[2:])
 	case "serve":
 		serve(os.Args[2:])
+	case "runner":
+		runnerCmd(os.Args[2:])
 	default:
 		fail(2, usage)
 	}

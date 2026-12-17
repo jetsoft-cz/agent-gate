@@ -46,6 +46,7 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/mint"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey"
 	"github.com/jetsoft-cz/agent-gate/internal/policy"
+	"github.com/jetsoft-cz/agent-gate/internal/tunnel/proto"
 )
 
 // Version is the only supported schema version.
@@ -82,6 +83,9 @@ type Config struct {
 	// Sources are repositories from which put_file steps take file content
 	// (fetched by the gate through an http target's ro access).
 	Sources map[string]Source `toml:"sources"`
+	// Runners are the approved runners (0006 §7): name → public key. A
+	// target names one in via to be reached through it.
+	Runners map[string]Runner `toml:"runners"`
 	// Assignments are permission role → target → "ro" | "rw" | "rw:<filter>"
 	// (access.Grant). Only an imported or exported policy carries them
 	// (ParseImport, ExportTOML); the gate keeps them in assignments.json.
@@ -244,6 +248,11 @@ type Target struct {
 	// people who can see the target. One paragraph of printable characters,
 	// at most MaxAgentNotes bytes. It must not contain secrets.
 	AgentNotes string `toml:"agent_notes,omitempty"`
+	// Via is how the gate reaches the target (0006 §7.3): "" or ViaInternal
+	// – the gate dials it itself – or the name of a runner in [runners] that
+	// opens the TCP connection inside its network. SSH and TLS still end in
+	// the gate. Never shown to agents.
+	Via string `toml:"via,omitempty"`
 	// Put allows put_file steps on this target (ssh targets with rw only):
 	// from which sources, into which directories, what is never written, and
 	// the mode of new files. nil = put_file is refused.
@@ -825,6 +834,19 @@ func (c *Config) policyErrors() []error {
 		}
 	}
 
+	// runners (before the targets that name them)
+	keys := map[string]string{}
+	for _, name := range sortedKeys(c.Runners) {
+		r := c.Runners[name]
+		errs = append(errs, validateRunner(name, r)...)
+		if k, err := proto.ParseKey(r.PublicKey); err == nil {
+			if other, dup := keys[string(k)]; dup {
+				add("runners.%s: the same public key as runners.%s (one key is one runner)", name, other)
+			}
+			keys[string(k)] = name
+		}
+	}
+
 	// targets (an empty policy is valid: a new gate has none)
 	for _, name := range sortedKeys(c.Targets) {
 		errs = append(errs, c.validateTarget(name, c.Targets[name], maxTTL)...)
@@ -881,6 +903,11 @@ func (c *Config) validateTarget(name string, t Target, maxTTL time.Duration) []e
 	if err := CheckAgentNotes(t.AgentNotes); err != nil {
 		add("%v", err)
 	}
+	if r := t.ViaRunner(); r != "" {
+		if _, ok := c.Runners[r]; !ok {
+			add("via: unknown runner %q (approve it on Settings → Runners first, or use \"internal\")", r)
+		}
+	}
 
 	switch t.Kind {
 	case "ssh":
@@ -935,6 +962,9 @@ func (c *Config) validateTarget(name string, t Target, maxTTL time.Duration) []e
 		switch {
 		case err != nil || u.Host == "":
 			add("base_url %q is invalid", t.BaseURL)
+		case u.Scheme == "http" && t.ViaRunner() != "":
+			// H6: the runner would see the credential and could change the request
+			add("base_url uses plain http, which is refused through a runner (it would see the credential and could change the request): use https, or via = \"internal\" on a gate inside that network")
 		case u.Scheme == "http" && !t.AllowPlainHTTP:
 			add("base_url uses plain http; set allow_plain_http = true to accept that")
 		case u.Scheme != "http" && u.Scheme != "https":
@@ -1358,4 +1388,78 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// ViaInternal is the via of a target the gate dials itself (the default).
+const ViaInternal = "internal"
+
+// Runner is one [runners.<name>] table: an approved runner (0006 §7.2). Its
+// public key authenticates every connection it makes; a disabled runner is
+// refused (and its connections are closed at once). The name is what targets
+// name in via.
+type Runner struct {
+	// PublicKey is the runner's Ed25519 public key, "ed25519:<base64>"
+	// (proto.FormatKey); its id is derived from it (proto.RunnerID).
+	PublicKey string `toml:"public_key"`
+	// Disabled refuses the runner without forgetting it.
+	Disabled bool `toml:"disabled,omitempty"`
+	// Description is a note of the administrator (one line).
+	Description string `toml:"description,omitempty"`
+}
+
+// ViaRunner returns the runner a target is reached through ("" for the
+// gate's own dial).
+func (t Target) ViaRunner() string {
+	if t.Via == "" || t.Via == ViaInternal {
+		return ""
+	}
+	return t.Via
+}
+
+// Dest is the TCP destination of a target: the host and port the gate (or
+// its runner) connects to – ssh: host and port (22), http: the host and
+// port (443 / 80) of base_url. ok is false for a target without one.
+func (t Target) Dest() (host string, port int, ok bool) {
+	switch t.Kind {
+	case "ssh":
+		port = t.Port
+		if port == 0 {
+			port = 22
+		}
+		return t.Host, port, t.Host != ""
+	case "http":
+		u, err := url.Parse(t.BaseURL)
+		if err != nil || u.Hostname() == "" {
+			return "", 0, false
+		}
+		port = 443
+		if u.Scheme == "http" {
+			port = 80
+		}
+		if p := u.Port(); p != "" {
+			n, err := strconv.Atoi(p)
+			if err != nil || n < 1 || n > 65535 {
+				return "", 0, false
+			}
+			port = n
+		}
+		return u.Hostname(), port, true
+	}
+	return "", 0, false
+}
+
+// validateRunner checks one [runners.<name>] table.
+func validateRunner(name string, r Runner) []error {
+	var errs []error
+	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf("runners."+name+": "+format, a...)) }
+	if !reName.MatchString(name) || name == ViaInternal {
+		add("invalid runner name (lower-case letters, digits and '-', at most 63 characters; %q is reserved)", ViaInternal)
+	}
+	if _, err := proto.ParseKey(r.PublicKey); err != nil {
+		add("public_key: %v", err)
+	}
+	if len(r.Description) > maxFilterDescription || strings.ContainsFunc(r.Description, func(c rune) bool { return !unicode.IsPrint(c) }) {
+		add("description must be a single line of at most %d printable characters", maxFilterDescription)
+	}
+	return errs
 }

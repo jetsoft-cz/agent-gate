@@ -30,6 +30,9 @@ type Spec struct {
 	// Stdin is sent to the command's standard input (then closed); nil sends
 	// nothing. The gate uses it for content it constructed itself (put_file).
 	Stdin []byte
+	// Dial opens the TCP connection (nil: the gate dials itself). The host
+	// key is verified on whatever connection it returns.
+	Dial exec.Dialer
 }
 
 type Result struct {
@@ -116,7 +119,7 @@ func Run(ctx context.Context, s Spec, command string) (*Result, error) {
 	defer cancel()
 
 	addr := net.JoinHostPort(s.Host, strconv.Itoa(port))
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	conn, err := exec.DialerOr(s.Dial).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("connect %s: %w", addr, err)
 	}

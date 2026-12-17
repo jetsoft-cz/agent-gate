@@ -155,6 +155,12 @@ is not proposed now (a one-person deployment could not use it).
 
 ## 7. Runners
 
+> **As built (step 6, 2026-12-17): see §14.** Where §7 and §14 differ, §14 is what the code does. In short: N standing
+> control connections (default 2), not one; refusals are WebSocket close codes after the upgrade (an HTTP 429 only
+> for a source with too many failed handshakes), not HTTP 401; the nonces are exchanged in the handshake itself (the
+> gate's challenge and the runner's nonce in its hello), and the gate also signs every open; pending runners live in
+> memory only.
+
 ### 7.1 What a runner is
 
 A small program (`agent-gate runner`, the same binary) in a private network. It has a local file with three things:
@@ -538,3 +544,125 @@ most 10 per person, only for the person who prepared it.
 - Who may write `secrets.json` can still **delete** records or roll the file back to an older valid state; the
   first is visible (missing record, audit of the failing target), the second is the rollback residual of §12.8.
 - Removing a person from the store has no passkey gesture (as before); it is administrator-only and audited.
+
+## 14. As built: runners (step 6, 2026-12-17)
+
+Operator documentation: [docs/runner.md](../runner.md); the gate side behind a proxy: [hosting.md](../hosting.md) §6.
+
+### 14.1 Packages
+
+- `internal/tunnel/proto` – the wire: messages, signed transcripts, close codes, limits, key and destination
+  formats. A leaf (the configuration imports it to parse runner keys).
+- `internal/tunnel` – the gate's hub: the two endpoints, approved runners (from the policy), pending runners, the
+  identity key while somebody is activated, `Dial(ctx, runner, host, port)` → `net.Conn`.
+- `internal/runner` – the runner: file, key file, pure retry policy (`NextRetry`, table-tested), connection slots,
+  status file, local log. `cmd/agent-gate/runner.go` is the CLI.
+- `internal/exec`: `Dialer`; `sshexec.Spec.Dial` and `httpexec.Spec.Dial` (nil = the gate's own `net.Dialer`). Every
+  executor call of the gate (ro ssh / http, rw ssh / http, put_file's source fetch and its ssh commands) gets the
+  lease's dialer: nil for `via = "internal"`, else a dialer that only dials the target's own `host:port` and asks the
+  hub. Minting (Entra, GitHub), audit forwarding and Passbolt stay direct.
+- One new dependency: `github.com/coder/websocket` (no transitive dependencies; `NetConn` gives a stream as a
+  `net.Conn`).
+
+### 14.2 Wire protocol
+
+WebSocket, subprotocol `agent-gate.runner.v1`, paths `/runner/control` and `/runner/stream`, no cookies (removed by
+the router), no source restriction. Control messages are JSON text frames (≤ 64 KiB); stream data are binary frames
+(≤ 1 MiB read limit, 32 KiB writes). Both sides ping every 30 s (20 s to answer).
+
+Handshake, the same on both paths:
+
+1. gate → `challenge {v, nonce_g}` (32 random bytes);
+2. runner → `hello {v, purpose, key, instance, nonce_r, gate_url, open_id, info, sig}`; `sig` is the runner key's
+   Ed25519 signature over `"agent-gate runner hello v1"` ‖ purpose ‖ nonce_g ‖ nonce_r ‖ key ‖ instance ‖ open_id ‖
+   gate_url ‖ SHA-256(info) (each field length-prefixed). `gate_url` must be the gate's configured URL; `info`
+   (machine, version, connections, destination list) is for the approving person and proves nothing;
+3. the gate verifies the signature, then: unknown key → pending, close 4001; dismissed / removed → 4004; disabled →
+   4003; too many new keys → 4029 `retry-after=N`; a forged hello → 4002 (and a failure counted against the source);
+4. control: `welcome {runner_id, name, ready}`, then – while the gate holds its identity key – `proof {sig}` with the
+   gate key's signature over `"agent-gate gate proof v1"` ‖ purpose ‖ runner id ‖ runner key ‖ nonce_g ‖ nonce_r ‖
+   open_id ‖ gate_url. Without the key the connection stays up idle (`waitingForGate`); the proof follows at the next
+   unlock. `gate {ready}` tells the runner when the key goes and comes back (display only);
+5. stream: the gate matches `open_id` (random 128 bits, single use, 15 s, only for the runner it was sent to), answers
+   with the same kind of proof bound to `open_id`, and the connection becomes the `net.Conn` handed to the executor.
+
+An open: gate → `open {id, host, port, sig}` on one proven control connection (round robin), `sig` by the gate key
+over `"agent-gate open v1"` ‖ runner key ‖ that connection's nonce_g ‖ nonce_r ‖ id ‖ host ‖ port. The runner checks:
+the connection is proven, the signature, the id not seen before on that connection, the destination on its list
+(literal; host case-insensitive), its stream limit; then dials (10 s), opens the stream connection, verifies the
+gate's proof on it, and copies. Any failure → `refused {id, reason}` with a class: `not_proven`, `bad_signature`,
+`not_allowed`, `dial_failed`, `timeout`, `busy`, `stream_failed`.
+
+Nothing in the protocol depends on clocks (nonces, not timestamps). A recorded open is useless on another
+connection (other nonces) and refused on its own (id seen); a recorded proof or hello is bound to nonces that never
+repeat.
+
+### 14.3 What the agent and the audit see
+
+A failed open is a `*tunnel.OpenError`: its `Error()` is a neutral sentence (no runner, no address, no reason), and
+the gate maps it to `unavailable` with a neutral message (ro calls, put_file's source fetch) or that sentence in a
+step's result (rw, put). The audit gets an `error` / `runner_open` record with the runner, destination and reason
+(`offline`, `waiting_for_gate`, `gate_locked`, `gate_busy`, `open_timeout`, `cancelled`, `connection_lost`,
+`stream_refused`, or the runner's class). Every audit record about a call (`ro`, `rw_request`, `rw_result`, `error`,
+`denied`) on a target with a runner carries `via`. `list_targets`, the help sheets and the agent's errors never contain
+`via`. Runner events (`pending`, `connected`, `disconnected`, `replaced`, `dismissed`) are audit records of type
+`runner`; approving, disabling and removing are `policy` records like any other item.
+
+### 14.4 Policy
+
+A new kind `runners` (`[runners.<name>]`: `public_key`, `disabled`, `description`), sealed and changed with the
+passkey like every item; exported and imported. Rules: a name like a target's, not `internal`; one key is one runner;
+a target's `via` must name an approved runner (or `internal`); `http://` with a runner is refused (H6); a runner still
+named by a target cannot be removed (the existing reference rail). The Runners page approves with a new item
+(`public_key` as the runner presented it) and disables / enables by rewriting the item; the change page and the
+passkey are the usual ones. The page "Targets in effect" shows where each target is reached.
+
+### 14.5 The gate's identity key
+
+Record `gate:identity` of the store (reserved like `passbolt:account`): the Ed25519 seed as the secret, the public key
+as the public half, and in the description `agent-gate:identity-mac <hex>` – HMAC-SHA-256 of the public key under
+HKDF(seal key, "agent-gate gate identity mac v1"). Generated at store creation; a store created before this step gets
+one at its next unlock (written with "no record yet" as the expected state, so two unlocks at once cannot both
+write). At every unlock the record is taken out before the credentials are loaded (it never reaches the vault, the
+Secrets page, the masks or a secret change), its MAC is checked, and only then is the key handed to the hub. Anybody
+can seal a record to the store's public key; only an opened store can produce the MAC, so a substituted record is
+refused (audited; the Runners page says so; runners stay `waitingForGate`).
+
+**Lock.** When the last activation ends (a new `vault.OnEnd` hook – `OnWipe` also fires on every re-activation), the
+hub drops the key, closes every stream and tells the control connections; proofs already given stay valid for their
+connection, but nothing can be opened without the key. **Consequence:** a long rw step or put through a runner is cut
+off when the last activation ends during it (the same moment its credentials are wiped).
+
+### 14.6 Limits
+
+Gate: 16 live streams plus waiting opens per runner, 16 waiting opens per runner and 256 in total (`gate_busy`), 15 s
+per open, 64 control messages queued per connection (a connection that does not read them is closed), 16 control
+connections per runner, 32 pending runners (the least recently seen goes), pending forgotten after an hour, 10 new
+pending per 10 minutes, 30 failed handshakes per source (IPv4 address / IPv6 /64) per 5 minutes → HTTP 429 before the
+upgrade, a dismissed key refused for 24 h. Runner: `max_streams` (16), `idle_timeout` (10 min), 256 destinations.
+Stream data go through fixed buffers (32 KiB per direction) with TCP / WebSocket backpressure: nothing is queued
+without bound.
+
+### 14.7 One key, one runner
+
+A hello carries a random `instance` per runner process. A control connection with another instance than the set in
+use replaces that set: the old connections are closed with 4005 and their streams with them, audited as `replaced`.
+The old process treats 4005 as `rejected` (60 s): two processes with one key take turns, visibly in the audit log.
+
+### 14.8 Not done, and holes
+
+- **No passkey for dismissing** a pending runner (nothing of it is policy; it only refuses the key for a day).
+- **No UI to replace the identity key**; the procedure is manual (remove the record from `secrets.json`, unlock,
+  update every runner), docs/runner.md §5. A deleted record is regenerated at the next unlock (audited as
+  `gate_identity`): a writer of `secrets.json` can force a new key – a denial of service for runners, not a takeover,
+  since runners keep the old `gate_key`.
+- **The destination list on the page is what the runner reports.** The runner alone enforces its file; a taken-over
+  runner can report anything (and can drop or delay its streams, never read or alter them – I1 holds).
+- **A target's host must be written as the runner's list has it** (`10.0.0.5` and `nas.lan` are different strings even
+  if one resolves to the other); deliberate (no resolution in the comparison).
+- **A runner is not pinned to a source address**; the key is the identity. A stolen runner key can connect as that
+  runner from anywhere (and replace the real one, audited) – it then sees ciphertext and can drop streams.
+- **No multiplexer**: one WebSocket (one TLS handshake) per stream, as decided.
+- The gate's proof is per connection and per open; it is not repeated during a long stream.
+- The race detector could not be run on the development machine (no C toolchain for cgo); the tests were run
+  repeatedly instead.

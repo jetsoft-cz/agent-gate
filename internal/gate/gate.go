@@ -41,6 +41,7 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/mint"
 	"github.com/jetsoft-cz/agent-gate/internal/policy"
 	"github.com/jetsoft-cz/agent-gate/internal/ratelimit"
+	"github.com/jetsoft-cz/agent-gate/internal/tunnel"
 	"github.com/jetsoft-cz/agent-gate/internal/vault"
 )
 
@@ -198,6 +199,9 @@ type Gate struct {
 	flagMu  sync.Mutex
 	flagged map[string]bool // request IDs audited as secret_in_request
 
+	// hub is the gate's side of its runners (runners.go, internal/tunnel).
+	hub *tunnel.Hub
+
 	// lv is the gate's own secret store with the optional Passbolt source
 	// (localvault.go); nil only in tests that activate through a vault Source.
 	lv *localVault
@@ -230,6 +234,10 @@ func New(cfg *config.Config, v *vault.Vault, d *access.Decider) *Gate {
 	g.pk.dir = cfg.Server.StateDir
 	g.minters, _ = buildMinters(cfg, nil) // cfg is validated; a failing access has no minter (target_error)
 	v.OnWipe(func() { g.mintWiped(); g.pol.dropKey() })
+	g.hub = g.newHub(cfg)
+	g.hub.SetRunners(cfg.Runners)
+	// the last activation ended: no open can be signed, every stream closes
+	v.OnEnd(g.hub.Lock)
 	g.unauth = ratelimit.NewBudget[struct{}](unauthBudget, unauthWindow, 1, func() time.Time { return g.now() })
 	d.Store().OnReload(g.assignmentsReloaded)
 	return g
@@ -376,6 +384,9 @@ func (g *Gate) record(ctx context.Context, p access.Principal, e audit.Event) {
 	}
 	e.Principal, e.PrincipalName = p.OID, p.Name
 	e.Session = CallerFrom(ctx).Session
+	if e.Via == "" && e.Target != "" && callType(e.Type) {
+		e.Via = g.viaOf(e.Target) // which runner a call went through (never shown to agents)
+	}
 	g.Audit.Record(clipEvent(e))
 }
 
@@ -388,6 +399,7 @@ func clipEvent(e audit.Event) audit.Event {
 	e.Principal, e.PrincipalName = Clip(e.Principal), clipText(e.PrincipalName, maxAuditName)
 	e.Session, e.Source = Clip(e.Session), Clip(e.Source)
 	e.Target, e.Request, e.Method, e.Code = Clip(e.Target), Clip(e.Request), Clip(e.Method), Clip(e.Code)
+	e.Via = Clip(e.Via)
 	msgMax := maxAuditText
 	switch e.Type {
 	case audit.TypePolicy:
@@ -1002,6 +1014,7 @@ func (g *Gate) LockAll(ctx context.Context, p access.Principal) error {
 func (g *Gate) Shutdown() {
 	g.vault.LockAll()
 	g.mint.Close()
+	g.hub.Close()
 }
 
 // Administration of assignments (Catalogue, SetAssignment, RemoveAssignment)
@@ -1061,10 +1074,10 @@ func (g *Gate) roExec(ctx context.Context, p access.Principal, targetName, comma
 	m := g.outMask()
 	res, err := sshexec.Run(ctx, sshexec.Spec{
 		Host: t.Host, Port: t.Port, HostKey: t.HostKey, User: t.RO.User, Key: key,
-		Timeout: g.Timeout, MaxOutput: g.MaxOutput,
+		Timeout: g.Timeout, MaxOutput: g.MaxOutput, Dial: l.dialer(ctx),
 	}, remote)
 	if err != nil {
-		return nil, errf(CodeTarget, "%s", m.mask(err.Error()))
+		return nil, targetError(err, m)
 	}
 	res.Stdout, res.Stderr = m.mask(res.Stdout), m.mask(res.Stderr)
 	return res, nil
@@ -1105,10 +1118,10 @@ func (g *Gate) roHTTP(ctx context.Context, p access.Principal, targetName string
 	m := g.outMask(secret)
 	res, err := httpexec.Do(ctx, httpexec.Spec{
 		BaseURL: t.BaseURL, Auth: auth, Secret: secret, TLSFingerprint: t.TLSFingerprint, TLSServerName: t.TLSServerName, TLSLegacyRSA: t.TLSLegacyRSA,
-		Timeout: g.Timeout, MaxBody: g.MaxOutput,
+		Timeout: g.Timeout, MaxBody: g.MaxOutput, Dial: l.dialer(ctx),
 	}, req)
 	if err != nil {
-		return nil, errf(CodeTarget, "%s", m.mask(err.Error()))
+		return nil, targetError(err, m)
 	}
 	res.Body = m.mask(res.Body)
 	for k, v := range res.Headers {

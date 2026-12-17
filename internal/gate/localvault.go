@@ -3,6 +3,7 @@ package gate
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -94,6 +95,9 @@ type localVault struct {
 	broken       map[string]string
 	fromPassbolt []SecretRecord
 	openedAt     time.Time
+	// identityProblemMsg is what the last unlock found wrong with the gate's
+	// identity record (runners.go); "" when it was fine.
+	identityProblemMsg string
 }
 
 // pb is the Passbolt source in effect (nil: the store alone).
@@ -379,6 +383,8 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 	var sealKey []byte
 	var broken []local.BrokenRecord
 	var fromPassbolt []SecretRecord
+	var identity ed25519.PrivateKey
+	var identityEvent *audit.Event
 	n, fetchErr := g.vault.ActivateWith(ctx, p.OID, ttl, func(ctx context.Context) (map[string]vault.Resource, error) {
 		vault.Report(ctx, vault.StageOpen, 0, 0)
 		records, key, brk, err := g.lv.store.UnlockSealed(ctx, p.OID, credentialID, prf)
@@ -387,6 +393,9 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 		}
 		vault.Wipe(sealKey)
 		sealKey, broken = key, brk
+		// the gate's identity key is not a credential: taken out first
+		clear(identity)
+		identity, identityEvent = g.takeIdentity(records, key)
 		// The policy is verified with the store's key before the activation
 		// takes effect (policy.go); the Passbolt connection is the verified
 		// policy's. On a mismatch Passbolt is not contacted.
@@ -413,11 +422,13 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 	})
 	if fetchErr == nil && sealKey != nil {
 		g.pol.setKey(sealKey) // held while anybody is activated (dropped with the secrets)
+		g.setIdentity(ctx, p, identity, identityEvent)
 		g.lv.opened(broken, fromPassbolt, g.now())
 		g.auditBroken(ctx, p, broken)
 	} else {
 		vault.Wipe(sealKey)
 	}
+	clear(identity)
 	detail := fmt.Sprintf(", with passkey %q (%s)", use.Label, shortID(use.CredentialID))
 	if pb != nil {
 		detail += " and an OTP of the Passbolt account"
@@ -537,6 +548,11 @@ func (g *Gate) finishVaultEnroll(ctx context.Context, p access.Principal, proof 
 			out.Created, out.RecoveryKey = true, local.FormatRecoveryKey(rec)
 			if err := g.sealNewStore(sealKey); err != nil {
 				g.record(ctx, p, audit.Event{Type: audit.TypeError, Code: "policy_seal", Message: "sealing the empty policy of the new store failed: " + err.Error()})
+			}
+			if pub, err := g.createIdentity(sealKey); err != nil {
+				g.record(ctx, p, audit.Event{Type: audit.TypeError, Code: "gate_identity", Message: "generating the gate's identity key for runners failed (it is generated at the next unlock): " + err.Error()})
+			} else {
+				g.record(ctx, p, audit.Event{Type: audit.TypeVault, Code: "gate_identity", Message: "the gate's identity key for runners was generated: " + pub})
 			}
 			if info, err := g.lv.store.Info(); err == nil {
 				out.StoreKey = local.Fingerprint(info.StoreKey)

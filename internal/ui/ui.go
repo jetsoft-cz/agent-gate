@@ -149,6 +149,14 @@ type Gate interface {
 	BeginSecretChange(ctx context.Context, p access.Principal, id string) (options, pending []byte, err error)
 	ApplySecretChange(ctx context.Context, p access.Principal, id, hash string, proof *gate.PasskeyProof) (*gate.SecretChange, error)
 
+	// Runners (gate/runners.go): the page, and the policy changes that
+	// approve, disable, enable and remove one.
+	Runners(p access.Principal) (*gate.RunnersView, error)
+	PrepareRunnerApproval(ctx context.Context, p access.Principal, src netip.Addr, id, name, description string) (*gate.PolicyChange, error)
+	PrepareRunnerState(ctx context.Context, p access.Principal, src netip.Addr, name string, disabled bool) (*gate.PolicyChange, error)
+	PrepareRunnerRemoval(ctx context.Context, p access.Principal, src netip.Addr, name string) (*gate.PolicyChange, error)
+	DismissRunner(ctx context.Context, p access.Principal, id string) error
+
 	PasskeyHolders(p access.Principal) ([]gate.PasskeyHolder, error)
 	RemovePersonPasskeys(ctx context.Context, p access.Principal, oid string) (int, error)
 
@@ -330,6 +338,7 @@ func (s *Server) routes() []route {
 	}
 	rs = append(rs, s.vaultRoutes()...)
 	rs = append(rs, s.secretRoutes()...)
+	rs = append(rs, s.runnerRoutes()...)
 	for _, f := range staticFiles {
 		rs = append(rs, route{"GET " + f.path, serveStatic(f.contentType, f.content)})
 	}

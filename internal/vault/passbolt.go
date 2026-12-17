@@ -337,3 +337,14 @@ func wipeResources(m map[string]Resource) {
 		Wipe(r.Value)
 	}
 }
+
+// GateIdentityRecord is the reserved name of the store record that holds the
+// gate's identity key for runners (0006 §7.2): an Ed25519 private key (its
+// 32-byte seed) with its public half ("ed25519:…") and, in the description,
+// a MAC that binds that public half to the store (gate package). Its kind is
+// not a credential kind: the vault never loads it, it is never masked and
+// never shown; the gate takes it out of an unlock's records first.
+const GateIdentityRecord = string(KindGate) + ":identity"
+
+// KindGate is the kind of GateIdentityRecord – not a credential kind.
+const KindGate Kind = "gate"

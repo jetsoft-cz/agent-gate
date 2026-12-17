@@ -38,15 +38,16 @@ const (
 	KindRWFilter  = "rw_filters"
 	KindSource    = "sources"
 	KindTarget    = "targets"
+	KindRunner    = "runners"
 )
 
 // Kinds lists the item kinds in the order they depend on each other (an
 // item refers only to items of kinds before it, or of its own kind).
-var Kinds = []string{KindSettings, KindPassbolt, KindAllowlist, KindRWFilter, KindTarget, KindSource}
+var Kinds = []string{KindSettings, KindPassbolt, KindAllowlist, KindRWFilter, KindRunner, KindTarget, KindSource}
 
 // Named reports whether items of kind have names (the singletons have "").
 func Named(kind string) bool {
-	return kind == KindAllowlist || kind == KindRWFilter || kind == KindSource || kind == KindTarget
+	return kind == KindAllowlist || kind == KindRWFilter || kind == KindSource || kind == KindTarget || kind == KindRunner
 }
 
 // ValidKind reports whether kind is a kind of policy item.
@@ -154,6 +155,8 @@ func ParseItem(kind, body string) (any, error) {
 		v = &Source{}
 	case KindTarget:
 		v = &Target{}
+	case KindRunner:
+		v = &Runner{}
 	default:
 		return nil, fmt.Errorf("unknown kind %q", kind)
 	}
@@ -197,6 +200,8 @@ func (c *Config) WithItems(items Items) (*Config, error) {
 				n.Sources[name] = *x
 			case *Target:
 				n.Targets[name] = *x
+			case *Runner:
+				n.Runners[name] = *x
 			}
 		}
 	}
@@ -226,6 +231,7 @@ func (c *Config) bootstrapCopy() *Config {
 	n.Server.MCPAllowedSources, n.Server.UIAllowedSources = nil, nil
 	n.Entra.MCPClientIDs = slices.Clone(c.Entra.MCPClientIDs)
 	n.Allowlists, n.RWFilters, n.Sources, n.Targets = map[string]AllowlistConfig{}, map[string]RWFilterConfig{}, map[string]Source{}, map[string]Target{}
+	n.Runners = map[string]Runner{}
 	return n
 }
 
@@ -273,6 +279,11 @@ func ItemsOf(c *Config) (Items, error) {
 			return nil, err
 		}
 	}
+	for _, name := range sortedKeys(c.Runners) {
+		if err := enc(KindRunner, name, c.Runners[name]); err != nil {
+			return nil, err
+		}
+	}
 	for _, name := range sortedKeys(c.Targets) {
 		t := c.Targets[name]
 		t.ApprovalPasskey = ""
@@ -312,11 +323,12 @@ func ExportTOML(c *Config, assignments map[string]map[string]string) (string, er
 		Audit       *Audit                       `toml:"audit,omitempty"`
 		Allowlists  map[string]AllowlistConfig   `toml:"allowlists,omitempty"`
 		RWFilters   map[string]RWFilterConfig    `toml:"rw_filters,omitempty"`
+		Runners     map[string]Runner            `toml:"runners,omitempty"`
 		Targets     map[string]Target            `toml:"targets,omitempty"`
 		Sources     map[string]Source            `toml:"sources,omitempty"`
 		Assignments map[string]map[string]string `toml:"assignments,omitempty"`
 	}
-	d := doc{Version: Version, Unlock: c.Unlock, Allowlists: c.Allowlists, RWFilters: c.RWFilters, Sources: c.Sources, Assignments: assignments}
+	d := doc{Version: Version, Unlock: c.Unlock, Allowlists: c.Allowlists, RWFilters: c.RWFilters, Runners: c.Runners, Sources: c.Sources, Assignments: assignments}
 	if len(c.Server.MCPAllowedSources)+len(c.Server.UIAllowedSources) > 0 {
 		d.Server = &SettingsServer{MCPAllowedSources: c.Server.MCPAllowedSources, UIAllowedSources: c.Server.UIAllowedSources}
 	}
@@ -356,7 +368,7 @@ var bootstrapKeys = map[string]bool{
 // policyKey reports whether the dotted key k (of a decoded file) is policy.
 func policyKey(k toml.Key) bool {
 	switch k[0] {
-	case "passbolt", "unlock", "audit", "targets", "allowlists", "rw_filters", "sources", "assignments", "approval":
+	case "passbolt", "unlock", "audit", "targets", "allowlists", "rw_filters", "sources", "runners", "assignments", "approval":
 		return true
 	case "server":
 		return len(k) > 1 && (k[1] == "mcp_allowed_sources" || k[1] == "ui_allowed_sources")
@@ -496,7 +508,7 @@ func ParseImport(data []byte) (c *Config, notes []string, err error) {
 		notes = append(notes, "ignored – approval_passkey of targets "+strings.Join(perTarget, ", ")+": approving a write always needs the approver's passkey")
 	}
 	p := &Config{Version: Version, Server: Server{MCPAllowedSources: f.Server.MCPAllowedSources, UIAllowedSources: f.Server.UIAllowedSources},
-		Unlock: f.Unlock, Audit: f.Audit, Allowlists: f.Allowlists, RWFilters: f.RWFilters, Sources: f.Sources, Targets: f.Targets,
+		Unlock: f.Unlock, Audit: f.Audit, Allowlists: f.Allowlists, RWFilters: f.RWFilters, Sources: f.Sources, Targets: f.Targets, Runners: f.Runners,
 		Assignments: f.Assignments}
 	if f.PassboltEnabled() {
 		p.Passbolt = Passbolt{URL: f.Passbolt.URL, FolderID: f.Passbolt.FolderID}
@@ -512,6 +524,9 @@ func ParseImport(data []byte) (c *Config, notes []string, err error) {
 	}
 	if p.Targets == nil {
 		p.Targets = map[string]Target{}
+	}
+	if p.Runners == nil {
+		p.Runners = map[string]Runner{}
 	}
 	if err := p.ValidatePolicy(); err != nil {
 		return nil, notes, err

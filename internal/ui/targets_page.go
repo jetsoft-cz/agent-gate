@@ -5,7 +5,7 @@ package ui
 // editor (assignments.go).
 var adminSettingsPage = parse("adminsettings", `{{template "start" .}}
 <div class="page-head"><h1>Settings</h1>
-<nav class="subnav" aria-label="Sections"><a href="{{path "/settings"}}#policy">{{icon "settings"}}Policy</a><a href="{{path "/settings"}}#targets">{{icon "server"}}Targets</a><a href="{{path "/settings"}}#permissions">{{icon "users"}}Permissions</a><a href="{{path "/settings/secrets"}}">{{icon "key"}}Secrets</a></nav></div>
+<nav class="subnav" aria-label="Sections"><a href="{{path "/settings"}}#policy">{{icon "settings"}}Policy</a><a href="{{path "/settings"}}#targets">{{icon "server"}}Targets</a><a href="{{path "/settings"}}#permissions">{{icon "users"}}Permissions</a><a href="{{path "/settings/secrets"}}">{{icon "key"}}Secrets</a><a href="{{path "/settings/runners"}}">{{icon "radio"}}Runners</a></nav></div>
 {{if .Error}}{{template "alert" (alert "danger" .Error)}}{{end}}
 {{with .Policy}}{{if eq .State "mismatch"}}<div class="alert alert-danger alert-banner" role="alert">{{icon "alert-octagon"}}<div class="alert-body">
 <strong>The stored policy does not match its seal – agents are refused.</strong>{{with .Mismatch}}<p>{{.Reason}}</p>{{end}}
@@ -34,10 +34,10 @@ var adminSettingsPage = parse("adminsettings", `{{template "start" .}}
 <section class="settings-section" aria-labelledby="targets">
 <h2 id="targets" class="section-h">{{icon "server"}}Targets in effect</h2>
 <section class="card" aria-label="Targets">
-<div class="table-wrap"><table><thead><tr><th scope="col">Target</th><th scope="col">Kind</th><th scope="col">Read mode</th><th scope="col">rw defined</th><th scope="col">Open after activation</th></tr></thead><tbody>
+<div class="table-wrap"><table><thead><tr><th scope="col">Target</th><th scope="col">Kind</th><th scope="col">Read mode</th><th scope="col">rw defined</th><th scope="col">Reached via</th><th scope="col">Open after activation</th></tr></thead><tbody>
 {{range .Targets}}<tr><th scope="row"><span class="tname">{{.Name}}</span>{{if .Description}}<span class="desc">{{.Description}}</span>{{end}}</th>
 <td>{{template "badge" (badge "kind" .Kind)}}</td><td>{{template "badge" (badge "mode" .ROMode)}}</td>
-<td>{{if .RW}}{{template "badge" (badge "right" "rw")}}{{else}}<span class="muted">no – only ro can be assigned</span>{{end}}</td><td class="time">{{.UnlockTTL}}</td></tr>{{end}}
+<td>{{if .RW}}{{template "badge" (badge "right" "rw")}}{{else}}<span class="muted">no – only ro can be assigned</span>{{end}}</td><td>{{if .Via}}<a href="{{path "/settings/runners"}}">{{icon "radio"}}<span class="mono">{{.Via}}</span></a>{{else}}<span class="muted">the gate's network</span>{{end}}</td><td class="time">{{.UnlockTTL}}</td></tr>{{end}}
 </tbody></table></div></section>
 </section>
 

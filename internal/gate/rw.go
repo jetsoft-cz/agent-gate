@@ -696,10 +696,10 @@ func (g *Gate) rwExec(ctx context.Context, l *lease, command string) approval.St
 	m := g.outMask()
 	res, err := sshexec.Run(ctx, sshexec.Spec{
 		Host: t.Host, Port: t.Port, HostKey: t.HostKey, User: t.RW.User, Key: key,
-		Timeout: g.rwTimeout(), MaxOutput: g.MaxOutput,
+		Timeout: g.rwTimeout(), MaxOutput: g.MaxOutput, Dial: l.dialer(ctx),
 	}, command)
 	if err != nil {
-		return approval.StepResult{Error: m.mask(err.Error())}
+		return approval.StepResult{Error: stepError(err, m)}
 	}
 	code := res.ExitCode
 	out := approval.StepResult{ExitCode: &code, Output: m.mask(res.Stdout + res.Stderr), Truncated: res.Truncated, OK: code == 0}
@@ -722,10 +722,10 @@ func (g *Gate) rwHTTP(ctx context.Context, l *lease, req httpexec.Request) appro
 	m := g.outMask(secret)
 	res, err := httpexec.Do(ctx, httpexec.Spec{
 		BaseURL: t.BaseURL, Auth: auth, Secret: secret, TLSFingerprint: t.TLSFingerprint, TLSServerName: t.TLSServerName, TLSLegacyRSA: t.TLSLegacyRSA,
-		Timeout: g.rwTimeout(), MaxBody: g.MaxOutput,
+		Timeout: g.rwTimeout(), MaxBody: g.MaxOutput, Dial: l.dialer(ctx),
 	}, req)
 	if err != nil {
-		return approval.StepResult{Error: m.mask(err.Error())}
+		return approval.StepResult{Error: stepError(err, m)}
 	}
 	out := approval.StepResult{Status: res.Status, Output: m.mask(res.Body), Truncated: res.Truncated, OK: res.Status < 400}
 	if !out.OK {

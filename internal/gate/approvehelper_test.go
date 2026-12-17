@@ -11,8 +11,9 @@ import (
 
 // testKeys are the passkeys approveT registered for the people of one gate.
 type testKeys struct {
-	mu   sync.Mutex
-	auth map[string]*passkeytest.Authenticator
+	mu     sync.Mutex
+	auth   map[string]*passkeytest.Authenticator
+	dirSet bool // the passkey state directory was checked (and set to a temporary one if unset)
 }
 
 var approveKeys sync.Map // *Gate → *testKeys
@@ -25,10 +26,13 @@ var approveKeys sync.Map // *Gate → *testKeys
 // sees.
 func approveT(t testing.TB, g *Gate, ctx context.Context, p access.Principal, id, hash string) (<-chan struct{}, error) {
 	t.Helper()
-	v, loaded := approveKeys.LoadOrStore(g, &testKeys{auth: map[string]*passkeytest.Authenticator{}})
+	v, _ := approveKeys.LoadOrStore(g, &testKeys{auth: map[string]*passkeytest.Authenticator{}})
 	k := v.(*testKeys)
 	k.mu.Lock()
-	if !loaded {
+	// Under k.mu on every call, not only by the caller that stored k: with
+	// concurrent first calls, another one may take k.mu first.
+	if !k.dirSet {
+		k.dirSet = true
 		g.pk.mu.Lock()
 		unset := g.pk.svc == nil && g.pk.dir == g.conf().Server.StateDir
 		g.pk.mu.Unlock()

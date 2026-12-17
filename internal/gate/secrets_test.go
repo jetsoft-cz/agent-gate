@@ -97,7 +97,7 @@ func TestSecretPutReplaceRemove(t *testing.T) {
 	}
 	e.noSecret(t, secret, c)
 	// nothing is written before the passkey
-	if info, _ := e.store.Info(); len(info.Records) != 1 {
+	if info, _ := e.store.Info(); len(info.Records) != 2 { // token:api and the gate's identity record
 		t.Fatalf("records before the confirmation: %v", info.Records)
 	}
 	// the hash is the change's: another one is refused, and the change is gone
@@ -267,7 +267,7 @@ func TestSecretRefusals(t *testing.T) {
 	if _, err := e.g.ApplySecretChange(ctx, root, c4.ID, c4.Hash, nil); code(err) != CodePasskeyRequired {
 		t.Fatalf("no passkey: %v", err)
 	}
-	if info, _ := e.store.Info(); len(info.Records) != 1 {
+	if info, _ := e.store.Info(); len(info.Records) != 2 { // token:api and the gate's identity record
 		t.Fatalf("records written by refused changes: %v", info.Records)
 	}
 }

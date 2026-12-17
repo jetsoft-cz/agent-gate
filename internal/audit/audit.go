@@ -42,6 +42,7 @@ const (
 	TypeVault = "vault"
 
 	TypeMint    = "mint"    // a new short-lived token was minted (once per token, never the token itself)
+	TypeRunner  = "runner"  // a runner (0006 §7): pending, connected, disconnected, replaced, approved, dismissed
 	TypeWarning = "warning" // something needs the operator's attention soon (e.g. a certificate about to expire)
 )
 
@@ -58,16 +59,19 @@ type Event struct {
 	Request       string `json:"request,omitempty"`        // rw request ID
 	Step          int    `json:"step,omitempty"`           // rw_result: step number from 1
 	Target        string `json:"target,omitempty"`
-	Command       string `json:"command,omitempty"` // ro_exec / rw exec: as requested by the agent
-	Method        string `json:"method,omitempty"`  // ro_http / rw http
-	Path          string `json:"path,omitempty"`
-	ExitCode      *int   `json:"exit_code,omitempty"`
-	Status        int    `json:"status,omitempty"`
-	Code          string `json:"code,omitempty"`    // gate error code
-	Message       string `json:"message,omitempty"` // error / denial reason
-	Output        string `json:"output,omitempty"`  // beginning of the output
-	Truncated     bool   `json:"truncated,omitempty"`
-	DurationMS    int64  `json:"duration_ms,omitempty"`
+	// Via is the runner a call went through (0006 §7.3); empty for the
+	// gate's own dial.
+	Via        string `json:"via,omitempty"`
+	Command    string `json:"command,omitempty"` // ro_exec / rw exec: as requested by the agent
+	Method     string `json:"method,omitempty"`  // ro_http / rw http
+	Path       string `json:"path,omitempty"`
+	ExitCode   *int   `json:"exit_code,omitempty"`
+	Status     int    `json:"status,omitempty"`
+	Code       string `json:"code,omitempty"`    // gate error code
+	Message    string `json:"message,omitempty"` // error / denial reason
+	Output     string `json:"output,omitempty"`  // beginning of the output
+	Truncated  bool   `json:"truncated,omitempty"`
+	DurationMS int64  `json:"duration_ms,omitempty"`
 }
 
 // MaxOutput is how much output an audit record keeps.

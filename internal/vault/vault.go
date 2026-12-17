@@ -187,6 +187,8 @@ type Vault struct {
 	personGen map[string]uint64
 	// onWipe runs (under mu) whenever loaded secrets are wiped or replaced.
 	onWipe func()
+	// onEnd runs (under mu) when the last live activation ended.
+	onEnd func()
 }
 
 // OnWipe registers f to run whenever the loaded secrets are wiped – the last
@@ -198,6 +200,16 @@ func (v *Vault) OnWipe(f func()) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.onWipe = f
+}
+
+// OnEnd registers f to run when the last live activation ended (expiry,
+// Lock, LockAll) and the secrets are wiped – not when they are replaced by a
+// reload. Like OnWipe, f runs with the vault's lock held: it must not call
+// the vault and must not block.
+func (v *Vault) OnEnd(f func()) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.onEnd = f
 }
 
 // New returns a vault over src. maxTTL caps every activation (> 0).
@@ -418,6 +430,9 @@ func (v *Vault) pruneLocked() {
 		}
 	}
 	if len(v.activations) == 0 {
+		if v.secrets != nil && v.onEnd != nil {
+			v.onEnd()
+		}
 		v.wipeSecretsLocked()
 		if v.timer != nil {
 			v.timer.Stop()

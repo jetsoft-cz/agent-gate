@@ -170,6 +170,7 @@ func serve(args []string) {
 	uiServer := ui.New(g, auditLog, auth)
 	handler := router.New(router.Options{
 		MCP: mcpHandler, UI: uiServer.Handler(),
+		Runner:           g.RunnerHandler(),
 		SourceLimits:     g.SourceLimits,
 		TrustedProxyHops: cfg.Server.TrustedProxyHops,
 	})

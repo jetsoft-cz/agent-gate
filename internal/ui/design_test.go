@@ -105,7 +105,7 @@ func renderAllPages(t *testing.T) []renderedPage {
 		}{{"member", member}, {"admin", admin}} {
 			pages := []struct{ name, p string }{{"dashboard", "/"}, {"passkeys", "/passkeys"}}
 			if c.who == "admin" {
-				pages = append(pages, struct{ name, p string }{"settings", "/settings"}, struct{ name, p string }{"secrets", "/settings/secrets"})
+				pages = append(pages, struct{ name, p string }{"settings", "/settings"}, struct{ name, p string }{"secrets", "/settings/secrets"}, struct{ name, p string }{"runners", "/settings/runners"})
 			}
 			for _, pg := range pages {
 				r, b := c.cl.get(t, path(pg.p))

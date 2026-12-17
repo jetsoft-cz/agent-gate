@@ -177,6 +177,7 @@ var iconPaths = map[string]string{
 	"power":          `<path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/>`,
 	"file-text":      `<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>`,
 	"search":         `<circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/>`,
+	"radio":          `<circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/>`,
 }
 
 // icons holds the rendered SVG of every icon (built once from iconPaths).

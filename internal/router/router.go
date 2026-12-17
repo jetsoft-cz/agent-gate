@@ -4,6 +4,7 @@
 //	/.well-known/oauth-protected-resource[/mcp]   RFC 9728 metadata of the MCP endpoint
 //	/admin/...                                    the UI for people (Entra sign-in)
 //	/healthz                                      200 "ok", unauthenticated, for the platform's probe
+//	/runner/control, /runner/stream               runners (WebSocket, signed handshake; 0006 §7)
 //	/                                             302 to /admin/
 //	anything else                                 404
 //
@@ -31,6 +32,7 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/entra"
 	"github.com/jetsoft-cz/agent-gate/internal/ratelimit"
+	"github.com/jetsoft-cz/agent-gate/internal/tunnel/proto"
 )
 
 // Write deadlines per route group.
@@ -54,6 +56,11 @@ type Options struct {
 	// UI serves everything under config.UIPrefix; it receives the full path
 	// (ui.Server.Handler).
 	UI http.Handler
+	// Runner serves proto.PathPrefix (the gate's runner hub); nil: not
+	// served. Not under either source restriction (a runner connects from
+	// its own network; the hub has its own limits), no cookies, no write
+	// deadline (the hub clears it: a runner's connection lives for hours).
+	Runner http.Handler
 	// MCPAllowedSources / UIAllowedSources: if not empty, only connections
 	// from these ranges reach the MCP side / the UI (the client address: the connection's, or with
 	// TrustedProxyHops the one from X-Forwarded-For; other forwarded headers
@@ -97,6 +104,9 @@ func New(o Options) http.Handler {
 	mux.Handle(config.MCPPath, mcpBounded)
 	mux.Handle(entra.WellKnownPath, mcpBounded)
 	mux.Handle(entra.WellKnownPath+config.MCPPath, mcpBounded)
+	if o.Runner != nil {
+		mux.Handle(proto.PathPrefix, withoutCookies(o.Runner))
+	}
 	mux.Handle(config.UIPrefix+"/", writeDeadline(uiWrite, sourceFilter(o.limits(false), o.UI)))
 	mux.Handle("/", writeDeadline(OtherWriteTimeout, http.HandlerFunc(root)))
 	return trustedProxy(o.TrustedProxyHops, mux)

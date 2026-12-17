@@ -35,8 +35,11 @@ type Spec struct {
 	TLSServerName string
 	// TLSLegacyRSA also offers the TLS 1.2 RSA key exchange suites (old devices).
 	TLSLegacyRSA bool
-	Timeout       time.Duration
-	MaxBody       int // 0 = 256 KiB
+	Timeout      time.Duration
+	MaxBody      int // 0 = 256 KiB
+	// Dial opens the TCP connection (nil: the gate dials itself). TLS –
+	// the CA check, TLSServerName, the pin – runs on top of it in the gate.
+	Dial exec.Dialer
 }
 
 type Request struct {
@@ -330,6 +333,7 @@ func newClient(s Spec, timeout time.Duration) (*http.Client, error) {
 		Timeout: timeout,
 		Transport: &http.Transport{
 			Proxy:               nil, // never via an environment proxy
+			DialContext:         exec.DialerOr(s.Dial).DialContext,
 			TLSClientConfig:     tlsCfg,
 			TLSHandshakeTimeout: timeout,
 			DisableKeepAlives:   true,

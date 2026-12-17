@@ -195,7 +195,8 @@ func previewLinks() []previewLink {
 	l = append(l, previewLink{"Admin: Settings → Secrets (after signing in as admin)", path("/settings/secrets")},
 		previewLink{"Admin: add a secret", path("/settings/secrets/new?op=put")},
 		previewLink{"Admin: generate an SSH key", path("/settings/secrets/new?op=generate-ssh")},
-		previewLink{"Admin: a prepared change of a secret", path("/settings/secrets/change/" + fixSecretChangeID)})
+		previewLink{"Admin: a prepared change of a secret", path("/settings/secrets/change/" + fixSecretChangeID)},
+		previewLink{"Admin: Settings → Runners", path("/settings/runners")})
 	return append(l, previewLink{"A 404 page", path("/rw/0123456789abcdef01234567")})
 }
 

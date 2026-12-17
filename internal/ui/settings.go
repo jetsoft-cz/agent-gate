@@ -64,8 +64,11 @@ default_ttl = "1h"
 	{Kind: config.KindRWFilter, Title: "rw filters", Icon: "filter",
 		Help:    "What a role narrowed by the filter may submit for writing: the keys of an [rw_filters.<name>] table.",
 		Example: "description = \"What the filter allows, in one line\"\nhttp        = [\"POST /api/services/light/*\"]\n"},
+	{Kind: config.KindRunner, Title: "Runners", Icon: "radio",
+		Help:    "Runners approved on Settings → Runners: the keys of a [runners.<name>] table – public_key (as the runner reported it), disabled, description. Approve, disable and remove them on the Runners page.",
+		Example: "public_key  = \"ed25519:…\"\ndescription = \"Site A, rack 2\"\n# disabled  = true\n"},
 	{Kind: config.KindTarget, Title: "Targets", Icon: "server",
-		Help:    "The keys of a [targets.<name>] table. Every credential is used only where its record in the secret store allows it: the URI names the target's address, for ssh the username is the access's user, and a trusted read, extra_routes or a prefix other than sourcing a file under /etc needs a line agent-gate:read-only in the description; a tls_fingerprint needs a line agent-gate:tls-fingerprint <fingerprint>.",
+		Help:    "The keys of a [targets.<name>] table. Every credential is used only where its record in the secret store allows it: the URI names the target's address, for ssh the username is the access's user, and a trusted read, extra_routes or a prefix other than sourcing a file under /etc needs a line agent-gate:read-only in the description; a tls_fingerprint needs a line agent-gate:tls-fingerprint <fingerprint>. via = \"<runner>\" reaches the target through an approved runner (Settings → Runners) instead of the gate's own network (default \"internal\"); an http target through a runner must use https.",
 		Example: exampleHTTP},
 	{Kind: config.KindSource, Title: "Sources", Icon: "file-text",
 		Help:    "Files a put may take from a target: the keys of a [sources.<name>] table.",
@@ -88,6 +91,7 @@ agent_notes = "For agents: what the system is and where things are (no secrets, 
 host        = "192.168.1.12"
 port        = 22
 host_key    = "ssh-ed25519 AAAA…"
+# via       = "site-a"   # an approved runner (Settings → Runners); default "internal"
 ro = { mode = "ssh-allowlist", user = "claude-ro", credential = "name-ro", allowlist = "linux-read" }
 rw = { user = "claude-rw", credential = "name-rw" }
 `
@@ -97,6 +101,7 @@ description = "What the target is, in one line"
 agent_notes = "For agents: what the API is and where things are (no secrets, no hosts)."
 base_url    = "https://192.168.1.12:8123"
 # tls_server_name = "ha.example.net"
+# via = "site-a"   # an approved runner (Settings → Runners); default "internal"
 ro = { mode = "http-get", credential = "name", auth = "bearer" }
 rw = { credential = "name", auth = "bearer" }
 `

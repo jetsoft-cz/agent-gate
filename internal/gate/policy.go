@@ -310,6 +310,7 @@ func (g *Gate) installConfig(cfg *config.Config) {
 	g.cfg.Store(cfg)
 	g.access.SetTargets(cfg.AccessTargets())
 	g.access.SetFilters(cfg.AccessFilters())
+	g.hub.SetRunners(cfg.Runners)
 	m, _ := buildMinters(cfg, g.mintHC) // a failing access has no minter (target_error)
 	g.mintMu.Lock()
 	g.minters = m
@@ -917,6 +918,8 @@ func references(cfg *config.Config, a *access.Assignments, kind, name string) []
 				out = append(out, "target "+t+" (put.sources)")
 			}
 		}
+	case config.KindRunner:
+		out = append(out, runnerUsers(cfg, name)...)
 	case config.KindTarget:
 		for _, src := range sortedKeys(cfg.Sources) {
 			if cfg.Sources[src].Target == name {

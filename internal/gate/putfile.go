@@ -377,11 +377,14 @@ func (g *Gate) fetchSource(ctx context.Context, p access.Principal, n int, pf *a
 	do := func(path, accept string, max int) (*httpexec.Response, error) {
 		req := httpexec.Request{Method: "GET", Path: path, Headers: map[string]string{"Accept": accept, "X-GitHub-Api-Version": "2022-11-28"}}
 		res, err := httpexec.Do(ctx, httpexec.Spec{BaseURL: l.target.BaseURL, Auth: auth, Secret: secret, TLSFingerprint: l.target.TLSFingerprint, TLSServerName: l.target.TLSServerName, TLSLegacyRSA: l.target.TLSLegacyRSA,
-			Timeout: g.callTimeout(), MaxBody: max}, req)
+			Timeout: g.callTimeout(), MaxBody: max, Dial: l.dialer(ctx)}, req)
 		e := audit.Event{Type: audit.TypeRO, Target: l.name, Method: "GET", Path: path, Message: "put_file: fetch from source " + pf.Source}
 		if err != nil {
 			e.Type, e.Code, e.Message = audit.TypeError, CodeTarget, m.mask(err.Error())
 			g.record(ctx, p, e)
+			if ge := targetError(err, m); ge.Code != CodeTarget {
+				return nil, ge
+			}
 			return nil, errf(CodeTarget, "step %d: fetching from source %q failed: %s", n, pf.Source, m.mask(err.Error()))
 		}
 		e.Status = res.Status
@@ -466,7 +469,7 @@ func (g *Gate) putSSH(ctx context.Context, l *lease, key []byte, cmd string, std
 	t := l.target
 	return sshexec.Run(ctx, sshexec.Spec{
 		Host: t.Host, Port: t.Port, HostKey: t.HostKey, User: t.RW.User, Key: key,
-		Timeout: g.rwTimeout(), MaxOutput: MaxPutOld + 64<<10, Stdin: stdin,
+		Timeout: g.rwTimeout(), MaxOutput: MaxPutOld + 64<<10, Stdin: stdin, Dial: l.dialer(ctx),
 	}, cmd)
 }
 
@@ -475,7 +478,7 @@ func (g *Gate) putState(ctx context.Context, l *lease, key []byte, dest string) 
 	m := g.outMask()
 	res, err := g.putSSH(ctx, l, key, putStateCmd(dest), nil)
 	if err != nil {
-		return remoteFile{}, errors.New(m.mask(err.Error()))
+		return remoteFile{}, errors.New(stepError(err, m))
 	}
 	if res.ExitCode != 0 || res.Truncated {
 		return remoteFile{}, fmt.Errorf("reading %q on the target failed (exit code %d): %s", dest, res.ExitCode, clipText(m.mask(strings.TrimSpace(res.Stderr)), 512))

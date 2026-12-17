@@ -148,6 +148,23 @@ attributes everybody to the front proxy's address.
 
 ## 5. What this step does not cover
 
-Runners for private networks are step 4. Passbolt works in the container as well since 0006 §5.5: its account key
+Runners for private networks: §6 and [runner.md](runner.md) (the same binary, `agent-gate runner`, run on a machine in the site – not in the gate's container). Passbolt works in the container as well since 0006 §5.5: its account key
 is a record of the gate's secret store (*Settings → Secrets → Passbolt*), its URL and folder are part of the policy
 (Settings → Passbolt), nothing is sealed, and an unlock takes the passkey and then the OTP.
+
+## 6. Runners: WebSockets
+
+Runners ([runner.md](runner.md)) connect to `wss://<host>/runner/control` and `wss://<host>/runner/stream` (subprotocol
+`agent-gate.runner.v1`). Whatever terminates TLS in front of the gate must pass WebSocket upgrades on these paths and
+must not cut long-lived connections short (the runner and the gate ping every 30 s):
+
+- nginx: `proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";`
+  and `proxy_read_timeout` above 60 s for `/runner/`; Caddy and Traefik pass upgrades by default.
+- Azure App Service: *Configuration → General settings → Web sockets: On* (not verified, as the rest of §4).
+
+The endpoints are not under `ui_allowed_sources` or `mcp_allowed_sources` (a runner connects from its own site);
+they have their own limits: a failed handshake counts against its source (30 per 5 minutes, then HTTP 429), unknown
+keys are kept pending in memory only (at most 32, at most 10 new per 10 minutes), and refused handshakes are audited
+within the budget for unauthenticated requests. With `trusted_proxy_hops` the source is the forwarded client address,
+as everywhere else. One runner holds `connections` (default 2) standing connections plus one per open stream; the
+per-source connection cap of the server (32, or 1024 behind a trusted proxy) bounds that too.

@@ -285,6 +285,9 @@ func (g *Gate) Secrets(p access.Principal) (*SecretsView, error) {
 	broken, fromPB, at := g.lv.lastOpened()
 	v.VerifiedAt = at
 	for _, r := range info.Records {
+		if r.Name == vault.GateIdentityRecord {
+			continue // the gate's own key: never shown, never changed here (Settings → Runners)
+		}
 		sr := secretRecordOf(r, cfg)
 		sr.Broken = broken[r.Name]
 		v.Records = append(v.Records, sr)
@@ -659,7 +662,7 @@ func (g *Gate) prepareSecretRemove(p access.Principal, name string) (*SecretChan
 		return nil, g.vaultError(err)
 	}
 	i := slices.IndexFunc(info.Records, func(r local.Record) bool { return r.Name == name })
-	if i < 0 {
+	if i < 0 || name == vault.GateIdentityRecord {
 		return nil, errf(CodeNotFound, "no such record")
 	}
 	if uses := secretUses(g.conf(), name); len(uses) > 0 {

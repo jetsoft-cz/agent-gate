@@ -315,12 +315,17 @@ func checkOID(oid string) error {
 // checkRecord validates a record's name and binding: the name is
 // "<kind>:<name>" of a kind the gate uses (vault.ValidName), or the reserved
 // vault.PassboltRecord (the Passbolt account key, without username, URI,
-// description or public half); the other fields are plain text of bounded
+// description or public half) or vault.GateIdentityRecord (the gate's
+// identity key for runners, with a public half); the other fields are plain text of bounded
 // length (a description and a public half may have several lines).
 func checkRecord(name string, r fileRecord) error {
 	if name == vault.PassboltRecord {
 		if r.Username != "" || r.URI != "" || r.Description != "" || r.Public != "" {
 			return fmt.Errorf("%w: record %s holds the Passbolt account key and has no username, uri, description or public half", ErrInvalid, name)
+		}
+	} else if name == vault.GateIdentityRecord {
+		if r.Username != "" || r.URI != "" || r.Public == "" {
+			return fmt.Errorf("%w: record %s holds the gate's identity key: a public half, no username or uri", ErrInvalid, name)
 		}
 	} else if !vault.ValidName(name) || len(name) > maxNameLen {
 		return fmt.Errorf("%w: record name %q must be ssh:<name>, token:<name> or key:<name> (at most %d bytes)", ErrInvalid, name, maxNameLen)
