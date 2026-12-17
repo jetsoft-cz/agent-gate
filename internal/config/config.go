@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -81,6 +82,19 @@ type Config struct {
 	uiAllowedSources  []netip.Prefix
 }
 
+// Values of [server] tls.
+const (
+	TLSOn  = "on"
+	TLSOff = "off"
+)
+
+// MaxTrustedProxyHops bounds [server] trusted_proxy_hops (a larger value is a
+// typo, not a topology).
+const MaxTrustedProxyHops = 8
+
+// TLSEnabled reports whether the gate terminates TLS itself.
+func (c *Config) TLSEnabled() bool { return c.Server.TLS != TLSOff }
+
 // The gate serves everything on one address: the MCP endpoint, its
 // protected-resource metadata and the UI. These paths are fixed; the URLs are
 // derived from [server] url.
@@ -103,11 +117,22 @@ type Server struct {
 	// slash). The MCP URL, the UI base and the OIDC redirect URI are derived
 	// from it.
 	URL string `toml:"url"`
+	// TLS is "on" (default: the gate terminates TLS with tls_cert/tls_key)
+	// or "off" (plain HTTP behind a TLS-terminating platform or reverse
+	// proxy; tls_cert/tls_key must then be absent). URL stays https either
+	// way: it is the public URL (Secure cookies, the WebAuthn origin).
+	TLS string `toml:"tls"`
 	// One publicly trusted certificate (hot-reloaded).
-	TLSCert  string `toml:"tls_cert"`
-	TLSKey   string `toml:"tls_key"`
-	StateDir string `toml:"state_dir"`
-	AuditDir string `toml:"audit_dir"`
+	TLSCert string `toml:"tls_cert"`
+	TLSKey  string `toml:"tls_key"`
+	// TrustedProxyHops is the number of reverse proxies in front of the gate
+	// that append to X-Forwarded-For. 0 (default): forwarded headers are
+	// ignored, the client is the connection's remote address. N >= 1: the
+	// client is the N-th entry from the right of X-Forwarded-For
+	// (ratelimit.ClientAddr); a request without it is refused.
+	TrustedProxyHops int    `toml:"trusted_proxy_hops"`
+	StateDir         string `toml:"state_dir"`
+	AuditDir         string `toml:"audit_dir"`
 	// MCPAllowedSources optionally restricts the MCP endpoint and the
 	// protected-resource metadata to these CIDRs (empty = any source).
 	MCPAllowedSources []string `toml:"mcp_allowed_sources"`
@@ -460,7 +485,10 @@ func (d *Duration) UnmarshalText(b []byte) error {
 }
 
 // Load reads, decodes and validates a configuration file.
-func Load(path string) (*Config, error) {
+func Load(path string) (*Config, error) { return LoadEnv(path, os.Getenv) }
+
+// LoadEnv is Load with the environment given by getenv (see ApplyEnv).
+func LoadEnv(path string, getenv func(string) string) (*Config, error) {
 	var c Config
 	md, err := toml.DecodeFile(path, &c)
 	if err != nil {
@@ -475,6 +503,9 @@ func Load(path string) (*Config, error) {
 			keys[i] = k.String()
 		}
 		return nil, fmt.Errorf("%s: unknown keys: %s", path, strings.Join(keys, ", "))
+	}
+	if err := ApplyEnv(&c, getenv); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if err := c.Validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -639,12 +670,26 @@ func (c *Config) Validate() error {
 		add("server.url: %v (e.g. \"https://agent-gate.example.com\")", urlOK)
 	}
 	isAbs := func(p string) bool { return filepath.IsAbs(p) || strings.HasPrefix(p, "/") }
-	for _, p := range []struct{ name, path string }{
-		{"tls_cert", s.TLSCert}, {"tls_key", s.TLSKey}, {"state_dir", s.StateDir}, {"audit_dir", s.AuditDir},
-	} {
+	type namedPath struct{ name, path string }
+	paths := []namedPath{{"state_dir", s.StateDir}, {"audit_dir", s.AuditDir}}
+	switch s.TLS {
+	case "", TLSOn:
+		c.Server.TLS = TLSOn
+		paths = append(paths, namedPath{"tls_cert", s.TLSCert}, namedPath{"tls_key", s.TLSKey})
+	case TLSOff:
+		if s.TLSCert != "" || s.TLSKey != "" {
+			add("server.tls is \"off\" but tls_cert/tls_key are set: remove them (the gate would not use them)")
+		}
+	default:
+		add("server.tls must be %q or %q, got %q", TLSOn, TLSOff, s.TLS)
+	}
+	for _, p := range paths {
 		if !isAbs(p.path) {
 			add("server.%s must be an absolute path", p.name)
 		}
+	}
+	if s.TrustedProxyHops < 0 || s.TrustedProxyHops > MaxTrustedProxyHops {
+		add("server.trusted_proxy_hops must be between 0 and %d, got %d", MaxTrustedProxyHops, s.TrustedProxyHops)
 	}
 	parseSources := func(name string, list []string) []netip.Prefix {
 		var out []netip.Prefix

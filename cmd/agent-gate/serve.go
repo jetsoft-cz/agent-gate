@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/listen"
 	"github.com/jetsoft-cz/agent-gate/internal/mcpserver"
 	"github.com/jetsoft-cz/agent-gate/internal/pki"
+	"github.com/jetsoft-cz/agent-gate/internal/ratelimit"
 	"github.com/jetsoft-cz/agent-gate/internal/router"
 	"github.com/jetsoft-cz/agent-gate/internal/ui"
 	"github.com/jetsoft-cz/agent-gate/internal/vault"
@@ -43,7 +45,7 @@ func logAssignmentWarnings(logf func(string, ...any), d *access.Decider) {
 
 func serve(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	cfgPath := fs.String("config", defaultConfig, "configuration file")
+	cfgPath := fs.String("config", configDefault(), "configuration file")
 	fs.Parse(args)
 
 	cfg, err := config.Load(*cfgPath)
@@ -57,7 +59,9 @@ func serve(args []string) {
 		log.Fatal("CREDENTIALS_DIRECTORY is not set – run under systemd with LoadCredentialEncrypted= for the sealed Passbolt key")
 	}
 	if err := lockMemory(); err != nil {
-		log.Printf("warning: could not lock memory (secrets may be swapped): %v", err)
+		// Expected in a container or on a platform service (H10 of 0006):
+		// one line, the gate carries on.
+		log.Printf("warning: could not lock memory, secrets may be swapped or dumped by the host: %v", err)
 	}
 
 	auditLog, err := audit.Open(cfg.Server.AuditDir, 0)
@@ -78,6 +82,10 @@ func serve(args []string) {
 		log.Printf("agent-gate: audit records are forwarded to %s", cfg.Audit.Forward)
 	}
 
+	// A fresh volume (container) has no state directory yet.
+	if err := os.MkdirAll(cfg.Server.StateDir, 0o700); err != nil {
+		log.Fatal(err)
+	}
 	store, err := access.Open(filepath.Join(cfg.Server.StateDir, access.FileName))
 	if err != nil {
 		log.Fatal(err)
@@ -147,9 +155,13 @@ func serve(args []string) {
 
 	// One publicly trusted certificate, renewed in place (e.g. lego / certbot)
 	// and re-read without a restart.
-	cert, err := pki.LoadFileCert(cfg.Server.TLSCert, cfg.Server.TLSKey)
-	if err != nil {
-		log.Fatal(err)
+	var tlsConfig *tls.Config
+	if cfg.TLSEnabled() {
+		cert, err := pki.LoadFileCert(cfg.Server.TLSCert, cfg.Server.TLSKey)
+		if err != nil {
+			log.Fatal(err)
+		}
+		tlsConfig = cert.TLSConfig()
 	}
 
 	// MCP: Entra access tokens (resource server only). Discovery happens here:
@@ -162,7 +174,10 @@ func serve(args []string) {
 		Gate: g, Verifier: verifier,
 		// the detail never contains the token itself; called within the
 		// unauthenticated budget for rejected tokens
-		OnReject: func(r *http.Request, err error) { log.Printf("mcp: rejected request from %s: %v", r.RemoteAddr, err) },
+		OnReject: func(r *http.Request, err error) {
+			ip, _ := ratelimit.RemoteAddr(r)
+			log.Printf("mcp: rejected request from %s: %v", ip, err)
+		},
 	})
 
 	// UI: Entra sign-in (authorization code + PKCE) as a public client – no
@@ -177,18 +192,34 @@ func serve(args []string) {
 	handler := router.New(router.Options{
 		MCP: mcpHandler, UI: uiServer.Handler(),
 		MCPAllowedSources: cfg.MCPAllowedSources(), UIAllowedSources: cfg.UIAllowedSources(),
+		TrustedProxyHops: cfg.Server.TrustedProxyHops,
 	})
 	// Server messages: noise from clients that are not signed in (TLS
 	// handshake errors, malformed requests) within the unauthenticated budget,
 	// anything else (panics, accept errors) always.
-	srv := listen.NewServer(cfg.Server.Listen, handler, cert.TLSConfig(), g.ServerLog(os.Stderr))
+	srv := listen.NewServer(cfg.Server.Listen, handler, tlsConfig, g.ServerLog(os.Stderr))
 	// open live streams of the UI never become idle: end them on shutdown
 	srv.RegisterOnShutdown(uiServer.Close)
 
+	// Behind a trusted proxy every connection comes from the proxy: the
+	// per-source connection cap would count everybody as one source.
+	perSource := listen.MaxConnsPerSource
+	if cfg.Server.TrustedProxyHops > 0 {
+		perSource = listen.MaxConns
+	}
 	errc := make(chan error, 1)
-	go func() { errc <- listen.ServeTLS(srv) }()
-	log.Printf("agent-gate: listening on %s – MCP %s, UI %s; %d targets, %d assignments",
-		cfg.Server.Listen, cfg.MCPURL(), cfg.UIURL(), len(cfg.Targets), len(store.Snapshot()))
+	go func() { errc <- listen.Serve(srv, cfg.TLSEnabled(), perSource) }()
+	mode := "TLS"
+	if !cfg.TLSEnabled() {
+		mode = "plain HTTP (TLS ends in front of the gate)"
+	}
+	log.Printf("agent-gate: listening on %s, %s – MCP %s, UI %s; %d targets, %d assignments",
+		cfg.Server.Listen, mode, cfg.MCPURL(), cfg.UIURL(), len(cfg.Targets), len(store.Snapshot()))
+	if cfg.Server.TrustedProxyHops > 0 {
+		log.Printf("agent-gate: client address = entry %d from the right of X-Forwarded-For (trusted_proxy_hops); a request without it is refused", cfg.Server.TrustedProxyHops)
+	} else if !cfg.TLSEnabled() {
+		log.Printf("warning: plain HTTP without trusted_proxy_hops: every client is seen with the proxy's address (limits, *_allowed_sources)")
+	}
 
 	select {
 	case <-ctx.Done():

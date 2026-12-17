@@ -56,7 +56,7 @@ func secretsCmd(args []string) {
 func runSecrets(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("secrets", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	cfgPath := fs.String("config", defaultConfig, "configuration file")
+	cfgPath := fs.String("config", configDefault(), "configuration file")
 	if err := fs.Parse(args); err != nil || fs.NArg() == 0 {
 		return errors.New(secretsUsage)
 	}

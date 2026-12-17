@@ -18,8 +18,17 @@ import (
 
 const defaultConfig = "/etc/agent-gate/agent-gate.toml"
 
+// configDefault is the default of --config: AGENT_GATE_CONFIG, else the
+// standard path.
+func configDefault() string {
+	if p := os.Getenv(config.EnvConfig); p != "" {
+		return p
+	}
+	return defaultConfig
+}
+
 const usage = `usage:
-  agent-gate serve [--config /etc/agent-gate/agent-gate.toml]
+  agent-gate serve [--config /etc/agent-gate/agent-gate.toml]   (default: $AGENT_GATE_CONFIG)
       serve MCP at <url>/mcp (Entra access tokens) and the UI at <url>/admin (Entra sign-in)
       on one address;
       with Passbolt: needs CREDENTIALS_DIRECTORY (systemd) with the sealed Passbolt key;

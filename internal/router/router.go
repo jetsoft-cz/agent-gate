@@ -3,6 +3,7 @@
 //	/mcp                                          MCP endpoint (agents, Entra bearer tokens)
 //	/.well-known/oauth-protected-resource[/mcp]   RFC 9728 metadata of the MCP endpoint
 //	/admin/...                                    the UI for people (Entra sign-in)
+//	/healthz                                      200 "ok", unauthenticated, for the platform's probe
 //	/                                             302 to /admin/
 //	anything else                                 404
 //
@@ -54,10 +55,17 @@ type Options struct {
 	// (ui.Server.Handler).
 	UI http.Handler
 	// MCPAllowedSources / UIAllowedSources: if not empty, only connections
-	// from these ranges reach the MCP side / the UI (the connection's remote
-	// address; forwarded headers are never trusted). Others get 403.
+	// from these ranges reach the MCP side / the UI (the client address: the connection's, or with
+	// TrustedProxyHops the one from X-Forwarded-For; other forwarded headers
+	// are never trusted). Others get 403.
 	MCPAllowedSources []netip.Prefix
 	UIAllowedSources  []netip.Prefix
+	// TrustedProxyHops: see config.Server.TrustedProxyHops. With N >= 1 the
+	// client address every user of ratelimit.RemoteAddr sees (limiters, source
+	// restrictions, audit) is the N-th entry from the right of X-Forwarded-For
+	// (ratelimit.ClientAddr); a request without it gets 400. 0: the
+	// connection's address.
+	TrustedProxyHops int
 	// UIWriteTimeout overrides the UI write deadline (0 = UIWriteTimeout;
 	// tests shorten it).
 	UIWriteTimeout time.Duration
@@ -75,6 +83,10 @@ func New(o Options) http.Handler {
 	mcpSide := sourceFilter(o.MCPAllowedSources, withoutCookies(o.MCP))
 
 	mux := http.NewServeMux()
+	// Health probe of the platform: exempt from the proxy middleware and the
+	// source restrictions (the probe may carry no X-Forwarded-For); a constant
+	// answer, nothing about the gate.
+	mux.Handle(HealthPath, writeDeadline(OtherWriteTimeout, http.HandlerFunc(health)))
 	// The MCP handler clears the deadline of an authenticated request only;
 	// the source filter's 403 and every unauthenticated answer keep it.
 	mcpBounded := writeDeadline(OtherWriteTimeout, mcpSide)
@@ -83,7 +95,43 @@ func New(o Options) http.Handler {
 	mux.Handle(entra.WellKnownPath+config.MCPPath, mcpBounded)
 	mux.Handle(config.UIPrefix+"/", writeDeadline(uiWrite, sourceFilter(o.UIAllowedSources, o.UI)))
 	mux.Handle("/", writeDeadline(OtherWriteTimeout, http.HandlerFunc(root)))
-	return mux
+	return trustedProxy(o.TrustedProxyHops, mux)
+}
+
+// HealthPath is the unauthenticated liveness endpoint.
+const HealthPath = "/healthz"
+
+func health(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Write([]byte("ok\n"))
+}
+
+// trustedProxy resolves the client address once per request (hops >= 1) and
+// refuses a request for which it cannot be resolved; /healthz is exempt. With
+// hops == 0 it does nothing.
+func trustedProxy(hops int, next http.Handler) http.Handler {
+	if hops <= 0 {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == HealthPath {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ip, ok := ratelimit.ClientAddr(r, hops)
+		if !ok {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		next.ServeHTTP(w, ratelimit.WithClient(r, ip))
+	})
 }
 
 // root redirects the bare host to the UI; everything else unknown is 404.

@@ -143,9 +143,19 @@ func SourceKey(ip netip.Addr) netip.Prefix {
 	return p
 }
 
-// RemoteAddr is the address of the connection (forwarded headers are never
-// trusted).
+// RemoteAddr is the client address of the request: the address resolved by
+// the router's proxy middleware (WithClient) when trusted_proxy_hops is set,
+// otherwise the address of the connection. Forwarded headers are read only in
+// ClientAddr, never here.
 func RemoteAddr(r *http.Request) (netip.Addr, bool) {
+	if ip, ok := r.Context().Value(clientKey{}).(netip.Addr); ok {
+		return ip, true
+	}
+	return connAddr(r)
+}
+
+// connAddr is the address of the connection.
+func connAddr(r *http.Request) (netip.Addr, bool) {
 	ap, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
 		return netip.Addr{}, false

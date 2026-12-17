@@ -45,7 +45,7 @@ func assignmentsCmd(args []string) {
 func runAssignments(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("assignments", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	cfgPath := fs.String("config", defaultConfig, "configuration file")
+	cfgPath := fs.String("config", configDefault(), "configuration file")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("%v\n%s", err, usage)
 	}

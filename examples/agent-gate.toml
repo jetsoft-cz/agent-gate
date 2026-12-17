@@ -17,6 +17,12 @@ listen       = "0.0.0.0:443"
 url          = "https://gate.example.net"              # public base URL: https, host[:port], no path
 tls_cert     = "/etc/agent-gate/tls/fullchain.pem"     # one public certificate,
 tls_key      = "/etc/agent-gate/tls/privkey.pem"       # renewed in place (re-read without a restart)
+# Behind a platform or reverse proxy that ends TLS (docs/hosting.md): plain HTTP, no certificate files, and the
+# number of proxies that append to X-Forwarded-For (App Service: 1). url stays https – it is the public URL.
+# Each of these (and url, the Entra tenant_id / client_id / mcp_client_ids, listen, state_dir, audit_dir) can also come
+# from AGENT_GATE_* environment variables, which override this file; PORT is the listen port when listen is unset.
+# tls                = "off"                           # default "on": the gate serves TLS with tls_cert / tls_key
+# trusted_proxy_hops = 1                               # default 0: X-Forwarded-For ignored, the connection's address counts
 state_dir    = "/var/lib/agent-gate"                   # assignments.json
 audit_dir    = "/var/log/agent-gate"
 mcp_allowed_sources = []                               # optional CIDRs allowed to reach /mcp and the metadata
