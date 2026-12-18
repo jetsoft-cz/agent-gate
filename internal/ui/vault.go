@@ -1,34 +1,43 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
-	"time"
+	"strings"
 
 	"github.com/jetsoft-cz/agent-gate/internal/gate"
 )
 
-// The gate's own secret store in the UI ([vault] backend = "local").
-//
-// With this backend the person does not type an OTP: UNLOCK is a passkey
-// ceremony. Every ceremony here has the shape of an approval with a passkey
-// (passkeys.go): a begin route (session, CSRF, Origin) asks the gate for the
-// WebAuthn options and a pending blob, the blob stays ONLY in this
-// server-side session (one vault ceremony per session, a new begin replaces
-// the old), the browser runs the ceremony, and the finish route takes the
-// blob out of the session whatever happens next. The gate decides and
-// verifies everything; the UI only carries the material.
+// The gate's own secret store in the UI: UNLOCK is a passkey ceremony, the
+// only way to unlock (0006 §5.5). Every ceremony here has the shape of an
+// approval with a passkey (passkeys.go): a begin route (session, CSRF,
+// Origin) asks the gate for the WebAuthn options and a pending blob, the
+// blob stays ONLY in this server-side session (one vault ceremony per
+// session, a new begin replaces the old), the browser runs the ceremony, and
+// the finish route takes the blob out of the session whatever happens next.
+// The gate decides and verifies everything; the UI only carries the
+// material.
 //
 // What is different from an approval: next to the authenticator's response
 // the form carries the passkey's PRF output (field "prf"), which is key
 // material. The UI passes it to the gate and nowhere else – never into a
 // flash message, a log or an error page.
 //
-//	UNLOCK        POST /activate/begin                → POST /activate/passkey
-//	enrol         POST /passkeys/vault/enroll/begin   → POST /passkeys/vault/enroll    (the first administrator gets the store with it)
+// Where the gate also loads credentials from Passbolt, UNLOCK has a second
+// step in the browser: after the passkey gesture the form asks for an OTP of
+// the gate's Passbolt account (field "otp"), and only then sends response,
+// PRF output and OTP in one request. The server keeps nothing between the
+// two steps but the ceremony's pending blob.
+//
+//	UNLOCK        POST /activate/begin                → POST /activate/passkey     (+ field otp with Passbolt)
+//	enrol         POST /passkeys/vault/enroll/begin   → POST /passkeys/vault/enroll    (the first administrator creates the store with it:
+//	                                                                                 the response shows the recovery key once)
+//	              POST /passkeys/vault/recovery         (field stored=yes: the recovery key was stored offline)
 //	grant         POST /passkeys/vault/grant/begin    → POST /passkeys/vault/grant     (field oid)
-//	remove person POST /passkeys/vault/remove                                        (administrators)
+//	remove person POST /passkeys/vault/remove/begin   → POST /passkeys/vault/remove    (administrators; a gesture with a
+//	                                                                                 passkey that holds the store – passkeys.go)
 
 // vaultCeremony is a vault ceremony in flight: what it was begun for and the
 // pending blob.
@@ -44,8 +53,10 @@ func (s *Server) vaultRoutes() []route {
 		{"POST " + path("/activate/passkey"), s.withSession(s.activatePasskey)},
 		{"POST " + path("/passkeys/vault/enroll/begin"), s.withSession(s.vaultEnrollBegin)},
 		{"POST " + path("/passkeys/vault/enroll"), s.withSession(s.vaultEnroll)},
+		{"POST " + path("/passkeys/vault/recovery"), s.withSession(s.vaultRecoveryConfirm)},
 		{"POST " + path("/passkeys/vault/grant/begin"), s.withSession(s.vaultGrantBegin)},
 		{"POST " + path("/passkeys/vault/grant"), s.withSession(s.vaultGrant)},
+		{"POST " + path("/passkeys/vault/remove/begin"), s.withSession(s.vaultRemoveBegin)},
 		{"POST " + path("/passkeys/vault/remove"), s.withSession(s.vaultRemove)},
 	}
 }
@@ -83,37 +94,18 @@ func (s *Server) activateBegin(w http.ResponseWriter, r *http.Request, ss *sessi
 }
 
 func (s *Server) activatePasskey(w http.ResponseWriter, r *http.Request, ss *session) {
-	var ttl time.Duration
-	if v := r.PostFormValue("ttl"); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			s.setFlash(ss, toneDanger, "invalid TTL")
-			s.back(w, r)
-			return
-		}
-		ttl = d
-	}
-	opening := gate.OpenAll
-	switch r.PostFormValue("open") {
-	case "none":
-		opening = gate.OpenNone
-	case "keep":
-		opening = gate.OpenKeep
-	}
+	ttl, opening, err := activationForm(r)
 	proof := s.takeVault(r, ss, "unlock", "")
-	if proof == nil {
-		s.setFlash(ss, toneDanger, "no unlock in progress – use UNLOCK again")
-		s.back(w, r)
-		return
-	}
-	n, err := s.gate.ActivateWithPasskey(r.Context(), ss.p, proof, ttl, opening)
 	switch {
 	case err != nil:
-		s.setFlash(ss, toneDanger, "not unlocked: "+errMsg(err))
-	case opening == gate.OpenNone:
-		s.setFlash(ss, toneSuccess, "unlocked ("+strconv.Itoa(n)+" credentials loaded) – every target is closed: open the ones the agent may use")
+		s.setFlash(ss, toneDanger, "invalid TTL")
+	case proof == nil:
+		s.setFlash(ss, toneDanger, "no unlock in progress – use UNLOCK again")
 	default:
-		s.setFlash(ss, toneSuccess, "activated ("+strconv.Itoa(n)+" credentials loaded)")
+		otp := strings.TrimSpace(r.PostFormValue("otp"))
+		s.runActivation(r.Context(), ss, opening, func(ctx context.Context) (int, error) {
+			return s.gate.ActivateWithPasskey(ctx, ss.p, proof, otp, ttl, opening)
+		})
 	}
 	s.back(w, r)
 }
@@ -130,12 +122,54 @@ func (s *Server) vaultEnroll(w http.ResponseWriter, r *http.Request, ss *session
 		s.setFlash(ss, toneDanger, "no enrolment in progress – start again")
 	} else if res, err := s.gate.FinishVaultEnroll(r.Context(), ss.p, proof); err != nil {
 		s.setFlash(ss, toneDanger, "passkey not enrolled: "+errMsg(err))
-	} else if res.First {
-		s.setFlash(ss, toneSuccess, "passkey enrolled and given the secret store – you are its first administrator: you can UNLOCK now and grant the store to other people here")
+	} else if res.Created {
+		s.showRecoveryKey(w, ss, res)
+		return
 	} else if res.Already {
 		s.setFlash(ss, toneSuccess, "this passkey is already enrolled for unlocking")
 	} else {
 		s.setFlash(ss, toneSuccess, "passkey enrolled for unlocking – it opens the secret store once it is granted")
+	}
+	http.Redirect(w, r, path("/passkeys"), http.StatusSeeOther)
+}
+
+// showRecoveryKey answers the enrolment that created the secret store with
+// the recovery key – the only time it is ever shown. It is rendered straight
+// into the response of that POST (no redirect, no copy in the session, on
+// disk or in a log; every UI response is Cache-Control: no-store). A reload
+// would repeat the POST, whose ceremony is already gone from the session:
+// it shows an error, never the key again. The session remembers only that
+// a confirmation is due, for the confirmation step.
+func (s *Server) showRecoveryKey(w http.ResponseWriter, ss *session, res gate.VaultEnrolled) {
+	s.mu.Lock()
+	ss.recoveryShown = true
+	s.mu.Unlock()
+	d := struct {
+		header
+		Key, StoreKey, Recovery string
+	}{header: s.header(ss, "Recovery key", "passkeys"), Key: res.RecoveryKey, StoreKey: res.StoreKey, Recovery: res.Recovery}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	recoveryTmpl.Execute(w, d)
+}
+
+// vaultRecoveryConfirm is the confirmation that the recovery key was stored
+// offline: audited, and the end of the show-once step. Without a key shown in
+// this session there is nothing to confirm.
+func (s *Server) vaultRecoveryConfirm(w http.ResponseWriter, r *http.Request, ss *session) {
+	s.mu.Lock()
+	shown := ss.recoveryShown
+	if shown && r.PostFormValue("stored") == "yes" {
+		ss.recoveryShown = false
+	}
+	s.mu.Unlock()
+	switch {
+	case !shown:
+		s.setFlash(ss, toneDanger, "no recovery key was shown in this session – there is nothing to confirm")
+	case r.PostFormValue("stored") != "yes":
+		s.setFlash(ss, toneDanger, "the recovery key cannot be shown again – if you did not store it, say so to the other administrators: a lost passkey can then not be recovered")
+	default:
+		s.gate.RecoveryKeyStored(r.Context(), ss.p)
+		s.setFlash(ss, toneSuccess, "secret store created – you hold it with this passkey: you can UNLOCK now and grant the store to other people here")
 	}
 	http.Redirect(w, r, path("/passkeys"), http.StatusSeeOther)
 }
@@ -158,8 +192,15 @@ func (s *Server) vaultGrant(w http.ResponseWriter, r *http.Request, ss *session)
 	http.Redirect(w, r, path("/passkeys"), http.StatusSeeOther)
 }
 
+func (s *Server) vaultRemoveBegin(w http.ResponseWriter, r *http.Request, ss *session) {
+	oid, rec := r.PostFormValue("oid"), recoveryField(r)
+	options, pending, err := s.gate.BeginRemoveVaultPerson(r.Context(), ss.p, oid, rec)
+	s.beginGesture(w, ss, gestureKey("vault-remove", oid, strconv.FormatBool(rec)), options, pending, err)
+}
+
 func (s *Server) vaultRemove(w http.ResponseWriter, r *http.Request, ss *session) {
-	n, err := s.gate.RemoveVaultPerson(r.Context(), ss.p, r.PostFormValue("oid"))
+	oid, rec := r.PostFormValue("oid"), recoveryField(r)
+	n, err := s.gate.RemoveVaultPerson(r.Context(), ss.p, oid, rec, s.gestureProof(r, ss, gestureKey("vault-remove", oid, strconv.FormatBool(rec))))
 	var ge *gate.Error
 	switch {
 	case errors.As(err, &ge) && ge.Code == gate.CodeForbidden:

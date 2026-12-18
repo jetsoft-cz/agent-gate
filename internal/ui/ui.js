@@ -18,9 +18,12 @@
   }
 
   async function begin(url, form) {
+    // the form's own fields (what the ceremony is for: the person, the
+    // passkey, the recovery confirmation), never a response or a PRF output
     const body = new URLSearchParams();
-    body.set("csrf", form.elements.csrf.value);
-    if (form.elements.oid) { body.set("oid", form.elements.oid.value); } // a grant names the person it is for
+    new FormData(form).forEach(function (v, k) {
+      if (typeof v === "string" && k !== "passkey" && k !== "prf" && k !== "response" && k !== "otp") { body.set(k, v); }
+    });
     const r = await fetch(url, {
       method: "POST", body: body, credentials: "same-origin",
       headers: { "Accept": "application/json" }
@@ -45,11 +48,19 @@
           setStatus(btn, "this browser does not support passkeys");
           return;
         }
+        // data-confirm: a question asked before the ceremony; the answer
+        // "yes" goes into the form field named by data-confirm-field.
+        const q = btn.getAttribute("data-confirm");
+        if (q) {
+          if (!window.confirm(q)) { return; }
+          const f = form.elements[btn.getAttribute("data-confirm-field")];
+          if (f) { f.value = "yes"; }
+        }
         btn.disabled = true;
         setStatus(btn, "waiting for your passkey…");
         try {
           const options = await begin(btn.getAttribute("data-begin"), form);
-          form.elements[btn.getAttribute("data-field")].value = await run(options);
+          form.elements[btn.getAttribute("data-field")].value = await run(options, form);
           form.submit();
         } catch (e) {
           setStatus(btn, "not done: " + (e && e.message ? e.message : String(e)));
@@ -65,6 +76,11 @@
   // field next to the response; data-open is the button's choice of what the
   // activation opens. The listener is delegated: the dashboard's access card
   // is replaced by the live updates, and its new buttons must work too.
+  //
+  // Where the gate also uses Passbolt, the form has a second step
+  // ([data-otp-step], hidden): after the passkey the buttons give way to the
+  // OTP field, and the person submits the form with the code – passkey first,
+  // so the code is fresh when it reaches Passbolt. Nothing is sent before.
   function wireUnlock() {
     document.addEventListener("click", async function (e) {
       const btn = e.target.closest ? e.target.closest("[data-passkey-unlock]") : null;
@@ -75,7 +91,7 @@
         setStatus(btn, "this browser does not support passkeys");
         return;
       }
-      const buttons = form.querySelectorAll("button");
+      const buttons = form.querySelectorAll("button[data-passkey-unlock]");
       buttons.forEach(function (b) { b.disabled = true; });
       setStatus(btn, "waiting for your passkey…");
       try {
@@ -87,7 +103,20 @@
         f.elements.response.value = out.response;
         f.elements.prf.value = out.prf;
         if (btn.hasAttribute("data-open") && f.elements.open) { f.elements.open.value = btn.getAttribute("data-open"); }
-        f.submit();
+        const step = f.querySelectorAll("[data-otp-step]");
+        if (step.length && f.elements.otp) {
+          f.querySelectorAll("[data-passkey-unlock], [data-unlock-step]").forEach(function (el) { el.hidden = true; });
+          step.forEach(function (el) {
+            el.hidden = false;
+            el.disabled = false;
+            el.querySelectorAll("input").forEach(function (i) { i.disabled = false; });
+          });
+          const s = f.querySelector("[data-status]");
+          if (s) { s.textContent = "passkey accepted – now enter the one-time password from your Passbolt"; }
+          f.elements.otp.focus();
+          return; // the person submits the form with the code
+        }
+        if (f.requestSubmit) { f.requestSubmit(); } else { f.submit(); }
       } catch (err) {
         setStatus(btn, "not done: " + (err && err.message ? err.message : String(err)));
         buttons.forEach(function (b) { b.disabled = false; });
@@ -131,16 +160,17 @@
     });
   }
 
-  // UNLOCK: the form is submitted normally (it works without JavaScript);
-  // with JavaScript its buttons are disabled at once – the choice of the
+  // UNLOCK: when the form is submitted (after the passkey, and the OTP where
+  // Passbolt is used) its buttons are disabled at once – the choice of the
   // clicked button is kept in a hidden field – and a modal dialog covers the
-  // page, showing how far the activation is (GET <form action>/progress,
-  // polled) until the gate answers with the next page.
+  // page, showing how far the activation is (GET data-progress, or
+  // <form action>/progress, polled) until the gate answers with the next page.
   var STAGES = {
     start: "Starting…",
     queue: "Waiting for another person's unlock to finish…",
+    open: "Opening the secret store with your passkey…",
     login: "Signing in to Passbolt and checking your one-time password…",
-    list: "Listing the keys in the gate's folder…",
+    list: "Listing the keys in the gate's Passbolt folder…",
     fetch: "Loading and decrypting the keys…"
   };
   function unlockDialog(form) {
@@ -150,7 +180,7 @@
     var msg = dlg.querySelector(".busy-msg"), bar = dlg.querySelector(".busy-bar"), fill = dlg.querySelector("[data-bar]");
     dlg.hidden = false;
     bar.classList.add("indeterminate");
-    var url = form.action.replace(/\/$/, "") + "/progress", stopped = false, seen = false;
+    var url = form.getAttribute("data-progress") || (form.action.replace(/\/$/, "") + "/progress"), stopped = false, seen = false;
     async function poll() {
       if (stopped || dlg.hidden) { return; }
       try {
@@ -202,7 +232,19 @@
 
   function init() {
     busyForms();
-    wire("[data-passkey-approve]", function (o) { return window.agentGatePasskey.approve(o); });
+    // A gesture with a passkey that holds the gate's secret store: the
+    // options ask for the PRF, whose output goes into the form's "prf" field
+    // (the gate opens the store key with it to check the passkey holds it).
+    wire("[data-passkey-approve]", async function (o, form) {
+      const pk = JSON.parse(o).publicKey;
+      if (pk && pk.extensions && pk.extensions.prf && form.elements.prf) {
+        const out = await window.agentGatePasskey.unlock(o);
+        form.elements.prf.value = out.prf;
+        return out.response;
+      }
+      return window.agentGatePasskey.approve(o);
+    });
+
     wire("[data-passkey-register]", function (o) { return window.agentGatePasskey.register(o); });
     wireUnlock();
     localize();

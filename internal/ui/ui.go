@@ -1,10 +1,10 @@
 // Package ui is the web UI for people: Entra sign-in, activation of the
-// signed-in person's access with the OTP, their write requests (approve /
-// reject) and recent events on the dashboard, and for administrators – with
-// the dashboard's "View all" switch – everybody's requests (reject only) and
-// events, other people's passkeys on the passkey page, and the editor
-// of role → target assignments (targets themselves are read-only facts from
-// the configuration).
+// signed-in person's access with their passkey (and an OTP where Passbolt is
+// used), their write requests (approve / reject) and recent events on the
+// dashboard, and for administrators – with the dashboard's "View all"
+// switch – everybody's requests (reject only) and events, other people's
+// passkeys on the passkey page, and the editor of role → target assignments
+// (targets themselves are read-only facts from the configuration).
 //
 // The UI lives under Prefix (/admin) on the gate's one address, next to the
 // MCP endpoint (internal/router); every route, link, form action and redirect
@@ -33,7 +33,6 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -90,7 +89,6 @@ type Authenticator interface {
 type Gate interface {
 	Status(p access.Principal) (*gate.Status, error)
 	MaxTTL() time.Duration
-	ActivateWith(ctx context.Context, p access.Principal, otp string, ttl time.Duration, opening gate.Opening) (int, error)
 	SetTargetOpen(ctx context.Context, p access.Principal, target string, open bool) error
 	Lock(ctx context.Context, p access.Principal) error
 	LockAll(ctx context.Context, p access.Principal) error
@@ -99,7 +97,6 @@ type Gate interface {
 	RWListAll(p access.Principal) ([]*approval.Request, error)
 	RWGet(p access.Principal, id string) (*approval.Request, error)
 	MayApprove(p access.Principal, r *approval.Request) error
-	Approve(ctx context.Context, p access.Principal, id, hash string) (<-chan struct{}, error)
 	ApproveWithPasskey(ctx context.Context, p access.Principal, id, hash string, proof *gate.PasskeyProof) (<-chan struct{}, error)
 	BeginPasskeyApproval(ctx context.Context, p access.Principal, id string) (options, pending []byte, err error)
 	PasskeyNeeded(p access.Principal, r *approval.Request) (bool, error)
@@ -107,39 +104,65 @@ type Gate interface {
 
 	Catalogue(p access.Principal) ([]gate.TargetDef, *gate.Assignments, error)
 	AuditForwardState(p access.Principal) (*audit.ForwardState, error)
-	SetAssignment(ctx context.Context, p access.Principal, role, target string, r, expect access.Right) (access.Change, error)
-	RemoveAssignment(ctx context.Context, p access.Principal, role, target string, expect access.Right) (access.Change, error)
-	SetAssignmentGrant(ctx context.Context, p access.Principal, role, target string, g, expect access.Grant) (access.Change, error)
-	RemoveAssignmentGrant(ctx context.Context, p access.Principal, role, target string, expect access.Grant) (access.Change, error)
 
-	// Targets defined in the UI (gate/targets.go).
-	UITargets(p access.Principal) ([]gate.UITarget, error)
-	UITargetsEnabled() bool
-	PrepareTargetChange(ctx context.Context, p access.Principal, name, definition, expect string, remove bool) (*gate.TargetChange, error)
-	TargetChangeGet(p access.Principal, id string) (*gate.TargetChange, error)
-	CancelTargetChange(p access.Principal, id string)
-	BeginTargetChange(ctx context.Context, p access.Principal, id string) (options, pending []byte, err error)
-	ApplyTargetChange(ctx context.Context, p access.Principal, id, hash string, proof *gate.PasskeyProof) error
+	// The policy (gate/policy.go): every change is prepared, reviewed and
+	// confirmed with the administrator's passkey.
+	Policy(p access.Principal) (*gate.PolicyView, error)
+	ExportPolicy(ctx context.Context, p access.Principal) (string, error)
+	SealReview(p access.Principal) (*gate.SealReview, error)
+	PreparePolicyItem(ctx context.Context, p access.Principal, src netip.Addr, kind, name, body, expect string, remove bool) (*gate.PolicyChange, error)
+	PrepareAssignment(ctx context.Context, p access.Principal, src netip.Addr, role, target string, gr, expect access.Grant) (*gate.PolicyChange, error)
+	PrepareImport(ctx context.Context, p access.Principal, src netip.Addr, data []byte) (*gate.PolicyChange, error)
+	PrepareReseal(ctx context.Context, p access.Principal, src netip.Addr) (*gate.PolicyChange, error)
+	PrepareRestore(ctx context.Context, p access.Principal, src netip.Addr) (*gate.PolicyChange, error)
+	PolicyChangeGet(p access.Principal, id string) (*gate.PolicyChange, error)
+	CancelPolicyChange(p access.Principal, id string)
+	BeginPolicyChange(ctx context.Context, p access.Principal, id string) (options, pending []byte, err error)
+	ApplyPolicyChange(ctx context.Context, p access.Principal, src netip.Addr, id, hash string, proof *gate.PasskeyProof) error
 	Mask(s string) string
 
 	PasskeysAvailable() error
 	Passkeys(p access.Principal) ([]passkey.Credential, error)
 	BeginPasskeyRegistration(ctx context.Context, p access.Principal) (options, pending []byte, err error)
 	FinishPasskeyRegistration(ctx context.Context, p access.Principal, pending, response []byte, label string) (passkey.Credential, error)
-	RemovePasskey(ctx context.Context, p access.Principal, credentialID string) error
-	// The gate's own secret store ([vault] backend = "local"; vault.go).
+	RemovePasskey(ctx context.Context, p access.Principal, credentialID string, proof *gate.PasskeyProof) error
+	PasskeyRemovalNeedsGesture(p access.Principal, credentialID string) bool
+	BeginRemovePasskey(ctx context.Context, p access.Principal, credentialID string) (options, pending []byte, err error)
+	// The gate's own secret store, unlocked with a passkey (vault.go).
 	VaultAccess(p access.Principal) gate.VaultAccess
 	BeginVaultUnlock(ctx context.Context, p access.Principal) (options, pending []byte, err error)
-	ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, ttl time.Duration, opening gate.Opening) (int, error)
+	ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, opening gate.Opening) (int, error)
 	BeginVaultEnroll(ctx context.Context, p access.Principal) (options, pending []byte, err error)
 	FinishVaultEnroll(ctx context.Context, p access.Principal, proof *gate.VaultProof) (gate.VaultEnrolled, error)
+	RecoveryKeyStored(ctx context.Context, p access.Principal)
 	BeginVaultGrant(ctx context.Context, p access.Principal, toOID string) (options, pending []byte, err error)
 	FinishVaultGrant(ctx context.Context, p access.Principal, toOID string, proof *gate.VaultProof) (int, error)
 	VaultPeople(p access.Principal) ([]gate.VaultPerson, error)
-	RemoveVaultPerson(ctx context.Context, p access.Principal, oid string) (int, error)
+	BeginRemoveVaultPerson(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool) (options, pending []byte, err error)
+	RemoveVaultPerson(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool, proof *gate.PasskeyProof) (int, error)
+
+	// The secrets of the gate's own store (gate/secrets.go): entered here,
+	// every change confirmed with a passkey that holds the store.
+	Secrets(p access.Principal) (*gate.SecretsView, error)
+	SecretPublic(p access.Principal, name string) (string, error)
+	PrepareSecret(ctx context.Context, p access.Principal, form gate.SecretForm) (*gate.SecretChange, error)
+	PrepareSecretRemove(ctx context.Context, p access.Principal, name string) (*gate.SecretChange, error)
+	SecretChangeGet(p access.Principal, id string) (*gate.SecretChange, error)
+	CancelSecretChange(p access.Principal, id string)
+	BeginSecretChange(ctx context.Context, p access.Principal, id string) (options, pending []byte, err error)
+	ApplySecretChange(ctx context.Context, p access.Principal, id, hash string, proof *gate.PasskeyProof) (*gate.SecretChange, error)
+
+	// Runners (gate/runners.go): the page, and the policy changes that
+	// approve, disable, enable and remove one.
+	Runners(p access.Principal) (*gate.RunnersView, error)
+	PrepareRunnerApproval(ctx context.Context, p access.Principal, src netip.Addr, id, name, description string) (*gate.PolicyChange, error)
+	PrepareRunnerState(ctx context.Context, p access.Principal, src netip.Addr, name string, disabled bool) (*gate.PolicyChange, error)
+	PrepareRunnerRemoval(ctx context.Context, p access.Principal, src netip.Addr, name string) (*gate.PolicyChange, error)
+	DismissRunner(ctx context.Context, p access.Principal, id string) error
 
 	PasskeyHolders(p access.Principal) ([]gate.PasskeyHolder, error)
-	RemovePersonPasskeys(ctx context.Context, p access.Principal, oid string) (int, error)
+	BeginRemovePersonPasskeys(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool) (options, pending []byte, err error)
+	RemovePersonPasskeys(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool, proof *gate.PasskeyProof) (int, error)
 
 	// RecordUnauthenticated audits a request refused before sign-in within the
 	// process-wide budget for unauthenticated requests.
@@ -198,10 +221,14 @@ type session struct {
 
 	// Passkey ceremony state – only here, in the server-side session, never
 	// in anything sent to the browser (passkeys.go).
-	approval      *ceremony      // the one approval ceremony in flight (a new begin replaces it)
-	vault         *vaultCeremony // the one vault ceremony in flight (vault.go)
-	registration  []byte         // pending blob of the registration ceremony in flight
-	stepUp        string         // token of a started step-up sign-in (in the sealed login cookie)
+	approval *ceremony      // the one approval ceremony in flight (a new begin replaces it)
+	vault    *vaultCeremony // the one vault ceremony in flight (vault.go)
+	// recoveryShown: this session was shown the recovery key of the secret
+	// store it created and has not confirmed storing it (vault.go). The key
+	// itself is never kept here.
+	recoveryShown bool
+	registration  []byte // pending blob of the registration ceremony in flight
+	stepUp        string // token of a started step-up sign-in (in the sealed login cookie)
 	stepUpExpires time.Time
 	mayRegister   time.Time // until when one registration may begin (after a fresh sign-in)
 }
@@ -278,7 +305,6 @@ func (s *Server) routes() []route {
 		{"GET " + path("/{$}"), s.withPage(s.index)},
 		{"GET " + path("/login"), s.login},
 		{"GET " + config.CallbackPath, s.callback},
-		{"POST " + path("/activate"), s.withSession(s.activate)},
 		{"GET " + path("/activate/progress"), s.activateProgress},
 		{"POST " + path("/target-access"), s.withSession(s.targetAccess)},
 		{"POST " + path("/lock"), s.withSession(s.lock)},
@@ -295,21 +321,30 @@ func (s *Server) routes() []route {
 		{"GET " + path("/targets"), adminTargetsMoved},
 		{"POST " + path("/assignments/set"), s.withSession(s.assignmentSet)},
 		{"POST " + path("/assignments/remove"), s.withSession(s.assignmentRemove)},
-		{"GET " + path("/settings/targets/new"), s.withPage(s.targetNew)},
-		{"GET " + path("/settings/targets/edit/{name}"), s.withPage(s.targetEdit)},
-		{"POST " + path("/settings/targets/prepare"), s.withSession(s.targetPrepare)},
-		{"GET " + path("/settings/targets/change/{id}"), s.withPage(s.targetChange)},
-		{"POST " + path("/settings/targets/change/{id}/begin"), s.withSession(s.targetChangeBegin)},
-		{"POST " + path("/settings/targets/change/{id}/apply"), s.withSession(s.targetChangeApply)},
-		{"POST " + path("/settings/targets/change/{id}/cancel"), s.withSession(s.targetChangeCancel)},
+		{"GET " + path("/settings/edit"), s.withPage(s.itemEdit)},
+		{"POST " + path("/settings/prepare"), s.withSession(s.itemPrepare)},
+		{"GET " + path("/settings/import"), s.withPage(s.importPage)},
+		{"POST " + path("/settings/import"), s.withSessionLimit(importForm, s.importPrepare)},
+		{"GET " + path("/settings/export"), s.withPage(s.exportPolicy)},
+		{"GET " + path("/settings/seal"), s.withPage(s.sealPage)},
+		{"POST " + path("/settings/seal/reseal"), s.withSession(s.sealReseal)},
+		{"POST " + path("/settings/seal/restore"), s.withSession(s.sealRestore)},
+		{"GET " + path("/settings/change/{id}"), s.withPage(s.policyChange)},
+		{"POST " + path("/settings/change/{id}/begin"), s.withSession(s.policyChangeBegin)},
+		{"POST " + path("/settings/change/{id}/apply"), s.withSession(s.policyChangeApply)},
+		{"POST " + path("/settings/change/{id}/cancel"), s.withSession(s.policyChangeCancel)},
 		{"GET " + path("/passkeys"), s.withPage(s.passkeysPage)},
 		{"POST " + path("/passkeys/step-up"), s.withSession(s.passkeyStepUp)},
 		{"POST " + path("/passkeys/register/begin"), s.withSession(s.passkeyRegisterBegin)},
 		{"POST " + path("/passkeys/register"), s.withSession(s.passkeyRegister)},
+		{"POST " + path("/passkeys/remove/begin"), s.withSession(s.passkeyRemoveBegin)},
 		{"POST " + path("/passkeys/remove"), s.withSession(s.passkeyRemove)},
+		{"POST " + path("/passkeys/people/remove/begin"), s.withSession(s.passkeyPeopleRemoveBegin)},
 		{"POST " + path("/passkeys/people/remove"), s.withSession(s.passkeyPeopleRemove)},
 	}
 	rs = append(rs, s.vaultRoutes()...)
+	rs = append(rs, s.secretRoutes()...)
+	rs = append(rs, s.runnerRoutes()...)
 	for _, f := range staticFiles {
 		rs = append(rs, route{"GET " + f.path, serveStatic(f.contentType, f.content)})
 	}
@@ -533,6 +568,15 @@ func (s *Server) withPage(h func(http.ResponseWriter, *http.Request, *session)) 
 // withSession requires a signed-in person, a matching CSRF token and, when
 // the browser sends one, a same-origin Origin header.
 func (s *Server) withSession(h func(http.ResponseWriter, *http.Request, *session)) http.HandlerFunc {
+	return s.withSessionLimit(maxForm, h)
+}
+
+// importForm bounds the body of an import (a whole agent-gate.toml, pasted
+// or uploaded, with the form's encoding).
+const importForm = 3 * config.MaxImport
+
+// withSessionLimit is withSession with another bound of the body.
+func (s *Server) withSessionLimit(limit int64, h func(http.ResponseWriter, *http.Request, *session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ss := s.currentSession(r)
 		if ss == nil {
@@ -544,7 +588,7 @@ func (s *Server) withSession(h func(http.ResponseWriter, *http.Request, *session
 			return
 		}
 		// the body is read only now, for a signed-in person, and bounded
-		r.Body = http.MaxBytesReader(w, r.Body, maxForm)
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		if subtle.ConstantTimeCompare([]byte(r.PostFormValue("csrf")), []byte(ss.csrf)) != 1 {
 			errorPage(w, http.StatusForbidden, "invalid form token – reload the page")
 			return
@@ -585,28 +629,35 @@ func errMsg(err error) string {
 
 var ttlChoices = []time.Duration{30 * time.Minute, time.Hour, 2 * time.Hour, 4 * time.Hour, 8 * time.Hour, 12 * time.Hour, 24 * time.Hour}
 
-func (s *Server) activate(w http.ResponseWriter, r *http.Request, ss *session) {
-	p := ss.p
-	otp := strings.TrimSpace(r.PostFormValue("otp"))
-	var ttl time.Duration
+// activationForm reads the form of an UNLOCK: the time asked for and what it
+// opens.
+func activationForm(r *http.Request) (ttl time.Duration, opening gate.Opening, err error) {
 	if v := r.PostFormValue("ttl"); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			s.setFlash(ss, toneDanger, "invalid TTL")
-			s.back(w, r)
-			return
+		if ttl, err = time.ParseDuration(v); err != nil {
+			return 0, 0, err
 		}
-		ttl = d
 	}
+	opening = gate.OpenAll
+	switch r.PostFormValue("open") {
+	case "none":
+		opening = gate.OpenNone
+	case "keep":
+		opening = gate.OpenKeep
+	}
+	return ttl, opening, nil
+}
 
-	// The OTP limits live in the gate; the UI only keeps one activation per
-	// person in flight. The marker is cleared by defer, so a panic cannot
-	// leave the person "in progress" for good.
+// runActivation runs activate as p's one activation in flight, with its
+// progress for the UNLOCK dialog, and sets the outcome as the flash message.
+// The OTP limits live in the gate; the UI only keeps one activation per
+// person in flight. The marker is cleared by defer, so a panic cannot leave
+// the person "in progress" for good.
+func (s *Server) runActivation(ctx context.Context, ss *session, opening gate.Opening, activate func(context.Context) (int, error)) {
+	p := ss.p
 	s.mu.Lock()
 	if s.activating[p.OID] {
 		s.mu.Unlock()
 		s.setFlash(ss, toneDanger, "an activation is already in progress – wait for it to finish")
-		s.back(w, r)
 		return
 	}
 	s.activating[p.OID] = true
@@ -620,19 +671,12 @@ func (s *Server) activate(w http.ResponseWriter, r *http.Request, ss *session) {
 		s.mu.Unlock()
 	}()
 
-	opening := gate.OpenAll
-	switch r.PostFormValue("open") {
-	case "none":
-		opening = gate.OpenNone
-	case "keep":
-		opening = gate.OpenKeep
-	}
-	ctx := vault.WithProgress(r.Context(), func(stage string, done, total int) {
+	ctx = vault.WithProgress(ctx, func(stage string, done, total int) {
 		s.mu.Lock()
 		prog.Stage, prog.Done, prog.Total = stage, done, total
 		s.mu.Unlock()
 	})
-	n, err := s.gate.ActivateWith(ctx, p, otp, ttl, opening)
+	n, err := activate(ctx)
 	switch {
 	case err != nil:
 		s.setFlash(ss, toneDanger, activationMessage(err))
@@ -641,7 +685,6 @@ func (s *Server) activate(w http.ResponseWriter, r *http.Request, ss *session) {
 	default:
 		s.setFlash(ss, toneSuccess, "activated ("+strconv.Itoa(n)+" credentials loaded)")
 	}
-	s.back(w, r)
 }
 
 // actProgress is how far an activation in flight is: the vault's stage
@@ -699,8 +742,6 @@ func activationMessage(err error) string {
 		return "wrong OTP – Passbolt rejected it"
 	case gate.CodeRateLimited:
 		return "activation refused: " + ge.Msg
-	case gate.CodeUnavailable:
-		return "activation failed: Passbolt is unavailable – try again later (this attempt was not counted)"
 	case gate.CodeBadRequest:
 		return "activation refused: " + ge.Msg + " (not counted)"
 	}

@@ -93,7 +93,7 @@ func TestRWRefusesOwnSecretAtApproval(t *testing.T) {
 			t.Fatalf("MayApprove: %v", err)
 		}
 	}
-	if _, err := g.Approve(ctx, alice, own.ID, own.Hash); err != errSecretInRequest {
+	if _, err := approveT(t, g, ctx, alice, own.ID, own.Hash); err != errSecretInRequest {
 		t.Fatalf("Approve: %v", err)
 	}
 	recs := secretDenials(mem)

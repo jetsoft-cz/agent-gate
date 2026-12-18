@@ -16,7 +16,7 @@ func TestExampleV2Settings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Version != 2 || c.Entra.MCPScope != "mcp" || c.Approval.Passkey != PasskeyOff {
+	if c.Version != 2 || c.Entra.MCPScope != "mcp" {
 		t.Errorf("defaults: %+v %+v", c.Entra, c.Approval)
 	}
 	if c.Unlock.DefaultTTL.Duration != 8*time.Hour || c.Unlock.MaxTTL.Duration != 12*time.Hour {
@@ -28,9 +28,6 @@ func TestExampleV2Settings(t *testing.T) {
 	at := c.AccessTargets()
 	if len(at) != len(c.Targets) || !at["router"].HasRW || at["cameras"].HasRW {
 		t.Errorf("AccessTargets: %+v", at)
-	}
-	if c.PasskeyRequired("router", "ha-api") {
-		t.Error("passkey must be off in the example")
 	}
 	if c.UIURL() != "https://gate.example.net/admin" || c.MCPURL() != "https://gate.example.net/mcp" || c.RedirectURL() != "https://gate.example.net/admin/callback" {
 		t.Errorf("derived URLs: UI %q, MCP %q, redirect %q", c.UIURL(), c.MCPURL(), c.RedirectURL())
@@ -44,9 +41,16 @@ func TestExampleV2Settings(t *testing.T) {
 	}
 }
 
-// The base URL may carry a port and an IP literal; everything derived keeps it.
+// The base URL may carry a port; everything derived keeps it. An IP literal
+// is refused: the gate is unlocked with a passkey, and an IP address cannot
+// be a WebAuthn relying party ID.
 func TestURLWithPort(t *testing.T) {
-	for _, u := range []string{"https://gate.example.net:8443", "https://192.0.2.7:8443", "https://[2001:db8::1]:443"} {
+	for _, u := range []string{"https://192.0.2.7:8443", "https://[2001:db8::1]:8443"} {
+		if _, err := loadMutated(t, `url          = "https://gate.example.net"`, `url = "`+u+`"`); err == nil || !strings.Contains(err.Error(), "unlocked with a passkey") {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+	for _, u := range []string{"https://gate.example.net:8443"} {
 		c, err := loadMutated(t, `url          = "https://gate.example.net"`, `url = "`+u+`"`)
 		if err != nil {
 			t.Fatalf("%s: %v", u, err)
@@ -93,88 +97,30 @@ func TestAllowedSources(t *testing.T) {
 	}
 }
 
-// Passkey at approval: global [approval] passkey and per-target
-// approval_passkey; the target wins in both directions, a request touching
-// several targets needs one if any of them does.
-func TestPasskeySettings(t *testing.T) {
+// Approval always needs a passkey (0006): [approval] passkey and a target's
+// approval_passkey are refused with a message saying so, whatever their
+// value; the URL's host must be usable as a WebAuthn RP ID anyway
+// (unlocking needs a passkey).
+func TestPasskeySettingsGone(t *testing.T) {
 	const target = `unlock_ttl  = "1h"`
-	for _, c := range []struct {
-		global, router string // "" = not set
-		want           bool
-	}{
-		{"off", "", false}, {"required", "", true}, {"", "", false},
-		{"off", "off", false}, {"off", "required", true},
-		{"required", "off", false}, {"required", "required", true},
-		{"", "required", true},
-	} {
-		src := target
-		if c.router != "" {
-			src += "\napproval_passkey = \"" + c.router + "\""
+	for _, v := range []string{"off", "required"} {
+		if _, err := loadMutated(t, "[unlock]\n", "[approval]\npasskey = \""+v+"\"\n\n[unlock]\n"); err == nil || !strings.Contains(err.Error(), "approval.passkey") {
+			t.Errorf("[approval] passkey = %q: %v", v, err)
 		}
-		base, err := os.ReadFile(example)
-		if err != nil {
-			t.Fatal(err)
-		}
-		s := strings.Replace(string(base), target, src, 1)
-		if c.global == "" {
-			s = strings.Replace(s, `passkey = "off"`, ``, 1)
-		} else {
-			s = strings.Replace(s, `passkey = "off"`, `passkey = "`+c.global+`"`, 1)
-		}
-		p := filepath.Join(t.TempDir(), "c.toml")
-		os.WriteFile(p, []byte(s), 0o600)
-		cfg, err := Load(p)
-		if err != nil {
-			t.Fatalf("%+v: %v", c, err) // the old "not implemented yet" rejection is gone
-		}
-		if got := cfg.PasskeyRequired("router"); got != c.want {
-			t.Errorf("global %q, router %q: PasskeyRequired(router) = %t, want %t", c.global, c.router, got, c.want)
-		}
-		// ha-api has no override: the global value
-		if got := cfg.PasskeyRequired("ha-api"); got != (c.global == "required") {
-			t.Errorf("global %q: ha-api = %t", c.global, got)
-		}
-		// several targets: the strictest decides
-		if got := cfg.PasskeyRequired("router", "ha-api"); got != (c.want || c.global == "required") {
-			t.Errorf("global %q, router %q: both = %t", c.global, c.router, got)
+		if _, err := loadMutated(t, target, target+"\napproval_passkey = \""+v+"\""); err == nil || !strings.Contains(err.Error(), "approval_passkey is no longer used") {
+			t.Errorf("approval_passkey = %q: %v", v, err)
 		}
 	}
-	if _, err := loadMutated(t, `passkey = "off"`, `passkey = "sometimes"`); err == nil || !strings.Contains(err.Error(), `approval.passkey must be "off" or "required"`) {
-		t.Errorf("bad global value: %v", err)
-	}
-	if _, err := loadMutated(t, target, target+"\napproval_passkey = \"yes\""); err == nil || !strings.Contains(err.Error(), "approval_passkey must be") {
-		t.Errorf("bad target value: %v", err)
-	}
-	c, err := loadMutated(t, `passkey = "off"`, `passkey = "required"`)
+	c, err := Load(example)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if pc := c.PasskeyConfig(); pc.RPID != "gate.example.net" || pc.RPOrigin != "https://gate.example.net" || pc.RPName != "agent-gate" {
 		t.Errorf("RP %+v", pc)
 	}
-}
-
-// With "required" anywhere, the URL's host must be usable as a WebAuthn RP
-// ID: not an IP address (and no explicit default port).
-func TestPasskeyRequiresHostName(t *testing.T) {
 	for _, u := range []string{"https://192.0.2.7:8443", "https://[2001:db8::1]", "https://192.0.2.7", "https://gate.example.net:443"} {
-		for _, mut := range [][2]string{
-			{`passkey = "off"`, `passkey = "required"`},
-			{`unlock_ttl  = "1h"`, "unlock_ttl = \"1h\"\napproval_passkey = \"required\""},
-		} {
-			base, _ := os.ReadFile(example)
-			s := strings.Replace(string(base), `url          = "https://gate.example.net"`, `url = "`+u+`"`, 1)
-			s = strings.Replace(s, mut[0], mut[1], 1)
-			p := filepath.Join(t.TempDir(), "c.toml")
-			os.WriteFile(p, []byte(s), 0o600)
-			_, err := Load(p)
-			if err == nil || !strings.Contains(err.Error(), "cannot serve as the WebAuthn relying party") {
-				t.Errorf("%s with %s: %v", u, mut[1], err)
-			}
-		}
-		// off everywhere: an IP URL stays acceptable
-		if _, err := loadMutated(t, `url          = "https://gate.example.net"`, `url = "`+u+`"`); err != nil && !strings.Contains(u, ":443") {
-			t.Errorf("%s without passkeys: %v", u, err)
+		if _, err := loadMutated(t, `url          = "https://gate.example.net"`, `url = "`+u+`"`); err == nil || !strings.Contains(err.Error(), "unlocked with a passkey") {
+			t.Errorf("%s: %v", u, err)
 		}
 	}
 }
@@ -185,7 +131,7 @@ func TestAllProblemsAtOnce(t *testing.T) {
 	if err == nil {
 		t.Fatal("empty config accepted")
 	}
-	for _, want := range []string{"version = 2 is required", "server.listen", "server.url", "tls_cert", "state_dir", "mcp_client_ids", "passbolt.url", "passbolt.credential", "folder_id", "default_ttl", "at least one target"} {
+	for _, want := range []string{"version = 2 is required", "server.listen", "server.url", "tls_cert", "state_dir", "mcp_client_ids"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing %q in %v", want, err)
 		}

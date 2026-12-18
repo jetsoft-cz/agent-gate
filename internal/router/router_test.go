@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/jetsoft-cz/agent-gate/internal/ratelimit"
 )
 
 // fakes records which side served a request and what it saw.
@@ -184,4 +186,91 @@ func readAll(t *testing.T, r io.Reader) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+func fwd(h http.Handler, path, remote, xff string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("GET", path, nil)
+	r.RemoteAddr = remote
+	if xff != "" {
+		r.Header.Set("X-Forwarded-For", xff)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+// Behind a trusted proxy the source restrictions see the address from
+// X-Forwarded-For; without the header (or without hops) they do not.
+func TestTrustedProxySources(t *testing.T) {
+	f := &fakes{}
+	mcp, ui := f.handlers()
+	allowed := []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("10.0.0.0/8")}
+	h := New(Options{MCP: mcp, UI: ui, UIAllowedSources: allowed, TrustedProxyHops: 1})
+
+	proxy := "10.0.0.1:4000" // inside an allowed range: must not count as the client
+	if w := fwd(h, "/admin/x", proxy, "203.0.113.9:5678"); w.Code != 200 {
+		t.Errorf("allowed forwarded client: %d", w.Code)
+	}
+	if w := fwd(h, "/admin/x", proxy, "198.51.100.1"); w.Code != 403 {
+		t.Errorf("forwarded client outside the ranges: %d", w.Code)
+	}
+	// a client cannot pick its address by prepending entries
+	if w := fwd(h, "/admin/x", proxy, "203.0.113.9, 198.51.100.1"); w.Code != 403 {
+		t.Errorf("spoofed left entry: %d", w.Code)
+	}
+	// fail closed: no header, garbage – refused before any handler, whatever the connection is
+	for _, xff := range []string{"", "garbage"} {
+		if w := fwd(h, "/admin/x", proxy, xff); w.Code != 400 {
+			t.Errorf("xff %q: %d", xff, w.Code)
+		}
+		if w := fwd(h, "/mcp", proxy, xff); w.Code != 400 {
+			t.Errorf("mcp, xff %q: %d", xff, w.Code)
+		}
+	}
+
+	// hops 0: the header is ignored, the connection decides
+	h0 := New(Options{MCP: mcp, UI: ui, UIAllowedSources: allowed})
+	if w := fwd(h0, "/admin/x", "198.51.100.1:1", "203.0.113.9"); w.Code != 403 {
+		t.Errorf("hops 0 trusted the header: %d", w.Code)
+	}
+	if w := fwd(h0, "/admin/x", proxy, "198.51.100.1"); w.Code != 200 {
+		t.Errorf("hops 0 connection address: %d", w.Code)
+	}
+}
+
+// The client the handlers see (limiters, audit) is the forwarded one.
+func TestTrustedProxyClientSeenByHandlers(t *testing.T) {
+	var seen string
+	probe := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip, _ := ratelimit.RemoteAddr(r)
+		seen = ip.String()
+	})
+	h := New(Options{MCP: probe, UI: probe, TrustedProxyHops: 1})
+	fwd(h, "/mcp", "10.0.0.1:1", "198.51.100.7:99")
+	if seen != "198.51.100.7" {
+		t.Errorf("handler saw %q", seen)
+	}
+}
+
+func TestHealthz(t *testing.T) {
+	f := &fakes{}
+	mcp, ui := f.handlers()
+	deny := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	for _, hops := range []int{0, 1} {
+		h := New(Options{MCP: mcp, UI: ui, MCPAllowedSources: deny, UIAllowedSources: deny, TrustedProxyHops: hops})
+		// from a source nothing else admits, without X-Forwarded-For
+		w := fwd(h, "/healthz", "198.51.100.1:1", "")
+		if w.Code != 200 || w.Body.String() != "ok\n" || w.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("hops %d: %d %q", hops, w.Code, w.Body.String())
+		}
+		r := httptest.NewRequest("POST", "/healthz", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code != 405 {
+			t.Errorf("hops %d POST: %d", hops, rec.Code)
+		}
+	}
+	if len(f.mcp)+len(f.ui) != 0 {
+		t.Error("health probe reached a handler")
+	}
 }

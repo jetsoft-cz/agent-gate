@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/approval"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey"
+	"github.com/jetsoft-cz/agent-gate/internal/vault/local"
 )
 
 // ── passkey at approval ─────────────────────────────────────────────────────
@@ -52,6 +54,9 @@ import (
 type PasskeyProof struct {
 	Pending  []byte
 	Response []byte
+	// PRF is the passkey's PRF output (base64url) where the ceremony asked for
+	// it: every gesture made with a passkey that holds the store (holder.go).
+	PRF string
 }
 
 // passkeys is the gate's passkey state.
@@ -192,14 +197,13 @@ func passkeyDetail(err error) string {
 	return ""
 }
 
-// PasskeyNeeded reports, for display, whether approving r needs a passkey
-// and, if it does, whether p can provide one: a CodePasskeyRequired error if
-// p has none registered, CodePasskeyUnavailable if the store cannot be used.
-// Approve decides again by itself.
+// PasskeyNeeded reports, for display, whether p can approve r with a
+// passkey: approving always needs one (0006: there is no way to turn it
+// off). It is a CodePasskeyRequired error if p has none registered,
+// CodePasskeyUnavailable if the store cannot be used. The first result is
+// always true (kept for the callers' display logic). ApproveWithPasskey
+// decides again by itself.
 func (g *Gate) PasskeyNeeded(p access.Principal, r *approval.Request) (bool, error) {
-	if !g.conf().PasskeyRequired(r.Targets()...) {
-		return false, nil
-	}
 	svc, err := g.passkeyService()
 	if err != nil {
 		return true, errPasskeyUnavailable(err)
@@ -256,16 +260,10 @@ func (g *Gate) beginPasskeyApproval(p access.Principal, id string) (options, pen
 	if r.State != approval.Pending {
 		return nil, nil, target, errf(CodeNotPending, "request %s is no longer pending", Clip(id))
 	}
-	if !g.conf().PasskeyRequired(r.Targets()...) {
-		return nil, nil, target, errf(CodeBadRequest, "approving this request does not need a passkey")
-	}
-	svc, err := g.passkeyService()
+	// with a passkey that holds the store (holder.go)
+	options, pending, err = g.beginHolder(p, passkey.Binding{RequestID: r.ID, ContentHash: r.Hash})
 	if err != nil {
-		return nil, nil, target, errPasskeyUnavailable(err)
-	}
-	options, pending, err = svc.BeginApproval(p.OID, passkey.Binding{RequestID: r.ID, ContentHash: r.Hash})
-	if err != nil {
-		return nil, nil, target, g.passkeyError(err)
+		return nil, nil, target, err
 	}
 	return options, pending, target, nil
 }
@@ -274,7 +272,8 @@ func (g *Gate) beginPasskeyApproval(p access.Principal, id string) (options, pen
 // only where the configuration requires a passkey, after every other check
 // and before the transition.
 func (g *Gate) verifyPasskey(ctx context.Context, p access.Principal, r *approval.Request, proof *PasskeyProof) (passkey.CredentialUse, error) {
-	return g.verifyCeremony(ctx, p, passkey.Binding{RequestID: r.ID, ContentHash: r.Hash}, r.Target, r.ID, proof)
+	use, _, err := g.verifyHolder(ctx, p, passkey.Binding{RequestID: r.ID, ContentHash: r.Hash}, r.Target, r.ID, proof)
+	return use, err
 }
 
 // verifyCeremony checks the ceremony material for what b binds (a write
@@ -417,16 +416,69 @@ func (g *Gate) Passkeys(p access.Principal) ([]passkey.Credential, error) {
 }
 
 // RemovePasskey removes one of p's own passkeys (credentialID in the
-// IDString form). No step-up: removing only takes ability away.
-func (g *Gate) RemovePasskey(ctx context.Context, p access.Principal, credentialID string) error {
-	err := g.removePasskey(ctx, p, credentialID)
+// IDString form). No step-up: removing only takes ability away. A passkey
+// that holds the secret store is removed only with a gesture of a passkey
+// of p's that holds it (BeginRemovePasskey; it may be the one removed) –
+// an agent driving p's browser must not take the store from p – and never
+// when it is the last passkey that holds the store at all.
+func (g *Gate) RemovePasskey(ctx context.Context, p access.Principal, credentialID string, proof *PasskeyProof) error {
+	err := g.removePasskey(ctx, p, credentialID, proof)
 	if err != nil {
-		g.record(ctx, p, audit.Event{Type: audit.TypeDenied, Code: denialCode(err), Message: "passkey_remove"})
+		msg := "passkey_remove"
+		if d := passkeyDetail(err); d != "" {
+			msg += ": " + d
+		}
+		g.record(ctx, p, audit.Event{Type: audit.TypeDenied, Code: denialCode(err), Message: msg})
 	}
 	return err
 }
 
-func (g *Gate) removePasskey(ctx context.Context, p access.Principal, credentialID string) error {
+// PasskeyRemovalNeedsGesture reports whether removing p's passkey
+// credentialID needs the gesture (it holds the secret store).
+func (g *Gate) PasskeyRemovalNeedsGesture(p access.Principal, credentialID string) bool {
+	id, err := passkey.ParseCredentialID(credentialID)
+	return err == nil && g.holdsStore(p.OID, id)
+}
+
+func (g *Gate) holdsStore(oid string, credentialID []byte) bool {
+	if g.lv == nil {
+		return false
+	}
+	info, err := g.lv.store.Info()
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(info.Person(oid).Passkeys, func(e local.Enrollment) bool {
+		return e.Granted && bytes.Equal(e.CredentialID, credentialID)
+	})
+}
+
+func removePasskeyBinding(oid, credentialID string) passkey.Binding {
+	return actionBinding("passkey-remove", oid, credentialID)
+}
+
+// BeginRemovePasskey starts the gesture of removing p's own passkey that
+// holds the secret store.
+func (g *Gate) BeginRemovePasskey(ctx context.Context, p access.Principal, credentialID string) (options, pending []byte, err error) {
+	id, err := passkey.ParseCredentialID(credentialID)
+	switch {
+	case !access.MaySignIn(p):
+		err = errSignIn()
+	case err != nil || !g.holdsStore(p.OID, id):
+		err = errf(CodeBadRequest, "this passkey does not hold the secret store – remove it without a gesture")
+	default:
+		err = g.lastHolderCheck(p.OID, id, false)
+	}
+	if err == nil {
+		options, pending, err = g.beginHolder(p, removePasskeyBinding(p.OID, credentialID))
+	}
+	if err != nil {
+		g.record(ctx, p, audit.Event{Type: audit.TypeDenied, Code: denialCode(err), Message: "passkey_remove_begin"})
+	}
+	return options, pending, err
+}
+
+func (g *Gate) removePasskey(ctx context.Context, p access.Principal, credentialID string, proof *PasskeyProof) error {
 	if !access.MaySignIn(p) {
 		return errSignIn()
 	}
@@ -438,6 +490,17 @@ func (g *Gate) removePasskey(ctx context.Context, p access.Principal, credential
 	if err != nil {
 		return errf(CodeNotFound, "no such passkey")
 	}
+	how := ""
+	if g.holdsStore(p.OID, id) {
+		if err := g.lastHolderCheck(p.OID, id, false); err != nil {
+			return err
+		}
+		use, _, err := g.verifyHolder(ctx, p, removePasskeyBinding(p.OID, credentialID), "", "", proof)
+		if err != nil {
+			return err
+		}
+		how = fmt.Sprintf(", confirmed with passkey %q (%s)", use.Label, shortID(use.CredentialID))
+	}
 	c, err := svc.Store().Remove(p.OID, id)
 	switch {
 	case errors.Is(err, passkey.ErrNotFound):
@@ -446,7 +509,7 @@ func (g *Gate) removePasskey(ctx context.Context, p access.Principal, credential
 		return g.passkeyError(err)
 	}
 	g.record(ctx, p, audit.Event{Type: audit.TypePasskeyRemoved, Message: fmt.Sprintf(
-		"own passkey %q (credential %s) removed by its owner", c.Label, shortID(c.IDString()))})
+		"own passkey %q (credential %s) removed by its owner%s", c.Label, shortID(c.IDString()), how)})
 	g.vaultForget(ctx, p, p.OID, id)
 	return nil
 }
@@ -481,16 +544,31 @@ func (g *Gate) PasskeyHolders(p access.Principal) ([]PasskeyHolder, error) {
 }
 
 // RemovePersonPasskeys removes every passkey of the person oid
-// (administrators only; e.g. a lost device). It returns how many were
-// removed.
-func (g *Gate) RemovePersonPasskeys(ctx context.Context, p access.Principal, oid string) (int, error) {
-	if !access.IsAdmin(p) {
-		g.denied(ctx, p, "passkey_remove_person", "", "", CodeForbidden)
-		return 0, errf(CodeForbidden, "administrators only")
+// (administrators only; e.g. a lost device), and with them the person's
+// entries in the secret store. It returns how many were removed. It is a
+// gesture with the administrator's own passkey that holds the store, bound
+// to the person and the recovery confirmation (BeginRemovePersonPasskeys),
+// and refused for the last person who holds the store unless the recovery
+// key is at hand – as RemoveVaultPerson.
+func (g *Gate) RemovePersonPasskeys(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool, proof *PasskeyProof) (int, error) {
+	if err := g.mayRemovePersonPasskeys(ctx, p, oid, recoveryAtHand); err != nil {
+		return 0, err
 	}
 	svc, err := g.passkeyService()
 	if err != nil {
 		return 0, errPasskeyUnavailable(err)
+	}
+	use, _, err := g.verifyHolder(ctx, p, removePersonBinding(oid, recoveryAtHand), "", "", proof)
+	if err != nil {
+		msg := "passkey_remove_person"
+		if d := passkeyDetail(err); d != "" {
+			msg += ": " + d
+		}
+		g.record(ctx, p, audit.Event{Type: audit.TypeDenied, Code: denialCode(err), Message: msg})
+		return 0, err
+	}
+	if err := g.mayRemovePersonPasskeys(ctx, p, oid, recoveryAtHand); err != nil {
+		return 0, err
 	}
 	removed, err := svc.Store().RemoveAll(oid)
 	if err != nil {
@@ -513,9 +591,38 @@ func (g *Gate) RemovePersonPasskeys(ctx context.Context, p access.Principal, oid
 			name = " (" + name + ")"
 		}
 		g.record(ctx, p, audit.Event{Type: audit.TypePasskeyRemoved, Message: clipText(fmt.Sprintf(
-			"all %d passkeys of %s%s removed by an administrator: %s", len(removed), oid, name, strings.Join(parts, ", ")), maxAuditText)})
+			"all %d passkeys of %s%s removed by an administrator, with passkey %q (%s)%s: %s", len(removed), oid, name,
+			use.Label, shortID(use.CredentialID), recoveryNote(recoveryAtHand), strings.Join(parts, ", ")), maxAuditText)})
 	}
 	return len(removed), nil
+}
+
+func removePersonBinding(oid string, recoveryAtHand bool) passkey.Binding {
+	return actionBinding("passkeys-remove", oid, recoveryNote(recoveryAtHand))
+}
+
+// BeginRemovePersonPasskeys starts the gesture of RemovePersonPasskeys.
+func (g *Gate) BeginRemovePersonPasskeys(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool) (options, pending []byte, err error) {
+	if err := g.mayRemovePersonPasskeys(ctx, p, oid, recoveryAtHand); err != nil {
+		return nil, nil, err
+	}
+	options, pending, err = g.beginHolder(p, removePersonBinding(oid, recoveryAtHand))
+	if err != nil {
+		g.record(ctx, p, audit.Event{Type: audit.TypeDenied, Code: denialCode(err), Message: "passkey_remove_person_begin"})
+	}
+	return options, pending, err
+}
+
+func (g *Gate) mayRemovePersonPasskeys(ctx context.Context, p access.Principal, oid string, recoveryAtHand bool) error {
+	if !access.IsAdmin(p) {
+		g.denied(ctx, p, "passkey_remove_person", "", "", CodeForbidden)
+		return errf(CodeForbidden, "administrators only")
+	}
+	if err := g.lastHolderCheck(oid, nil, recoveryAtHand); err != nil {
+		g.record(ctx, p, audit.Event{Type: audit.TypeDenied, Code: denialCode(err), Message: "passkey_remove_person: the last holder of the secret store"})
+		return err
+	}
+	return nil
 }
 
 // noteName remembers the display name last seen for an oid (bounded), for

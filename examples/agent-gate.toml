@@ -1,11 +1,28 @@
-# Example agent-gate configuration (schema version 2). No secrets here:
-# credentials are names of Passbolt resources ("ssh:<name>", "token:<name>") in
-# the gate's Passbolt folder, or names of systemd credentials.
+# Example agent-gate.toml (schema version 2). No secrets here: credentials are
+# names of records ("ssh:<name>", "token:<name>", "key:<name>") in the gate's
+# own secret store (<state_dir>/secrets.json) or, with a Passbolt section,
+# resources of the gate's Passbolt folder.
 #
-# Who may use which target is NOT in this file: permission roles (the Entra app
-# roles agent-gate-scope-<name>) are mapped to targets in
-# <state_dir>/assignments.json, seeded with
-#   agent-gate assignments set agent-gate-scope-site <target> ro|rw [--filter <rw-filter>]
+# Since 0006 a file like this holds two things (docs/deploy.md §3, §4):
+#
+#  - The BOOTSTRAP – server.url, listen, tls, tls_cert, tls_key, acme_directory, acme_email,
+#    trusted_proxy_hops, state_dir, audit_dir and the entra table – is read when the
+#    gate starts: from a file holding only these (agent-gate serve --config,
+#    optional) and/or the environment (AGENT_GATE_URL, AGENT_GATE_ENTRA_TENANT_ID,
+#    AGENT_GATE_ENTRA_CLIENT_ID, AGENT_GATE_MCP_CLIENT_IDS, AGENT_GATE_LISTEN or
+#    PORT, AGENT_GATE_TLS, AGENT_GATE_ACME_DIRECTORY, AGENT_GATE_ACME_EMAIL,
+#    AGENT_GATE_TRUSTED_PROXY_HOPS, AGENT_GATE_STATE_DIR,
+#    AGENT_GATE_AUDIT_DIR). A bootstrap file with any policy in it is refused.
+#
+#  - Everything else is POLICY: imported as a whole on Settings → Import
+#    (bootstrap keys are ignored there, with a note), stored sealed in
+#    state_dir, and changed only on the settings page with an administrator's
+#    passkey. `agent-gate check-config agent-gate.toml` validates it offline.
+#
+# Who may use which target is the [assignments] section (permission role →
+# target → "ro" | "rw" | "rw:<rw-filter>"); permission roles are the Entra app
+# roles agent-gate-scope-<name>. Without the section an import keeps the
+# gate's assignments.
 version = 2
 
 [server]
@@ -17,13 +34,25 @@ listen       = "0.0.0.0:443"
 url          = "https://gate.example.net"              # public base URL: https, host[:port], no path
 tls_cert     = "/etc/agent-gate/tls/fullchain.pem"     # one public certificate,
 tls_key      = "/etc/agent-gate/tls/privkey.pem"       # renewed in place (re-read without a restart)
-state_dir    = "/var/lib/agent-gate"                   # assignments.json
+# Behind a platform or reverse proxy that ends TLS (docs/deploy.md §3, §4): plain HTTP, no certificate files, and the
+# number of proxies that append to X-Forwarded-For (App Service: 1). url stays https – it is the public URL.
+# Each of these (and url, the Entra tenant_id / client_id / mcp_client_ids, listen, state_dir, audit_dir) can also come
+# from AGENT_GATE_* environment variables, which override this file; PORT is the listen port when listen is unset.
+# tls                = "off"                           # default "on": the gate serves TLS with tls_cert / tls_key
+# The gate's own certificate, issued and renewed by the gate (Let's Encrypt, TLS-ALPN-01 on 443; docs/deploy.md §4.5):
+# replace tls_cert / tls_key above by these. The URL's host (no port) must resolve to this machine and be reachable from
+# the internet on 443 (listen may be a forwarded port); trusted_proxy_hops must stay 0. tls = "acme" accepts the CA's
+# subscriber agreement. Try the staging directory first (its certificates are NOT trusted by browsers or runners).
+# tls                = "acme"
+# acme_directory     = "https://acme-staging-v02.api.letsencrypt.org/directory"   # default: Let's Encrypt production
+# acme_email         = "ops@example.net"                                           # optional contact for the CA
+# trusted_proxy_hops = 1                               # default 0: X-Forwarded-For ignored, the connection's address counts
+state_dir    = "/var/lib/agent-gate"                   # the sealed policy, assignments, secrets, passkeys
 audit_dir    = "/var/log/agent-gate"
+# policy (imported, changed on the settings page):
 mcp_allowed_sources = []                               # optional CIDRs allowed to reach /mcp and the metadata
 ui_allowed_sources  = []                               # optional CIDRs allowed to reach /admin – set it to the
                                                        # people's internal ranges whenever the gate is exposed
-ui_targets   = false                                   # true: administrators may define targets on the settings
-                                                       # page (targets.json in state_dir); off: only this file
 
 [entra]
 tenant_id = "11111111-2222-3333-4444-555555555555"
@@ -31,33 +60,24 @@ client_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"     # the gate's app registra
 mcp_scope = "mcp"                                      # delegated scope of MCP access tokens
 mcp_client_ids = ["cccccccc-0000-0000-0000-000000000001"]     # required: the MCP client app(s) allowed (the Claude client registration)
 
+# Secrets: the gate always keeps them in its own store (<state_dir>/secrets.json, encrypted), and a person unlocks
+# with a passkey. Nothing is sealed: the first administrator who enrols a passkey in the UI creates the store and is
+# shown its recovery key once (docs/deploy.md §5).
+#
+# Optional: a Passbolt folder as an additional source of credentials (docs/enhancements/0006 §5.5). The Passbolt
+# account's key and passphrase are one record of the store (Settings → Secrets → Passbolt); unlocking is then the
+# passkey followed by an OTP of that account. Remove the section to keep every credential in the store.
 [passbolt]
 url        = "https://passbolt.example.net"
-credential = "passbolt-gate"                           # systemd-creds name of the sealed key of the gate's account
 folder_id  = "00000000-0000-0000-0000-000000000001"
-
-# Alternative to Passbolt: the gate keeps its secrets itself (<state_dir>/secrets.json, encrypted) and a person
-# unlocks with a passkey instead of an OTP. Then there is no [passbolt] section at all. docs/deploy.md §3a.
-# [vault]
-# backend    = "local"                                   # default "passbolt"
-# credential = "agent-gate-key"                          # systemd-creds name of the sealed gate key
 
 [unlock]
 default_ttl = "8h"                                     # how long an activation opens a target without unlock_ttl
 max_ttl     = "12h"                                    # longest activation / unlock_ttl (hard cap 24h)
 
-[approval]
-# Passkey at approval (deploy.md §13): "required" = approving a write needs a
-# user-verified passkey / security key gesture bound to the request. Needs a
-# DNS host name in server.url (the RP ID; changing it invalidates every
-# registered passkey) and the optional claim auth_time in the ID token. A
-# target may override it with its own approval_passkey setting (the
-# target wins in both directions).
-passkey = "off"                                        # "off" (default) | "required"
-
 # Forward every audit record to a remote syslog receiver as it is written (RFC 5424,
 # octet-counting framing over TCP/TLS – the receiver must support it and accept
-# ~65 KiB messages; see deploy.md §12). The local files stay the primary record;
+# ~65 KiB messages; see docs/deploy.md §12). The local files stay the primary record;
 # forwarding never blocks the gate. Strongly recommended before multi-user use.
 # [audit]
 # forward    = "syslog+tls://logs.example.net:6514"   # or syslog+tcp://host:port, syslog+udp://host:port
@@ -69,7 +89,7 @@ passkey = "off"                                        # "off" (default) | "requ
 # operator notes – in the target sheet (gate_help) to the people who can see
 # the target: what the system is and where things are. One paragraph of
 # printable characters, at most 600 bytes. Never put secrets, hosts or
-# credential names in it (deploy.md §5).
+# credential names in it (docs/policy.md §2).
 
 [targets.ha-ssh]
 kind        = "ssh"
@@ -105,7 +125,6 @@ agent_notes = "OpenWrt. Read the configuration with uci show <package> (network,
 host        = "192.168.1.1"
 host_key    = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampl2"
 unlock_ttl  = "1h"                       # root on the router: open for one hour after an activation
-# approval_passkey = "required"          # e.g. require a passkey here even while [approval] passkey = "off"
 ro = { mode = "ssh-allowlist", user = "root", credential = "router", allowlist = "openwrt-read" }
 rw = { user = "root", credential = "router" }
 
@@ -127,9 +146,9 @@ allow_plain_http = true
 # (or the password alone holding "user:password"); basic works the same way.
 ro = { mode = "http-trusted", credential = "cam", auth = "digest", why = "viewer role cannot change settings" }
 
-# ── cloud APIs with minted credentials (design §5.4, deploy §11) ────────────
+# ── cloud APIs with minted credentials (design §5.4, docs/policy.md §6) ────────────
 # Azure: a service principal authenticating with a certificate; GitHub: a GitHub App. The long-lived private key is
-# the Passbolt resource "key:<credential>"; the gate mints a short-lived bearer token in memory. ro and rw use separate
+# record "key:<credential>" of the gate's secret store; the gate mints a short-lived bearer token in memory. ro and rw use separate
 # identities (two service principals) or permission sets (one App), which validation enforces. The access tables are
 # written as sub-tables ([targets.<name>.ro]) – TOML inline tables cannot span lines.
 #
@@ -142,7 +161,7 @@ ro = { mode = "http-trusted", credential = "cam", auth = "digest", why = "viewer
 # mode       = "http-trusted"
 # why        = "service principal has only the Reader role"
 # auth       = "entra-client-credentials"
-# credential = "azure-reader"                          # Passbolt: key:azure-reader (private key + certificate)
+# credential = "azure-reader"                          # record key:azure-reader (private key + certificate)
 # tenant_id  = "11111111-2222-3333-4444-555555555555"
 # client_id  = "00000000-0000-0000-0000-0000000000a1"  # the reader app registration
 # scope      = "https://management.azure.com/.default"
@@ -191,7 +210,7 @@ ro = { mode = "http-trusted", credential = "cam", auth = "digest", why = "viewer
 # mode            = "http-trusted"
 # why             = "token minted with read-only permissions, verified"
 # auth            = "github-app"
-# credential      = "github-app-key"                   # Passbolt: key:github-app-key (the App's private key)
+# credential      = "github-app-key"                   # record key:github-app-key (the App's private key)
 # app_id          = "123456"
 # installation_id = "7890"
 # permissions     = { contents = "read", pull_requests = "read", issues = "read", metadata = "read" }
@@ -204,7 +223,7 @@ ro = { mode = "http-trusted", credential = "cam", auth = "digest", why = "viewer
 # installation_id = "7890"
 # permissions     = { contents = "write", pull_requests = "write", issues = "write", metadata = "read" }
 
-# ── put_file: deploying files from git (design §6, deploy §14) ─────────────
+# ── put_file: deploying files from git (design §6, docs/policy.md §7) ─────────────
 # A source is a repository read through an http target whose API is the GitHub REST API (its ro access: the App's ro
 # permission set needs contents = "read"). A target's put section says which sources may be written where. The agent
 # names source, full commit SHA, path and dest; the gate fetches the file itself and the human approves a diff.
@@ -218,7 +237,7 @@ ro = { mode = "http-trusted", credential = "cam", auth = "digest", why = "viewer
 #
 # [targets.ha-ssh.put]
 # sources    = ["infra"]
-# inline     = true                       # also (or instead): content sent in the request, approved as a diff (deploy §14)
+# inline     = true                       # also (or instead): content sent in the request, approved as a diff (docs/policy.md §7)
 # roots      = ["/config"]                 # dest must lie inside one of these directories
 # deny_paths = ["**/secrets.yaml", "**/.storage/**", "**/*.pem", "**/id_*"]
 # mode       = "0644"                      # mode of new files; an existing file keeps its mode (and owner, as root)
@@ -281,8 +300,8 @@ nft      = { first_arg_in = ["list"] }
 # ── rw filters (optional) ───────────────────────────────────────────────────
 # An rw filter narrows what a role may SUBMIT for writing on a target; every
 # write is still approved by the person. A filter is attached to an assignment
-# (permission role → target) by an administrator in the UI, or with
-#   agent-gate assignments set agent-gate-scope-<name> <target> rw --filter <filter>
+# (permission role → target) by an administrator in the UI, or in the
+# [assignments] section below as "rw:<filter>".
 # A filter has http routes ("METHOD /path", '*' matches within one path
 # segment; the query string is not matched), an ssh_allowlist (the name of an
 # [allowlists.*] entry: the shell-free argv engine of ssh-allowlist – the
@@ -312,3 +331,13 @@ nft      = { first_arg_in = ["list"] }
 # description = "deploy automations and packages from git"
 # put = ["/config/automations.yaml", "/config/packages/**"]
 # --- end of example ---
+
+# ── assignments ─────────────────────────────────────────────────────────────
+# permission role (Entra app role) → target → "ro" | "rw" | "rw:<rw-filter>"
+[assignments.agent-gate-scope-site]
+ha-api = "rw"
+ha-ssh = "ro"
+router = "ro"
+
+[assignments.agent-gate-scope-viewer]
+cameras = "ro"

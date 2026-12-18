@@ -221,17 +221,16 @@ func (s *Server) rwApprove(w http.ResponseWriter, r *http.Request, ss *session) 
 	// every finish attempt takes the approval ceremony out of the session,
 	// whatever happens next (one use)
 	c := s.takeApproval(ss)
-	var err error
+	// approval always needs the passkey: without its response the gate
+	// refuses (passkey_required)
+	var proof *gate.PasskeyProof
 	if resp := r.PostFormValue("passkey"); resp != "" {
-		proof := &gate.PasskeyProof{Response: []byte(resp)}
+		proof = &gate.PasskeyProof{Response: []byte(resp), PRF: r.PostFormValue("prf")}
 		if c != nil {
 			proof.Pending = c.pending // the gate checks it is bound to this request
 		}
-		_, err = s.gate.ApproveWithPasskey(r.Context(), ss.p, id, r.PostFormValue("hash"), proof)
-	} else {
-		// the gate refuses this where a passkey is required
-		_, err = s.gate.Approve(r.Context(), ss.p, id, r.PostFormValue("hash"))
 	}
+	_, err := s.gate.ApproveWithPasskey(r.Context(), ss.p, id, r.PostFormValue("hash"), proof)
 	if err != nil {
 		s.setFlash(ss, toneDanger, "not approved: "+errMsg(err))
 	} else {

@@ -103,13 +103,14 @@ ro = { mode = "ssh-allowlist", user = "hassio", credential = "ha", allowlist = "
 	if err != nil {
 		t.Fatal(err)
 	}
-	ui := Target{Kind: "ssh", Host: "192.0.2.2", HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampl3",
-		RO: &Access{Mode: ModeSSHAllowlist, User: "hassio", Credential: "ha", Allowlist: "ha-restart"}}
-	if err := c.CheckUITarget("ha", ui); err == nil || !strings.Contains(err.Error(), "rw_filters.ha-restart") {
-		t.Errorf("UI target: %v", err)
+	// the same rule for a target defined on the settings page (0006)
+	items, err := ItemsOf(c)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, problems := c.WithUITargets(map[string]Target{"ha": ui}); len(problems) != 1 {
-		t.Errorf("WithUITargets: %v", problems)
+	items.Set(KindTarget, "ha", strings.TrimPrefix(roTarget, "\n[targets.ha]\n"))
+	if _, err := c.WithItems(items); err == nil || !strings.Contains(err.Error(), "rw_filters.ha-restart") {
+		t.Errorf("settings target: %v", err)
 	}
 }
 

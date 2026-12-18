@@ -35,7 +35,7 @@ func TestRWPreviewNotMasked(t *testing.T) {
 	e := setup(t)
 	r := e.request(t, alice, "api", "token="+gatetest.Secret) // submitted before secrets are loaded
 	b := e.signedIn(t, alice)
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	_, body := b.get(t, "/rw/"+r.ID)
 	if strings.Contains(body, "«masked") || !strings.Contains(body, "token="+gatetest.Secret) {
 		t.Fatalf("preview masked: %s", body)
@@ -43,7 +43,7 @@ func TestRWPreviewNotMasked(t *testing.T) {
 	if strings.Contains(body, "Approve and run") || !strings.Contains(body, "cannot be approved – reject it") || !strings.Contains(body, ">Reject<") {
 		t.Fatalf("request with a secret offered for approval: %s", body)
 	}
-	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}})
+	b.approve(t, r.ID, url.Values{"hash": {r.Hash}})
 	if _, body := b.get(t, "/rw/"+r.ID); !strings.Contains(body, "not approved: this request contains a value matching") || !strings.Contains(body, "pending") {
 		t.Fatalf("approve of a request with a secret: %s", body)
 	}
@@ -73,8 +73,13 @@ func TestOTPLockoutParallel(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			form := url.Values{"otp": {"000000"}, "csrf": {b.csrf}}
-			resp, err := b.client.PostForm(b.e.srv.URL+path("/activate"), form)
+			// begin and finish of the passkey step race with the other
+			// goroutines (one ceremony per session): some finishes find none
+			if resp, err := b.client.PostForm(b.e.srv.URL+path("/activate/begin"), url.Values{"csrf": {b.csrf}}); err == nil {
+				resp.Body.Close()
+			}
+			form := url.Values{"otp": {"000000"}, "csrf": {b.csrf}, "response": {"{}"}, "prf": {"seam"}}
+			resp, err := b.client.PostForm(b.e.srv.URL+path("/activate/passkey"), form)
 			if err == nil {
 				resp.Body.Close()
 			}
@@ -86,7 +91,7 @@ func TestOTPLockoutParallel(t *testing.T) {
 	}
 	// keep going until the person is blocked, then check the audit
 	for i := 0; i < personOTPLimit; i++ {
-		b.action(t, "/activate", url.Values{"otp": {"000000"}})
+		b.unlock(t, url.Values{"otp": {"000000"}})
 	}
 	if n := e.Source.Logins(); n > personOTPLimit {
 		t.Fatalf("%d wrong OTPs reached Passbolt, want at most %d", n, personOTPLimit)
@@ -102,15 +107,24 @@ func TestOTPLockoutParallel(t *testing.T) {
 func TestRWConcurrentApprovalsInUI(t *testing.T) {
 	e := setup(t)
 	r := e.request(t, alice, "api", "x")
-	b := e.signedIn(t, alice)
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	// several sessions of the person, each with its own answered ceremony
+	var forms []url.Values
+	var browsers []*browser
+	for i := 0; i < 8; i++ {
+		b := e.signedIn(t, alice)
+		if i == 0 {
+			b.unlock(t, url.Values{"otp": {gatetest.OTP}})
+		}
+		f := b.approveForm(t, r.ID, url.Values{"hash": {r.Hash}, "csrf": {b.csrf}})
+		forms, browsers = append(forms, f), append(browsers, b)
+	}
 	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
+	for i := range forms {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			form := url.Values{"hash": {r.Hash}, "csrf": {b.csrf}}
-			if resp, err := b.client.PostForm(b.e.srv.URL+path("/rw/"+r.ID+"/approve"), form); err == nil {
+			b := browsers[i]
+			if resp, err := b.client.PostForm(b.e.srv.URL+path("/rw/"+r.ID+"/approve"), forms[i]); err == nil {
 				resp.Body.Close()
 			}
 		}()
@@ -127,20 +141,20 @@ func TestRWConcurrentApprovalsInUI(t *testing.T) {
 func TestRWApproveRefusalsInUI(t *testing.T) {
 	e := setup(t)
 	b := e.signedIn(t, alice)
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 
 	r := e.request(t, alice, "api", "x")
-	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {strings.Repeat("0", 64)}})
+	b.approve(t, r.ID, url.Values{"hash": {strings.Repeat("0", 64)}})
 	if _, body := b.get(t, "/rw/"+r.ID); !strings.Contains(body, "not approved: the request differs from what was shown") {
 		t.Fatalf("hash mismatch: %s", body)
 	}
 	a := e.signedIn(t, admin)
-	a.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}})
+	a.approve(t, r.ID, url.Values{"hash": {r.Hash}})
 
 	e.Gate.Queue.TTL = time.Millisecond
 	x := e.request(t, alice, "api", "y")
 	time.Sleep(5 * time.Millisecond)
-	b.action(t, "/rw/"+x.ID+"/approve", url.Values{"hash": {x.Hash}})
+	b.approve(t, x.ID, url.Values{"hash": {x.Hash}})
 	if _, body := b.get(t, "/rw/"+x.ID); !strings.Contains(body, "not approved: request "+x.ID+" is no longer pending") || !strings.Contains(body, "expired") {
 		t.Fatalf("expired: %s", body)
 	}
@@ -159,17 +173,17 @@ func TestRWApproveRefusalsInUI(t *testing.T) {
 // personOTPLimit is the gate's per-person limit of rejected OTPs.
 const personOTPLimit = 5
 
-// panicGate panics on Activate while armed.
+// panicGate panics on ActivateWithPasskey while armed.
 type panicGate struct {
 	Gate
 	armed bool
 }
 
-func (p *panicGate) ActivateWith(ctx context.Context, pr access.Principal, otp string, ttl time.Duration, o gate.Opening) (int, error) {
+func (p *panicGate) ActivateWithPasskey(ctx context.Context, pr access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, o gate.Opening) (int, error) {
 	if p.armed {
 		panic("activation exploded")
 	}
-	return p.Gate.ActivateWith(ctx, pr, otp, ttl, o)
+	return p.Gate.ActivateWithPasskey(ctx, pr, proof, otp, ttl, o)
 }
 
 // A panic during activation does not leave the person "in progress".
@@ -178,8 +192,9 @@ func TestActivationPanicDoesNotLeak(t *testing.T) {
 	pg := &panicGate{Gate: e.ui.gate, armed: true}
 	e.ui.gate = pg
 	b := e.signedIn(t, alice)
-	form := url.Values{"otp": {gatetest.OTP}, "csrf": {b.csrf}}
-	if resp, err := b.client.PostForm(b.e.srv.URL+path("/activate"), form); err == nil {
+	b.do(t, "POST", "/activate/begin", b.form(), nil)
+	form := url.Values{"otp": {gatetest.OTP}, "csrf": {b.csrf}, "response": {"{}"}, "prf": {"seam"}}
+	if resp, err := b.client.PostForm(b.e.srv.URL+path("/activate/passkey"), form); err == nil {
 		resp.Body.Close()
 	}
 	e.ui.mu.Lock()
@@ -189,7 +204,7 @@ func TestActivationPanicDoesNotLeak(t *testing.T) {
 		t.Fatal("person left in flight after a panic")
 	}
 	pg.armed = false
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	if st, _ := e.Gate.Status(principalOf(alice)); !st.Active {
 		t.Fatal("activation impossible after a panic")
 	}
@@ -201,16 +216,16 @@ func TestActivationMessages(t *testing.T) {
 	e := setup(t)
 	b := e.signedIn(t, alice)
 	for i := 0; i < 3*personOTPLimit; i++ {
-		b.action(t, "/activate", url.Values{"otp": {"abc"}})
+		b.unlock(t, url.Values{"otp": {"abc"}})
 	}
 	if _, body := b.get(t, "/"); !strings.Contains(body, "6 to 8 digits") {
 		t.Fatalf("no format message: %s", body)
 	}
-	b.action(t, "/activate", url.Values{"otp": {"000000"}})
+	b.unlock(t, url.Values{"otp": {"000000"}})
 	if _, body := b.get(t, "/"); !strings.Contains(body, "wrong OTP") {
 		t.Fatalf("no rejection message: %s", body)
 	}
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
 	if st, _ := e.Gate.Status(principalOf(alice)); !st.Active {
 		t.Fatal("junk OTPs blocked the person")
 	}
@@ -312,7 +327,7 @@ func TestUnauthenticatedUIBounded(t *testing.T) {
 		t.Fatalf("sources %d / %d, sessions %d", e.ui.loginRate.Len(), e.ui.exchanges.Len(), sessions)
 	}
 	// unauthenticated actions are refused without reading the body
-	for _, p := range []string{"/activate", "/lock", "/lock-all", "/logout", "/rw/0123456789abcdef01234567/approve"} {
+	for _, p := range []string{"/activate/passkey", "/lock", "/lock-all", "/logout", "/rw/0123456789abcdef01234567/approve"} {
 		r := httptest.NewRequest("POST", path(p), &failReader{t: t})
 		r.RemoteAddr = addr(7)
 		w := httptest.NewRecorder()
@@ -338,7 +353,8 @@ func (f *failReader) Read([]byte) (int, error) {
 func TestDecisionReturnsToDashboard(t *testing.T) {
 	e := setup(t)
 	b := e.signedIn(t, alice)
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
+	b.passkey(t) // approval always needs one (0006)
 
 	r := e.request(t, alice, "api", "x")
 	_, dash := b.get(t, "/")
@@ -349,7 +365,7 @@ func TestDecisionReturnsToDashboard(t *testing.T) {
 	if _, page := b.get(t, "/rw/"+r.ID); strings.Contains(page, `name="back"`) {
 		t.Fatal("the request's own page sends back=dash")
 	}
-	resp := b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}, "back": {"dash"}})
+	resp := b.approve(t, r.ID, url.Values{"hash": {r.Hash}, "back": {"dash"}})
 	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != path("/") {
 		t.Fatalf("approve from the dashboard: %d %s", resp.StatusCode, resp.Header.Get("Location"))
 	}

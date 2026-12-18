@@ -30,7 +30,7 @@ func TestConcurrentApprovalsExecuteOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			if done, err := g.Approve(context.Background(), alice, r.ID, r.Hash); err == nil {
+			if done, err := approveT(t, g, context.Background(), alice, r.ID, r.Hash); err == nil {
 				mu.Lock()
 				dones = append(dones, done)
 				mu.Unlock()
@@ -67,7 +67,7 @@ func TestActivationEndsMidBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done, err := g.Approve(context.Background(), alice, r.ID, r.Hash)
+	done, err := approveT(t, g, context.Background(), alice, r.ID, r.Hash)
 	if err != nil {
 		t.Fatal(err)
 	}

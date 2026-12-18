@@ -4,6 +4,8 @@
 **Status:** agreed 2026-12-09, implemented 2026-12-09 (not deployed)
 **Builds on:** [design.md](../design.md), [0001](0001-generalization.md) (invariant I4, §3.3)
 
+> **Note (2026-12-17):** done, and superseded in part by [0006](0006-hosted-gate-and-runners.md) §6, §12: there is no `ui_targets` switch and no `targets.json`; every target is part of the stored, sealed policy, and every change needs the administrator's passkey bound to it. The credential-binding rules of §4 now apply to every target ([design.md](../design.md) §4.5). Section numbers cited from `deploy.md` refer to the VM-era version (see git history).
+
 ## 1. Why
 
 Adding a target was the most frequent change of a running gate, and the only one that needed a person on the gate VM:

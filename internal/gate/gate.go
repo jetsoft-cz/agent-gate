@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -40,6 +41,7 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/mint"
 	"github.com/jetsoft-cz/agent-gate/internal/policy"
 	"github.com/jetsoft-cz/agent-gate/internal/ratelimit"
+	"github.com/jetsoft-cz/agent-gate/internal/tunnel"
 	"github.com/jetsoft-cz/agent-gate/internal/vault"
 )
 
@@ -163,9 +165,12 @@ type Gate struct {
 	// cfg is the configuration in effect: the file's (base) plus the targets
 	// defined in the UI (targets.go). It is replaced as a whole when a UI
 	// target changes; read it only through conf().
-	cfg       atomic.Pointer[config.Config]
-	base      *config.Config // the configuration file, as loaded
-	uiTargets uiTargetState
+	cfg        atomic.Pointer[config.Config]
+	base       *config.Config // the configuration file, as loaded
+	pol        policyState    // the policy kept in the state directory (policy.go)
+	policyHook PolicyHook
+	mintHC     *http.Client // minters' HTTP client (tests)
+	passboltHC *http.Client // the Passbolt source's HTTP client (tests)
 	// defMu orders target changes against writes: submitting and approving a
 	// write and running each approved step hold it for reading, a change of a
 	// UI target holds it for writing (targets.go). targetRev counts the
@@ -194,9 +199,14 @@ type Gate struct {
 	flagMu  sync.Mutex
 	flagged map[string]bool // request IDs audited as secret_in_request
 
-	// lv is the gate's own secret store (localvault.go); nil with the
-	// Passbolt backend.
+	// hub is the gate's side of its runners (runners.go, internal/tunnel).
+	hub *tunnel.Hub
+
+	// lv is the gate's own secret store with the optional Passbolt source
+	// (localvault.go); nil only in tests that activate through a vault Source.
 	lv *localVault
+	// sec holds the prepared changes of secrets (secrets.go).
+	sec secretState
 
 	// Passkeys at approval (passkeys.go).
 	pk      passkeys
@@ -223,7 +233,11 @@ func New(cfg *config.Config, v *vault.Vault, d *access.Decider) *Gate {
 	g.cfg.Store(cfg)
 	g.pk.dir = cfg.Server.StateDir
 	g.minters, _ = buildMinters(cfg, nil) // cfg is validated; a failing access has no minter (target_error)
-	v.OnWipe(g.mintWiped)
+	v.OnWipe(func() { g.mintWiped(); g.pol.dropKey() })
+	g.hub = g.newHub(cfg)
+	g.hub.SetRunners(cfg.Runners)
+	// the last activation ended: no open can be signed, every stream closes
+	v.OnEnd(g.hub.Lock)
 	g.unauth = ratelimit.NewBudget[struct{}](unauthBudget, unauthWindow, 1, func() time.Time { return g.now() })
 	d.Store().OnReload(g.assignmentsReloaded)
 	return g
@@ -231,6 +245,9 @@ func New(cfg *config.Config, v *vault.Vault, d *access.Decider) *Gate {
 
 // conf is the configuration in effect (the file's targets and the UI's).
 func (g *Gate) conf() *config.Config { return g.cfg.Load() }
+
+// Config is the configuration in effect: the bootstrap and the policy (0006).
+func (g *Gate) Config() *config.Config { return g.conf() }
 
 // otpGuard enforces the OTP limits (see otpPersonMax). An attempt reserves a
 // slot – per person and gate-wide – before Passbolt is asked, so parallel
@@ -367,6 +384,9 @@ func (g *Gate) record(ctx context.Context, p access.Principal, e audit.Event) {
 	}
 	e.Principal, e.PrincipalName = p.OID, p.Name
 	e.Session = CallerFrom(ctx).Session
+	if e.Via == "" && e.Target != "" && callType(e.Type) {
+		e.Via = g.viaOf(e.Target) // which runner a call went through (never shown to agents)
+	}
 	g.Audit.Record(clipEvent(e))
 }
 
@@ -379,8 +399,12 @@ func clipEvent(e audit.Event) audit.Event {
 	e.Principal, e.PrincipalName = Clip(e.Principal), clipText(e.PrincipalName, maxAuditName)
 	e.Session, e.Source = Clip(e.Session), Clip(e.Source)
 	e.Target, e.Request, e.Method, e.Code = Clip(e.Target), Clip(e.Request), Clip(e.Method), Clip(e.Code)
+	e.Via = Clip(e.Via)
 	msgMax := maxAuditText
-	if e.Type == audit.TypeTarget {
+	switch e.Type {
+	case audit.TypePolicy:
+		msgMax = maxPolicyAuditText
+	case audit.TypeTarget:
 		msgMax = maxTargetAuditText
 	}
 	e.Command, e.Path, e.Message = clipText(e.Command, maxAuditText), clipText(e.Path, maxAuditText), clipText(e.Message, msgMax)
@@ -569,6 +593,9 @@ func (g *Gate) authorize(p access.Principal, target string, need access.Right) (
 	if !access.MaySignIn(p) {
 		return config.Target{}, errSignIn()
 	}
+	if err := g.policyRefusal(); err != nil {
+		return config.Target{}, err
+	}
 	if access.ValidateTarget(target) != nil { // not a possible name: not echoed (errNotFound)
 		return config.Target{}, errNotFound(target)
 	}
@@ -647,20 +674,17 @@ func (l *lease) secretWithMeta(ctx context.Context, kind vault.Kind, name string
 	return b, meta, nil
 }
 
-// bound checks the binding of a UI target's credential for every access of
-// the target that uses it (targets from the configuration file are not
-// checked: they are deployed by a human).
+// bound checks the binding of a credential for every access of the target
+// that uses it: since 0006 every target is defined in the UI, so the record
+// must name what it may be used for (config.CheckBinding).
 func (l *lease) bound(name string, meta vault.Meta) error {
-	if l.target.Origin != config.OriginUI {
-		return nil
-	}
 	used := false
 	for _, a := range []*config.Access{l.target.RO, l.target.RW} {
 		if a == nil || a.Credential != name {
 			continue
 		}
 		used = true
-		if err := config.CheckBinding(l.target, a, a == l.target.RO, meta.URI, meta.Username, meta.ReadOnly); err != nil {
+		if err := config.CheckBinding(l.target, a, a == l.target.RO, meta.Binding()); err != nil {
 			return err
 		}
 	}
@@ -802,7 +826,7 @@ func (g *Gate) Status(p access.Principal) (*Status, error) {
 		if !ok {
 			continue
 		}
-		ti := TargetInfo{Name: name, Kind: t.Kind, Description: t.Description, ROMode: t.RO.Mode}
+		ti := TargetInfo{Name: name, Kind: t.Kind, Description: g.operatorText(t.Description), ROMode: t.RO.Mode}
 		if sc, err := g.access.WriteScope(p, name); err == nil {
 			ti.RW, ti.RWScope = true, RWUnrestricted
 			if !sc.Unrestricted {
@@ -824,11 +848,13 @@ func (g *Gate) Status(p access.Principal) (*Status, error) {
 // MaxTTL is the longest activation the configuration allows.
 func (g *Gate) MaxTTL() time.Duration { return g.conf().Unlock.MaxTTL.Duration }
 
-// Activate opens p's access: a Passbolt login with otp, then an activation
-// of p for ttl. ttl 0 means "every target for its own time"; otherwise it
-// must be between 1m and max_ttl. The activation is never longer than the
-// longest target time among p's visible targets, so secrets do not stay in
-// memory longer than anybody can use them.
+// Activate activates p from the vault's own OTP Source, without a passkey:
+// a test seam. No gate is built with such a source, and a gate with its
+// store set (SetLocalVault – every gate that serves) refuses it: people
+// unlock with ActivateWithPasskey (0006 §5.5). ttl 0 means "every target for
+// its own time"; otherwise it must be between 1m and max_ttl. The activation
+// is never longer than the longest target time among p's visible targets, so
+// secrets do not stay in memory longer than anybody can use them.
 func (g *Gate) Activate(ctx context.Context, p access.Principal, otp string, ttl time.Duration) (int, error) {
 	return g.ActivateWith(ctx, p, otp, ttl, OpenAll)
 }
@@ -837,57 +863,76 @@ func (g *Gate) Activate(ctx context.Context, p access.Principal, otp string, ttl
 // (Opening). The choice changes only when the activation succeeds.
 func (g *Gate) ActivateWith(ctx context.Context, p access.Principal, otp string, ttl time.Duration, opening Opening) (int, error) {
 	if g.lv != nil {
-		return 0, errf(CodeBadRequest, "this gate is unlocked with a passkey, not with an OTP")
+		return 0, errf(CodeBadRequest, "this gate is unlocked with a passkey")
 	}
 	ttl, err := g.activationTTL(p, ttl)
 	if err != nil {
 		return 0, err
 	}
-	// A malformed OTP is refused before anything is counted: it is not a guess.
+	done, err := g.otpAttempt(ctx, p, otp)
+	if err != nil {
+		return 0, err
+	}
+	var fetchErr error
+	defer func() { done(fetchErr) }()
+	wasActive, _, _ := g.vault.Status(p.OID)
+	start := time.Now()
+	n, fetchErr := g.vault.Activate(ctx, p.OID, otp, ttl)
+	g.activated(ctx, p, opening, wasActive, n, ttl, time.Since(start), fetchErr, "")
+	if fetchErr != nil {
+		return 0, otpError(fetchErr)
+	}
+	return n, nil
+}
+
+// otpAttempt admits an activation attempt with an OTP of the gate's Passbolt
+// account under the OTP limits (see otpPersonMax): a malformed OTP is
+// refused before anything is counted (it is not a guess), a person or a gate
+// locked out is refused, and otherwise a slot is reserved. The caller must
+// call done with the attempt's error however the attempt ends (defer it, so
+// a panic releases the slot too); it counts a guess only if Passbolt rejected
+// the OTP, and audits a lockout that guess starts, once.
+func (g *Gate) otpAttempt(ctx context.Context, p access.Principal, otp string) (done func(error), err error) {
 	if vault.CheckOTP(otp) != nil {
-		return 0, &Error{Code: CodeBadRequest, Msg: "the OTP must be 6 to 8 digits", err: vault.ErrOTPFormat}
+		return nil, &Error{Code: CodeBadRequest, Msg: "the OTP must be 6 to 8 digits", err: vault.ErrOTPFormat}
 	}
 	switch g.guard.reserve(p.OID, g.now()) {
 	case otpLockedGlobal:
-		return 0, errf(CodeRateLimited, "too many wrong OTPs at this gate – activation is blocked for everybody for up to 15 minutes")
+		return nil, errf(CodeRateLimited, "too many wrong OTPs at this gate – activation is blocked for everybody for up to 15 minutes")
 	case otpLockedPerson:
-		return 0, errf(CodeRateLimited, "too many wrong OTPs – your activation is blocked for up to 15 minutes")
+		return nil, errf(CodeRateLimited, "too many wrong OTPs – your activation is blocked for up to 15 minutes")
 	case otpBusy:
-		return 0, errf(CodeRateLimited, "other activation attempts are in progress – try again in a moment")
+		return nil, errf(CodeRateLimited, "other activation attempts are in progress – try again in a moment")
 	}
-	// The slot is released however the attempt ends (also on a panic), and
-	// a lockout this attempt starts is audited once, here.
-	rejected := false
-	defer func() {
-		personLock, globalLock := g.guard.release(p.OID, g.now(), rejected)
+	return func(err error) {
+		personLock, globalLock := g.guard.release(p.OID, g.now(), errors.Is(err, vault.ErrOTP))
 		if personLock {
 			g.denied(ctx, p, "activate", "", "", "otp_lockout")
 		}
 		if globalLock {
 			g.denied(ctx, p, "activate", "", "", "otp_lockout_global")
 		}
-	}()
-	wasActive, _, _ := g.vault.Status(p.OID)
-	start := time.Now()
-	n, err := g.vault.Activate(ctx, p.OID, otp, ttl)
-	took := time.Since(start)
-	rejected = errors.Is(err, vault.ErrOTP)
-	g.activated(ctx, p, opening, wasActive, n, ttl, took, err, "")
+	}, nil
+}
+
+// otpError maps the OTP outcomes of a Passbolt login to gate errors; any
+// other error is returned as it is.
+func otpError(err error) error {
 	switch {
-	case err == nil:
-	case rejected:
-		err = &Error{Code: CodeOTPRejected, Msg: "the OTP was rejected by Passbolt", err: err}
+	case errors.Is(err, vault.ErrOTP):
+		return &Error{Code: CodeOTPRejected, Msg: "the OTP was rejected by Passbolt", err: err}
 	case errors.Is(err, vault.ErrUnavailable):
-		err = &Error{Code: CodeUnavailable, Msg: "Passbolt is unavailable – try again later", err: err}
+		return &Error{Code: CodeUnavailable, Msg: "Passbolt is unavailable – try again later (this attempt was not counted)", err: err}
 	case errors.Is(err, vault.ErrOTPFormat):
-		err = &Error{Code: CodeBadRequest, Msg: "the OTP must be 6 to 8 digits", err: err}
+		return &Error{Code: CodeBadRequest, Msg: "the OTP must be 6 to 8 digits", err: err}
 	}
-	return n, err
+	return err
 }
 
 // activationTTL is the time an activation of p lasts: the ttl asked for (0:
 // every target for its own time; otherwise between 1m and max_ttl), never
-// longer than the longest target time among p's visible targets.
+// longer than the longest target time among p's visible targets (an
+// administrator without targets on a gate with a stored policy: default_ttl).
 func (g *Gate) activationTTL(p access.Principal, ttl time.Duration) (time.Duration, error) {
 	if !access.MaySignIn(p) {
 		return 0, errSignIn()
@@ -899,6 +944,12 @@ func (g *Gate) activationTTL(p access.Principal, ttl time.Duration) (time.Durati
 	var longest time.Duration
 	for _, name := range g.access.VisibleTargets(p) {
 		longest = max(longest, g.conf().TargetTTL(name))
+	}
+	if longest == 0 && access.IsAdmin(p) && g.pol.stored() {
+		// an administrator without targets still activates where the policy
+		// is stored: changing it needs a live activation (0006), and on a new
+		// gate nothing is assigned to anybody yet
+		longest = max(g.conf().Unlock.DefaultTTL.Duration, time.Minute)
 	}
 	if longest == 0 {
 		return 0, errf(CodeForbidden, "no targets are assigned to you – ask an administrator")
@@ -963,6 +1014,7 @@ func (g *Gate) LockAll(ctx context.Context, p access.Principal) error {
 func (g *Gate) Shutdown() {
 	g.vault.LockAll()
 	g.mint.Close()
+	g.hub.Close()
 }
 
 // Administration of assignments (Catalogue, SetAssignment, RemoveAssignment)
@@ -1022,10 +1074,10 @@ func (g *Gate) roExec(ctx context.Context, p access.Principal, targetName, comma
 	m := g.outMask()
 	res, err := sshexec.Run(ctx, sshexec.Spec{
 		Host: t.Host, Port: t.Port, HostKey: t.HostKey, User: t.RO.User, Key: key,
-		Timeout: g.Timeout, MaxOutput: g.MaxOutput,
+		Timeout: g.Timeout, MaxOutput: g.MaxOutput, Dial: l.dialer(ctx),
 	}, remote)
 	if err != nil {
-		return nil, errf(CodeTarget, "%s", m.mask(err.Error()))
+		return nil, targetError(err, m)
 	}
 	res.Stdout, res.Stderr = m.mask(res.Stdout), m.mask(res.Stderr)
 	return res, nil
@@ -1066,10 +1118,10 @@ func (g *Gate) roHTTP(ctx context.Context, p access.Principal, targetName string
 	m := g.outMask(secret)
 	res, err := httpexec.Do(ctx, httpexec.Spec{
 		BaseURL: t.BaseURL, Auth: auth, Secret: secret, TLSFingerprint: t.TLSFingerprint, TLSServerName: t.TLSServerName, TLSLegacyRSA: t.TLSLegacyRSA,
-		Timeout: g.Timeout, MaxBody: g.MaxOutput,
+		Timeout: g.Timeout, MaxBody: g.MaxOutput, Dial: l.dialer(ctx),
 	}, req)
 	if err != nil {
-		return nil, errf(CodeTarget, "%s", m.mask(err.Error()))
+		return nil, targetError(err, m)
 	}
 	res.Body = m.mask(res.Body)
 	for k, v := range res.Headers {

@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"crypto/rand"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -14,39 +16,34 @@ import (
 )
 
 // vaultSetup is a gate that keeps its secrets in its own store (token:api in
-// it, nobody enrolled).
-func vaultSetup(t *testing.T) (*env, *local.Store, []byte) { return vaultSetupWith(t, false) }
+// it, created by a creator who is not part of the test; nobody else
+// enrolled). It returns the store's recovery key.
+func vaultSetup(t *testing.T) (*env, *local.Store, []byte) {
+	t.Helper()
+	e, store := vaultSetupEmpty(t)
+	cred, prf, salt := make([]byte, 16), make([]byte, local.KeySize), make([]byte, local.KeySize)
+	for _, b := range [][]byte{cred, prf, salt} {
+		rand.Read(b)
+	}
+	recovery, err := store.Create("oid-creator", cred, prf, salt, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(local.Entry{Name: "token:api", Secret: []byte(gatetest.Secret)}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	return e, store, recovery
+}
 
-// vaultSetupWith: first = the store offers the first access to this gate's
-// first administrator.
-func vaultSetupWith(t *testing.T, first bool) (*env, *local.Store, []byte) {
+// vaultSetupEmpty is vaultSetup before the store exists.
+func vaultSetupEmpty(t *testing.T) (*env, *local.Store) {
 	t.Helper()
 	e := setup(t)
 	dir := t.TempDir()
 	e.Gate.SetPasskeyStateDir(dir)
-	gateKey := local.NewGateKey()
-	var gatePub []byte
-	if first {
-		gatePub, _ = local.GatePublicKey(gateKey)
-	}
-	recovery, err := local.Init(dir, nil, gatePub, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
 	store := local.Open(dir)
-	info, err := store.Info()
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := local.Seal(info.StoreKey, []local.Plain{{Name: "token:api", Secret: []byte(gatetest.Secret)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := store.Import(b, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	e.Gate.SetLocalVault(store, gateKey)
-	return e, store, recovery
+	e.Gate.SetLocalVault(store)
+	return e, store
 }
 
 // ceremony runs a vault ceremony in the browser: begin, the authenticator,
@@ -73,14 +70,20 @@ func TestVaultUnlockInUI(t *testing.T) {
 	b := e.signedIn(t, alice)
 	rec := b.recorded()
 
-	// No OTP form on this gate, and the OTP route opens nothing.
+	// No OTP step on this gate (no Passbolt), and nothing opens without an
+	// enrolled passkey: the ceremony is not even offered.
 	_, page := b.get(t, "/")
 	if strings.Contains(page, `name="otp"`) || strings.Contains(page, "Passbolt") || !strings.Contains(page, "unlocked with a passkey") {
 		t.Fatalf("dashboard without an enrolled passkey: %s", page)
 	}
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}})
-	if _, page := b.get(t, "/"); !strings.Contains(page, "refused") || strings.Contains(page, "active until") {
-		t.Fatalf("OTP activation on a passkey gate: %s", page)
+	if resp, body := b.do(t, "POST", "/activate/begin", b.form(), nil); resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "enrol") {
+		t.Fatalf("unlock without an enrolled passkey: %d %s", resp.StatusCode, body)
+	}
+	if resp := b.action(t, "/activate/passkey", url.Values{"otp": {gatetest.OTP}, "response": {"{}"}, "prf": {"x"}}); resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("finish without a ceremony: %d", resp.StatusCode)
+	}
+	if _, page := b.get(t, "/"); strings.Contains(page, "active until") {
+		t.Fatalf("activation without a passkey: %s", page)
 	}
 
 	b.registerPasskey(t, alice, a, "Laptop")
@@ -145,7 +148,26 @@ func TestVaultUnlockInUI(t *testing.T) {
 	if _, page := ab.get(t, "/passkeys"); !strings.Contains(page, "who can unlock") || !strings.Contains(page, alice.OID) {
 		t.Fatalf("admin's passkeys page: %s", page)
 	}
+	// without a gesture (a signed-in session alone) nothing is removed
 	if resp := ab.action(t, "/passkeys/vault/remove", url.Values{"oid": {alice.OID}}); resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("admin removing a person: %d", resp.StatusCode)
+	}
+	if _, page := b.get(t, "/"); !strings.Contains(page, "active until") {
+		t.Fatal("removed without a gesture")
+	}
+	// the administrator's own passkey that holds the store
+	aa := passkeytest.New(t, false)
+	ab.registerPasskey(t, admin, aa, "Admin")
+	if code, _, page := ab.ceremony(t, aa, admin, "/passkeys/vault/enroll/begin", "/passkeys/vault/enroll"); code != 200 {
+		t.Fatalf("admin enrolment: %d %s", code, page)
+	}
+	if _, err := store.GrantWithRecovery(recovery, admin.OID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, page := ab.get(t, "/passkeys"); !strings.Contains(page, `data-begin="/admin/passkeys/vault/remove/begin"`) {
+		t.Fatalf("remove without the gesture button: %s", page)
+	}
+	if resp := ab.action(t, "/passkeys/vault/remove", ab.gestureForm(t, aa, admin, "/passkeys/vault/remove/begin", "oid", alice.OID)); resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("admin removing a person: %d", resp.StatusCode)
 	}
 	if _, page := b.get(t, "/"); strings.Contains(page, "active until") {
@@ -153,45 +175,163 @@ func TestVaultUnlockInUI(t *testing.T) {
 	}
 }
 
-// The first access in the UI: a member who enrols first waits; the first
-// administrator who enrols gets the store with that ceremony and can unlock
-// and grant.
-func TestVaultFirstAccessInUI(t *testing.T) {
-	e, _, _ := vaultSetupWith(t, true)
+// Creation in the UI (0006 §5.2): before the store exists a member cannot
+// enrol; the first administrator's enrolment creates it and the response
+// shows the recovery key – once: not after a reload, not on any other page.
+func TestVaultCreationInUI(t *testing.T) {
+	e, store := vaultSetupEmpty(t)
 	am, aa := passkeytest.New(t, true), passkeytest.New(t, true)
 
 	m := e.signedIn(t, alice)
 	m.registerPasskey(t, alice, am, "Laptop")
-	if _, page := m.get(t, "/passkeys"); !strings.Contains(page, "An administrator has to enrol a passkey first") || strings.Contains(page, "take the secret store") {
-		t.Fatalf("member's passkeys page before the first access: %s", page)
+	if _, page := m.get(t, "/passkeys"); !strings.Contains(page, "An administrator creates it by enrolling the first passkey") ||
+		strings.Contains(page, `data-begin="/admin/passkeys/vault/enroll/begin"`) {
+		t.Fatalf("member's passkeys page before the store exists: %s", page)
 	}
-	if code, _, page := m.ceremony(t, am, alice, "/passkeys/vault/enroll/begin", "/passkeys/vault/enroll"); code != 200 ||
-		!strings.Contains(page, "passkey enrolled for unlocking") || !strings.Contains(page, "waiting for a grant") {
-		t.Fatalf("member enrolment: %d %s", code, page)
+	if _, page := m.get(t, "/"); !strings.Contains(page, "does not exist yet: an administrator creates it first") {
+		t.Fatalf("member's dashboard before the store exists: %s", page)
+	}
+	if code, body, _ := m.ceremony(t, am, alice, "/passkeys/vault/enroll/begin", "/passkeys/vault/enroll"); code != http.StatusForbidden ||
+		!strings.Contains(body, "administrator creates it") {
+		t.Fatalf("member enrolment before the store: %d %s", code, body)
 	}
 
 	b := e.signedIn(t, admin)
-	if _, page := b.get(t, "/"); !strings.Contains(page, "nobody holds its secret store yet") {
-		t.Fatalf("administrator's dashboard before the first access: %s", page)
+	if _, page := b.get(t, "/"); !strings.Contains(page, "that creates the store") {
+		t.Fatalf("administrator's dashboard before the store exists: %s", page)
 	}
 	b.registerPasskey(t, admin, aa, "Admin laptop")
-	if _, page := b.get(t, "/passkeys"); !strings.Contains(page, "Enrol a passkey and take the secret store") {
-		t.Fatalf("administrator's passkeys page before the first access: %s", page)
+	if _, page := b.get(t, "/passkeys"); !strings.Contains(page, "Enrol a passkey and create the secret store") || !strings.Contains(page, "recovery key, once") {
+		t.Fatalf("administrator's passkeys page before the store exists: %s", page)
 	}
-	code, _, page := b.ceremony(t, aa, admin, "/passkeys/vault/enroll/begin", "/passkeys/vault/enroll")
-	if code != 200 || !strings.Contains(page, "you are its first administrator") || strings.Contains(page, "take the secret store") ||
-		strings.Contains(page, "Nobody holds the secret store yet") {
-		t.Fatalf("first access: %d %s", code, page)
+	// Confirming before anything was shown confirms nothing.
+	b.action(t, "/passkeys/vault/recovery", url.Values{"stored": {"yes"}})
+	if _, page := b.get(t, "/passkeys"); !strings.Contains(page, "nothing to confirm") {
+		t.Fatalf("confirmation without a key shown: %s", page)
+	}
+
+	resp, opts := b.do(t, "POST", "/passkeys/vault/enroll/begin", b.form(), nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("begin: %d %s", resp.StatusCode, opts)
+	}
+	finish := b.form("response", string(aa.Assert(t, []byte(opts), []byte(admin.OID), passkeytest.Tweak{})), "prf", aa.PRF(t, []byte(opts)))
+	resp, page := b.do(t, "POST", "/passkeys/vault/enroll", finish, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(page, "shown only once") || !strings.Contains(page, `name="stored"`) ||
+		resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("creation: %d %s", resp.StatusCode, page)
+	}
+	m1 := regexp.MustCompile(`AGENT-GATE-RECOVERY-1-[A-Za-z0-9_-]+`).FindString(page)
+	if m1 == "" {
+		t.Fatalf("no recovery key in the page: %s", page)
+	}
+	recovery, err := local.ParseRecoveryKey(m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A reload repeats the POST: the ceremony is gone, the key is not shown.
+	resp, page = b.do(t, "POST", "/passkeys/vault/enroll", finish, nil)
+	if resp.StatusCode != http.StatusSeeOther || strings.Contains(page, m1) {
+		t.Fatalf("reload of the creation: %d %s", resp.StatusCode, page)
+	}
+	for _, p := range []string{"/passkeys", "/", "/history"} {
+		if _, page := b.get(t, p); strings.Contains(page, m1) {
+			t.Fatalf("the recovery key is on %s again", p)
+		}
+	}
+	if e.events.contains(m1) {
+		t.Fatal("the recovery key is in the audit log")
+	}
+	// The confirmation needs the box ticked; then it is audited, once.
+	b.action(t, "/passkeys/vault/recovery", nil)
+	if _, page := b.get(t, "/passkeys"); !strings.Contains(page, "cannot be shown again") {
+		t.Fatalf("confirmation without the box: %s", page)
+	}
+	b.action(t, "/passkeys/vault/recovery", url.Values{"stored": {"yes"}})
+	if _, page := b.get(t, "/passkeys"); !strings.Contains(page, "secret store created") || strings.Contains(page, "create the secret store") {
+		t.Fatalf("after the confirmation: %s", page)
+	}
+	if !e.events.contains("confirmed storing its recovery key") || !e.events.contains("secret store created by the first administrator") {
+		t.Fatal("the creation and the confirmation are not audited")
 	}
 	if _, page := b.get(t, "/"); !strings.Contains(page, `data-begin="/admin/activate/begin"`) {
-		t.Fatalf("administrator's dashboard after the first access: %s", page)
+		t.Fatalf("administrator's dashboard after the creation: %s", page)
 	}
-	// The administrator grants the member's waiting passkey.
-	if code, body, page := b.ceremony(t, aa, admin, "/passkeys/vault/grant/begin", "/passkeys/vault/grant", "oid", alice.OID); code != 200 ||
-		!strings.Contains(page, "secret store granted to 1 passkey") {
-		t.Fatalf("grant: %d %s %s", code, body, page)
+
+	// Now the member enrols; the recovery key from the page opens the store.
+	if code, _, page := m.ceremony(t, am, alice, "/passkeys/vault/enroll/begin", "/passkeys/vault/enroll"); code != 200 ||
+		!strings.Contains(page, "passkey enrolled for unlocking") {
+		t.Fatalf("member enrolment: %d %s", code, page)
+	}
+	if n, err := store.GrantWithRecovery(recovery, alice.OID, time.Now()); err != nil || n != 1 {
+		t.Fatalf("recovery grant: %d %v", n, err)
 	}
 	if _, page := m.get(t, "/"); !strings.Contains(page, `data-begin="/admin/activate/begin"`) {
 		t.Fatalf("member's dashboard after the grant: %s", page)
+	}
+}
+
+// contains reports whether any recorded audit message contains s.
+func (m *memEvents) contains(s string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.events {
+		if strings.Contains(e.Message, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// Passbolt behind the passkey (0006 §5.5): the unlock form has the OTP step,
+// hidden and disabled until the passkey gesture is done (ui.js); without
+// Passbolt it has none. A missing account key is told before any gesture –
+// to administrators with the command that adds it. The OTP of the form goes
+// with the passkey response to one activation.
+func TestPassboltUnlockStepInUI(t *testing.T) {
+	f := newFixtureUI()
+	member, admin := f.client(t, &fixMember), f.client(t, &fixAdmin)
+	card := func(c *fixtureClient) string {
+		_, page := c.get(t, path("/"))
+		i := strings.Index(page, `<section class="card access`)
+		if i < 0 {
+			t.Fatalf("no access card: %s", page)
+		}
+		page = page[i:]
+		return page[:strings.Index(page, "</section>")]
+	}
+
+	f.gate.set(fixtureState{Forward: "up", Locked: true})
+	c := card(member)
+	for _, want := range []string{`id="pk-unlock"`, `data-passkey-unlock`, `<div class="field" data-otp-step hidden>`, `name="otp"`, `autocomplete="one-time-code"`, `data-otp-step hidden disabled>`} {
+		if !strings.Contains(c, want) {
+			t.Errorf("Passbolt unlock form lacks %q", want)
+		}
+	}
+	if strings.Contains(c, "Unlocking is not possible yet") {
+		t.Error("account key reported missing")
+	}
+
+	f.gate.set(fixtureState{Forward: "up", Locked: true, Vault: "granted"})
+	if c := card(member); strings.Contains(c, "data-otp-step") || strings.Contains(c, `name="otp"`) || !strings.Contains(c, "data-passkey-unlock") {
+		t.Errorf("passkey-only unlock form: %s", c)
+	}
+
+	f.gate.set(fixtureState{Forward: "up", Locked: true, Vault: "passbolt-missing"})
+	if c := card(member); !strings.Contains(c, "Unlocking is not possible yet") || !strings.Contains(c, "An administrator has to add it") || strings.Contains(c, "passbolt-key") {
+		t.Errorf("member, account key missing: %s", c)
+	}
+	if c := card(admin); !strings.Contains(c, "Settings → Secrets") {
+		t.Errorf("administrator, account key missing: %s", c)
+	}
+
+	// the OTP travels with the passkey response: the fake rejects "000000"
+	f.gate.set(fixtureState{Forward: "up", Locked: true})
+	fixtureUnlock(t, f, member, "000000")
+	if _, page := member.get(t, path("/")); !strings.Contains(page, "wrong OTP") {
+		t.Error("the OTP of the form did not reach the activation")
+	}
+	fixtureUnlock(t, f, member, "123456")
+	if _, page := member.get(t, path("/")); !strings.Contains(page, "activated (") {
+		t.Error("activation with the OTP not confirmed")
 	}
 }

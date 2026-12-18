@@ -14,6 +14,7 @@ import (
 
 	"github.com/jetsoft-cz/agent-gate/internal/approval"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
+	"github.com/jetsoft-cz/agent-gate/internal/entra"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey"
 )
 
@@ -92,8 +93,11 @@ func scripts() template.HTML {
 // styles only from our own origin (the static files; no inline script or
 // style, no eval), images only from our own origin (the favicon; icons are
 // inline SVG elements), fetch only to ourselves, forms only to ourselves, no
-// framing, no <base>.
-const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+// framing, no <base>. form-action also names the Entra authority: "Add a
+// passkey" is a form POST answered by a redirect to the Entra sign-in, and
+// Chromium applies form-action to the redirects of a form submission; with
+// 'self' alone it drops that navigation silently and the button does nothing.
+const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self' " + entra.DefaultAuthorityBase + "; frame-ancestors 'none'; base-uri 'none'"
 
 // staticFile is a file served under /admin/static/.
 type staticFile struct {
@@ -177,6 +181,7 @@ var iconPaths = map[string]string{
 	"power":          `<path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/>`,
 	"file-text":      `<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>`,
 	"search":         `<circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/>`,
+	"radio":          `<circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/>`,
 }
 
 // icons holds the rendered SVG of every icon (built once from iconPaths).
@@ -247,6 +252,13 @@ var badgeTable = map[string]map[string]badgeView{
 	"change": {
 		"new":       {toneInfo, "plus", "new file"},
 		"overwrite": {toneWarning, "pencil", "overwrite"},
+		"create":    {toneInfo, "plus", "create"},
+		"update":    {toneWarning, "pencil", "update"},
+		"delete":    {toneDanger, "trash", "remove"},
+		"assign":    {toneInfo, "users", "assignment"},
+		"import":    {toneWarning, "file-text", "import"},
+		"reseal":    {toneDanger, "shield", "re-seal"},
+		"restore":   {toneWarning, "shield-check", "restore"},
 	},
 	"access": {
 		"inactive": {toneNeutral, "lock", "not active"},
@@ -295,6 +307,7 @@ var badgeTable = map[string]map[string]badgeView{
 		audit.TypeRWResult:          {toneNeutral, "play", audit.TypeRWResult},
 		audit.TypeLogin:             {toneNeutral, "log-in", audit.TypeLogin},
 		audit.TypeAssignment:        {toneInfo, "users", audit.TypeAssignment},
+		audit.TypePolicy:            {toneWarning, "settings", audit.TypePolicy},
 		audit.TypePasskeyRegistered: {toneInfo, "key", audit.TypePasskeyRegistered},
 		audit.TypePasskeyRemoved:    {toneNeutral, "key", audit.TypePasskeyRemoved},
 		audit.TypeVault:             {toneInfo, "lock", audit.TypeVault},
@@ -434,7 +447,7 @@ var funcs = template.FuncMap{
 	"path": path, "scripts": scripts, "assets": func() template.HTML { return assetTags }, "livescript": func() template.HTML { return liveScriptTag },
 	"evkey": eventKey,
 	"icon":  icon, "badge": badge, "badgeText": badgeText, "grant": grant, "alert": alert,
-	"ts": ts, "hm": hm, "clip": clip,
+	"ts": ts, "hm": hm, "clip": clip, "firstLine": firstLine,
 	"lt": func(v any) template.HTML { return localTime(v, false) }, "lthm": func(v any) template.HTML { return localTime(v, true) },
 }
 

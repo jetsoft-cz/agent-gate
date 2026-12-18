@@ -14,7 +14,7 @@ import (
 func TestUnlockChooseTargets(t *testing.T) {
 	e := setup(t)
 	b := e.signedIn(t, alice)
-	if r := b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}, "open": {"none"}}); r.StatusCode != http.StatusSeeOther {
+	if r := b.unlock(t, url.Values{"otp": {gatetest.OTP}, "open": {"none"}}); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("activate: %d", r.StatusCode)
 	}
 	_, page := b.get(t, "/")
@@ -45,7 +45,7 @@ func TestUnlockChooseTargets(t *testing.T) {
 	if r := b.post(t, "/target-access", url.Values{"target": {name}, "open": {"1"}}); r.StatusCode != http.StatusForbidden {
 		t.Errorf("without csrf: %d", r.StatusCode)
 	}
-	b.action(t, "/activate", url.Values{"otp": {gatetest.OTP}, "open": {"all"}})
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}, "open": {"all"}})
 	if st, _ := e.Gate.Status(principalOf(alice)); !st.Targets[0].Active {
 		t.Error("UNLOCK ALL left a target closed")
 	}

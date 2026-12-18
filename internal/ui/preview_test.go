@@ -71,7 +71,7 @@ func previewHandler(f *fixtureUI) http.Handler {
 		st.Locked = q.Get("locked") == "1"
 		st.Empty = q.Get("empty") == "1"
 		st.NoPending = q.Get("nopending") == "1"
-		st.Vault = q.Get("vault") // the gate's own secret store: granted | waiting | none | first | problem
+		st.Vault = q.Get("vault") // the gate's own secret store: "" (with Passbolt) | granted | waiting | none | first | problem | passbolt-missing
 		f.gate.set(st)
 		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: f.signIn(p), Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		http.Redirect(w, r, path("/"), http.StatusSeeOther)
@@ -192,6 +192,11 @@ func previewLinks() []previewLink {
 	for _, id := range fixtureRequestIDs {
 		l = append(l, previewLink{"Request " + id + " (after signing in)", path("/rw/" + id)})
 	}
+	l = append(l, previewLink{"Admin: Settings → Secrets (after signing in as admin)", path("/settings/secrets")},
+		previewLink{"Admin: add a secret", path("/settings/secrets/new?op=put")},
+		previewLink{"Admin: generate an SSH key", path("/settings/secrets/new?op=generate-ssh")},
+		previewLink{"Admin: a prepared change of a secret", path("/settings/secrets/change/" + fixSecretChangeID)},
+		previewLink{"Admin: Settings → Runners", path("/settings/runners")})
 	return append(l, previewLink{"A 404 page", path("/rw/0123456789abcdef01234567")})
 }
 

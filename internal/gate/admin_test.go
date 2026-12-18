@@ -304,7 +304,7 @@ func TestAssignmentTakesEffectImmediately(t *testing.T) {
 	if err := g.MayApprove(dave, r); code(err) != CodeNotFound {
 		t.Fatalf("may approve after revoke: %v", err)
 	}
-	if _, err := g.Approve(ctx, dave, r.ID, r.Hash); code(err) != CodeNotFound {
+	if _, err := approveT(t, g, ctx, dave, r.ID, r.Hash); code(err) != CodeNotFound {
 		t.Fatalf("approve after revoke: %v", err)
 	}
 	if got, _ := g.RWGet(dave, r.ID); got.State != approval.Pending {

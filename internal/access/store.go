@@ -128,6 +128,7 @@ type Store struct {
 	now       func() time.Time // tests replace it
 	lastCheck atomic.Int64     // UnixNano of the last throttled check
 	hook      atomic.Pointer[func(ReloadEvent)]
+	memory    atomic.Bool // NewMemory: no file, no reloads
 }
 
 // Open loads the assignments file at path. A missing file means no
@@ -236,6 +237,9 @@ func (s *Store) Refresh() error {
 // reload holds it, the check is skipped (that holder reads the file anyway).
 // The fast path is one atomic load and a clock read.
 func (s *Store) maybeRefresh() {
+	if s.memory.Load() {
+		return
+	}
 	now := s.now().UnixNano()
 	last := s.lastCheck.Load()
 	if now-last < int64(RefreshInterval) && now >= last {
@@ -253,6 +257,9 @@ func (s *Store) maybeRefresh() {
 
 // refreshLocked does the work of Refresh; s.mu is held.
 func (s *Store) refreshLocked() error {
+	if s.memory.Load() {
+		return nil
+	}
 	cur, err := s.statFile()
 	if err == nil && cur.equal(s.seen) {
 		if p := s.problem.Load(); p != nil {
@@ -423,6 +430,10 @@ func (s *Store) apply(role, target string, g Grant, expect *Grant) (Change, erro
 
 // write stores next in the file and publishes it; s.mu is held.
 func (s *Store) write(next *Assignments) error {
+	if s.memory.Load() {
+		s.cur.Store(next)
+		return nil
+	}
 	st, err := writeAtomic(s.path, next.Encode())
 	if err != nil {
 		return err
@@ -509,4 +520,41 @@ func writeAtomic(path string, data []byte) (_ stamp, err error) {
 		d.Close()
 	}
 	return stamp{exists: true, modTime: fi.ModTime(), size: fi.Size()}, nil
+}
+
+// NewMemory returns a store that keeps a (nil: none) in memory only: it
+// reads and writes no file and never reloads. The gate uses it since 0006:
+// assignments are policy, written and sealed by the gate together with the
+// rest of it, and taken from disk only where the seal is verified.
+func NewMemory(a *Assignments) *Store {
+	s := &Store{now: time.Now}
+	s.memory.Store(true)
+	if a == nil {
+		a = &Assignments{}
+	}
+	s.cur.Store(a)
+	return s
+}
+
+// Replace publishes a as the assignments in effect (a memory store only).
+func (s *Store) Replace(a *Assignments) {
+	if !s.memory.Load() {
+		panic("access: Replace on a file store")
+	}
+	if a == nil {
+		a = &Assignments{}
+	}
+	s.mu.Lock()
+	s.cur.Store(a)
+	s.mu.Unlock()
+}
+
+// Memory reports whether s is a memory store (NewMemory).
+func (s *Store) Memory() bool { return s.memory.Load() }
+
+// ValidateGrant checks that g of role on target may be stored: the checks of
+// SetGrant (a permission role, a configured target, rw only where the target
+// defines it, an rw filter that exists and applies to the target's kind).
+func ValidateGrant(targets Targets, filters Filters, role, target string, g Grant) error {
+	return validateSet(targets, filters, role, target, g)
 }

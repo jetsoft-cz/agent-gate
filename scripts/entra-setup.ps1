@@ -30,7 +30,7 @@
 #>
 [CmdletBinding()]
 param(
-    # Public base URL of the gate exactly as in [server] url: https://host[:port], no path, no trailing slash.
+    # Public base URL of the gate exactly as AGENT_GATE_URL: https://host[:port], no path, no trailing slash.
     # The MCP endpoint is <Url>/mcp (it becomes the identifier URI - the domain must be verified in the tenant),
     # the UI is <Url>/admin.
     [Parameter(Mandatory)] [string] $Url,
@@ -280,13 +280,12 @@ if ($AssignTo) {
 
 # ---- result -----------------------------------------------------------------------------------------------------
 Write-Host ''
-Write-Host 'Done. Configuration for agent-gate.toml:'
+Write-Host 'Done. Settings for the gate container (environment variables, docs/deploy.md section 3):'
 Write-Host ''
-Write-Host '[entra]'
-Write-Host "tenant_id      = `"$($account.tenantId)`""
-Write-Host "client_id      = `"$($gate.appId)`""
-Write-Host "mcp_scope      = `"$Scope`""
-Write-Host "mcp_client_ids = [`"$($client.appId)`"]"
+Write-Host "AGENT_GATE_URL=$Url"
+Write-Host "AGENT_GATE_ENTRA_TENANT_ID=$($account.tenantId)"
+Write-Host "AGENT_GATE_ENTRA_CLIENT_ID=$($gate.appId)"
+Write-Host "AGENT_GATE_MCP_CLIENT_IDS=$($client.appId)"
 Write-Host ''
 Write-Host "Client ID to enter in Claude (custom connector / Claude Code, callback port $ClaudeCodePort): $($client.appId)"
 Write-Host ''
@@ -294,5 +293,9 @@ Write-Host 'Still to do by hand:'
 if (-not $GrantAdminConsent) {
     Write-Host '  - If people see "Approval required" (AADSTS90095) when connecting Claude, an admin runs this script again with -GrantAdminConsent.'
 }
+Write-Host '  - Add the optional claim auth_time to the ID token of the gate registration (Token configuration): registering a passkey needs it.'
 Write-Host '  - Assign agent-gate-member (or -admin) and an agent-gate-scope-* role to each person; then map the scope roles to targets'
-Write-Host '    with: agent-gate assignments set agent-gate-scope-<name> <target> ro|rw'
+Write-Host '    in the gate, on Settings > Permissions.'
+if ($Scope -ne 'mcp') {
+    Write-Host "  - The scope is not the default 'mcp': it has no environment variable. Put mcp_scope = `"$Scope`" under [entra] in a bootstrap file (AGENT_GATE_CONFIG)."
+}

@@ -1,0 +1,10 @@
+.git
+.claude
+.github
+*.exe
+docs
+poc
+scripts
+**/*_test.go
+Dockerfile
+.dockerignore

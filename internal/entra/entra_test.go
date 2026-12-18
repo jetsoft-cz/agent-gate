@@ -526,6 +526,18 @@ func TestExchange(t *testing.T) {
 		})
 	}
 
+	// Entra with max_age=0 issues an ID token whose exp equals its iat.
+	t.Run("just expired is accepted", func(t *testing.T) {
+		f.idToken = func() string {
+			cl := f.idClaims(nonce)
+			cl["exp"] = time.Now().Add(-2 * time.Second).Unix()
+			return f.sign(t, cl)
+		}
+		if _, err := a.Exchange(context.Background(), "good-code", nonce, "pkce-verifier"); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("no id_token", func(t *testing.T) {
 		f.idToken = func() string { return "" }
 		if _, err := a.Exchange(context.Background(), "good-code", nonce, "pkce-verifier"); !errors.Is(err, ErrInvalidToken) {

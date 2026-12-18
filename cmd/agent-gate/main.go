@@ -2,114 +2,103 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
-	"flag"
 	"fmt"
+	"log"
 	"os"
-	"strings"
-	"time"
 
 	"golang.org/x/term"
 
 	"github.com/jetsoft-cz/agent-gate/internal/config"
-	"github.com/jetsoft-cz/agent-gate/internal/vault"
 )
+
+// version is set by the release build (-ldflags "-X main.version=v1.2.3").
+var version = "dev"
+
+// releaseVersion is the version for the runner's hello: empty for a build
+// that has none (the runner then reports what the build information says).
+func releaseVersion() string {
+	if version == "dev" {
+		return ""
+	}
+	return version
+}
 
 const defaultConfig = "/etc/agent-gate/agent-gate.toml"
 
+// configDefault is the default of --config: AGENT_GATE_CONFIG, else the
+// standard path.
+func configDefault() string {
+	if p := os.Getenv(config.EnvConfig); p != "" {
+		return p
+	}
+	return defaultConfig
+}
+
 const usage = `usage:
-  agent-gate serve [--config /etc/agent-gate/agent-gate.toml]
+  agent-gate serve [--config /etc/agent-gate/agent-gate.toml]   (default: $AGENT_GATE_CONFIG)
       serve MCP at <url>/mcp (Entra access tokens) and the UI at <url>/admin (Entra sign-in)
-      on one address;
-      needs CREDENTIALS_DIRECTORY (systemd) with the sealed Passbolt key, or with
-      [vault] backend = "local" the sealed gate key
+      on one address. The bootstrap (URL, Entra, listen, directories) comes from the file,
+      if there is one, and the environment (AGENT_GATE_*); the policy – targets, allowlists,
+      rw filters, sources, settings, assignments – is kept sealed in <state_dir> and changed
+      only on the settings page, with an administrator's passkey
 
   agent-gate check-config <file>
-      validate a configuration file
+      validate a policy to import (a complete agent-gate.toml or an export of the settings
+      page): what the import would take, and what it ignores
 
-  agent-gate assignments [--config <file>] list
-  agent-gate assignments [--config <file>] set agent-gate-scope-<name> <target> ro|rw [--filter <rw-filter>]
-  agent-gate assignments [--config <file>] remove agent-gate-scope-<name> <target>
-      inspect / seed <state_dir>/assignments.json (permission role → target;
-      a permission role is an Entra app role agent-gate-scope-<name>);
-      run as the service user; a running gate applies changes within 30 s
-      (bootstrap and scripting – day-to-day editing is in the admin UI)
+  agent-gate runner [--config /etc/agent-gate/runner.toml]
+      run a runner (0006 §7): keep outbound connections to the gate and open TCP
+      connections to the destinations listed in the file when the gate asks; it listens
+      on nothing (docs/runner.md)
 
-  agent-gate enroll --url <passbolt-url> --key <private-key.asc> | \
-      systemd-creds encrypt --with-key=tpm2 --name=<cred> - /etc/credstore.encrypted/<cred>
-      verify the gate's Passbolt account (asks for the key passphrase and an OTP) and
-      write the sealed-key JSON to stdout – only into a pipe, never a terminal
+  agent-gate runner status [--config /etc/agent-gate/runner.toml]
+      the state of the runner of that file (exit 0 connected, 1 otherwise, 3 not running)
 
-  agent-gate secrets …
-      the gate's own secret store ([vault] backend = "local", no Passbolt): gate key,
-      init, add / seal / import / remove / list, grant, revoke – "agent-gate secrets" lists them
+  agent-gate recover <secrets.json> <oid>
+      offline, on a copy of secrets.json: give the store to a person's enrolled passkeys
+      with the recovery key (asked for) – when no passkey that unlocks is left
+
+  agent-gate service install|uninstall|start|stop|status --mode gate|runner [--name n] [--config file]
+                [--data dir] [--account a] [--env KEY=VALUE]... [--env-file f] [--no-start]
+      run the gate (serve) or a runner as a service of this machine: a Windows service or a
+      systemd unit; needs an elevated prompt or root (docs/deploy.md §4.4, docs/runner.md §6)
+
+  agent-gate version
+
+ Secrets are entered on the settings page (Settings → Secrets), with an administrator's
+ passkey; there is no command for them.
 `
 
 func main() {
 	if len(os.Args) < 2 {
 		fail(2, usage)
 	}
+	maybeRunAsWindowsService()
 	switch os.Args[1] {
+	case "version", "--version":
+		fmt.Println("agent-gate", version)
+	case "service":
+		serviceCmd(os.Args[2:])
 	case "check-config":
 		if len(os.Args) != 3 {
 			fail(2, usage)
 		}
-		c, err := config.Load(os.Args[2])
-		if err != nil {
-			fail(1, err.Error())
-		}
-		fmt.Printf("ok: %d targets, %d allowlists\n", len(c.Targets), len(c.Allowlists))
+		checkConfig(os.Args[2])
 	case "assignments":
-		assignmentsCmd(os.Args[2:])
+		fail(2, "agent-gate assignments is no longer used: assignments are part of the policy – change them on the settings page (with your passkey), or import a policy with an [assignments] section")
 	case "enroll":
-		enroll(os.Args[2:])
+		fail(2, "agent-gate enroll is no longer used: nothing is sealed – the Passbolt account key is a record of the gate's secret store, entered on the settings page (Settings → Secrets)")
 	case "secrets":
-		secretsCmd(os.Args[2:])
+		fail(2, "agent-gate secrets is no longer used: secrets are entered, generated and removed on the settings page (Settings → Secrets), confirmed with an administrator's passkey; people are granted and removed on the passkeys page")
+	case "recover":
+		recoverCmd(os.Args[2:])
 	case "serve":
 		serve(os.Args[2:])
+	case "runner":
+		runnerCmd(os.Args[2:])
 	default:
 		fail(2, usage)
 	}
-}
-
-func enroll(args []string) {
-	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
-	url := fs.String("url", "", "Passbolt URL")
-	keyFile := fs.String("key", "", "armored private key of the gate's Passbolt account")
-	fs.Parse(args)
-	if *url == "" || *keyFile == "" {
-		fail(2, usage)
-	}
-	if term.IsTerminal(int(os.Stdout.Fd())) {
-		fail(1, "refusing to print the sealed key to a terminal – pipe it into systemd-creds encrypt")
-	}
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		fail(1, "enroll needs an interactive terminal on stdin")
-	}
-	key, err := os.ReadFile(*keyFile)
-	if err != nil {
-		fail(1, err.Error())
-	}
-	defer vault.Wipe(key)
-
-	pass := prompt("Key passphrase: ")
-	defer vault.Wipe(pass)
-	otp := prompt("OTP: ")
-
-	sk := &vault.SealedKey{PrivateKey: string(key), Passphrase: string(pass)}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	user, err := vault.Verify(ctx, *url, sk, strings.TrimSpace(string(otp)))
-	if err != nil {
-		fail(1, "verification failed: "+err.Error())
-	}
-	fmt.Fprintf(os.Stderr, "ok: logged in to Passbolt as %s\n", user)
-
-	if err := json.NewEncoder(os.Stdout).Encode(sk); err != nil {
-		fail(1, err.Error())
-	}
-	fmt.Fprintf(os.Stderr, "now delete the key file: shred -u %s\n", *keyFile)
 }
 
 func prompt(label string) []byte {
@@ -122,7 +111,49 @@ func prompt(label string) []byte {
 	return b
 }
 
+// fatalHook, when set (a Windows service has no console), also receives
+// every message that ends the process.
+var fatalHook func(msg string)
+
 func fail(code int, msg string) {
 	fmt.Fprintln(os.Stderr, msg)
+	if fatalHook != nil {
+		fatalHook(msg)
+	}
 	os.Exit(code)
+}
+
+// die ends the process with err (what log.Fatal did, but visible to the
+// service manager's log as well).
+func die(err error) {
+	log.Print(err)
+	if fatalHook != nil {
+		fatalHook(err.Error())
+	}
+	os.Exit(1)
+}
+
+// checkConfig validates a policy document offline, as an import would read
+// it, and says what it holds and what an import ignores.
+func checkConfig(path string) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		fail(1, err.Error())
+	}
+	c, notes, err := config.ParseImport(b)
+	if err != nil {
+		fail(1, path+": "+err.Error())
+	}
+	for _, n := range notes {
+		fmt.Printf("note: %s\n", n)
+	}
+	fmt.Printf("ok: %d targets, %d allowlists, %d rw filters, %d sources", len(c.Targets), len(c.Allowlists), len(c.RWFilters), len(c.Sources))
+	if c.HasAssignments() {
+		n := 0
+		for _, m := range c.Assignments {
+			n += len(m)
+		}
+		fmt.Printf(", %d assignments", n)
+	}
+	fmt.Println()
 }

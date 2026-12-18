@@ -102,7 +102,7 @@ func TestSignInDeniedEverywhere(t *testing.T) {
 		if _, err := g.RWGet(p, r.ID); code(err) != CodeForbidden {
 			t.Errorf("%q rw get: %v", p.Name, err)
 		}
-		if _, err := g.Approve(ctx, p, r.ID, r.Hash); code(err) != CodeForbidden {
+		if _, err := approveT(t, g, ctx, p, r.ID, r.Hash); code(err) != CodeForbidden {
 			t.Errorf("%q approve: %v", p.Name, err)
 		}
 		if err := g.Reject(ctx, p, r.ID, ""); code(err) != CodeForbidden {
@@ -198,11 +198,11 @@ func TestPerTargetExpiry(t *testing.T) {
 	}
 	// approving a write on the closed target is refused, while api still approves
 	r, _ := g.RWRequest(ctx, alice, "short", []approval.Step{httpStep("POST", "/x", "")}, "r")
-	if _, err := g.Approve(ctx, alice, r.ID, r.Hash); code(err) != CodeLocked {
+	if _, err := approveT(t, g, ctx, alice, r.ID, r.Hash); code(err) != CodeLocked {
 		t.Fatalf("approve on expired target: %v", err)
 	}
 	r2, _ := g.RWRequest(ctx, alice, "api", []approval.Step{httpStep("POST", "/x", "")}, "r")
-	done, err := g.Approve(ctx, alice, r2.ID, r2.Hash)
+	done, err := approveT(t, g, ctx, alice, r2.ID, r2.Hash)
 	if err != nil {
 		t.Fatalf("approve on open target: %v", err)
 	}
@@ -237,7 +237,8 @@ func TestListTargetsVisibility(t *testing.T) {
 	}
 }
 
-// Nobody without targets activates (no secrets loaded for nothing).
+// Nobody without targets activates (no secrets loaded for nothing) – except
+// an administrator on a gate with a stored policy (TestPolicyItemsEachKind).
 func TestActivateWithoutTargets(t *testing.T) {
 	e := newEnv(t, "http://127.0.0.1:1")
 	for _, p := range []access.Principal{mallory, admin} {
@@ -271,7 +272,7 @@ func TestRequestBelongsToRequester(t *testing.T) {
 		if _, err := g.RWGet(p, r.ID); code(err) != CodeNotFound {
 			t.Errorf("%s get: %v", p.Name, err)
 		}
-		if _, err := g.Approve(ctx, p, r.ID, r.Hash); code(err) != CodeNotFound {
+		if _, err := approveT(t, g, ctx, p, r.ID, r.Hash); code(err) != CodeNotFound {
 			t.Errorf("%s approve: %v", p.Name, err)
 		}
 		if err := g.Reject(ctx, p, r.ID, "x"); code(err) != CodeNotFound {
@@ -291,7 +292,7 @@ func TestRequestBelongsToRequester(t *testing.T) {
 	if all, err := g.RWListAll(admin); err != nil || len(all) != 1 {
 		t.Fatalf("admin list all: %v", err)
 	}
-	if _, err := g.Approve(ctx, admin, r.ID, r.Hash); code(err) != CodeForbidden {
+	if _, err := approveT(t, g, ctx, admin, r.ID, r.Hash); code(err) != CodeForbidden {
 		t.Fatalf("admin approve: %v", err)
 	}
 	if got, _ := g.RWGet(alice, r.ID); got.State != approval.Pending || len(hits()) != 0 {
@@ -319,19 +320,19 @@ func TestRolesRemovedBeforeApproval(t *testing.T) {
 	// 1. alice signs in again without the permission role: the request is
 	//    still hers, but the target is gone for her
 	noRole := access.Principal{OID: alice.OID, Name: alice.Name, Roles: []string{access.RoleMember}}
-	if _, err := g.Approve(ctx, noRole, r.ID, r.Hash); code(err) != CodeNotFound {
+	if _, err := approveT(t, g, ctx, noRole, r.ID, r.Hash); code(err) != CodeNotFound {
 		t.Fatalf("approve without role: %v", err)
 	}
 	// 2. alice now only reads (role changed to viewer)
 	viewer := access.Principal{OID: alice.OID, Name: alice.Name, Roles: []string{access.RoleMember, "agent-gate-scope-viewer"}}
-	if _, err := g.Approve(ctx, viewer, r.ID, r.Hash); code(err) != CodeForbidden {
+	if _, err := approveT(t, g, ctx, viewer, r.ID, r.Hash); code(err) != CodeForbidden {
 		t.Fatalf("approve with ro only: %v", err)
 	}
 	// 3. the assignment itself is removed
 	if _, err := e.store.Remove("agent-gate-scope-ops", "api"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g.Approve(ctx, alice, r.ID, r.Hash); code(err) != CodeNotFound {
+	if _, err := approveT(t, g, ctx, alice, r.ID, r.Hash); code(err) != CodeNotFound {
 		t.Fatalf("approve after assignment removed: %v", err)
 	}
 	if got, _ := g.RWGet(alice, r.ID); got.State != approval.Pending || len(hits()) != 0 {

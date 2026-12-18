@@ -217,7 +217,7 @@ func TestMintedROAndRWUseDifferentMinters(t *testing.T) {
 			t.Fatalf("rw token minted before approval: %v %v", e.Entra.Clients(), e.GitHub.Requested())
 		}
 		hitsBefore := len(e.Target.Hits())
-		done, err := e.Gate.Approve(ctx, mAlice, r.ID, r.Hash)
+		done, err := gatetest.Approve(t, e.Gate, ctx, mAlice, r.ID, r.Hash)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -467,7 +467,7 @@ func TestMintedKeyAndCertificate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		done, err := e.Gate.Approve(context.Background(), mAlice, r.ID, r.Hash)
+		done, err := gatetest.Approve(t, e.Gate, context.Background(), mAlice, r.ID, r.Hash)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -510,7 +510,7 @@ func TestMinted401DropsToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done, err := e.Gate.Approve(context.Background(), mAlice, r.ID, r.Hash)
+	done, err := gatetest.Approve(t, e.Gate, context.Background(), mAlice, r.ID, r.Hash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -537,7 +537,7 @@ func TestMintedTokenInRequestRefused(t *testing.T) {
 	if err := e.Gate.MayApprove(mAlice, own); errCode(err) != gate.CodeDenied || !strings.Contains(err.Error(), "stored credential") {
 		t.Fatalf("MayApprove: %v", err)
 	}
-	if _, err := e.Gate.Approve(ctx, mAlice, own.ID, own.Hash); errCode(err) != gate.CodeDenied {
+	if _, err := gatetest.Approve(t, e.Gate, ctx, mAlice, own.ID, own.Hash); errCode(err) != gate.CodeDenied {
 		t.Fatalf("Approve: %v", err)
 	}
 	// another target's token does not block (the check is per target)

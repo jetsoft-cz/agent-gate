@@ -70,6 +70,7 @@ func buildMinters(cfg *config.Config, hc *http.Client) (map[string]mint.Minter, 
 // trusting a fake token provider). There is deliberately no config knob for
 // it. Call it before the gate is used.
 func (g *Gate) SetMintHTTPClient(hc *http.Client) error {
+	g.mintHC = hc
 	m, err := buildMinters(g.conf(), hc)
 	if err != nil {
 		return err

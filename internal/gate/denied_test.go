@@ -37,18 +37,18 @@ func TestDenialsAudited(t *testing.T) {
 	}
 	r := submit()
 
-	g.Approve(ctx, alice, r.ID, r.Hash) // not activated
+	approveT(t, g, ctx, alice, r.ID, r.Hash) // not activated
 	activate(t, g, alice)
 	activate(t, g, bob)
-	g.Approve(ctx, bob, r.ID, r.Hash)
-	g.Approve(ctx, admin, r.ID, r.Hash)
-	g.Approve(ctx, alice, r.ID, strings.Repeat("0", 64))
-	done, err := g.Approve(ctx, alice, r.ID, r.Hash)
+	approveT(t, g, ctx, bob, r.ID, r.Hash)
+	approveT(t, g, ctx, admin, r.ID, r.Hash)
+	approveT(t, g, ctx, alice, r.ID, strings.Repeat("0", 64))
+	done, err := approveT(t, g, ctx, alice, r.ID, r.Hash)
 	if err != nil {
 		t.Fatal(err)
 	}
 	<-done
-	g.Approve(ctx, alice, r.ID, r.Hash) // a second time
+	approveT(t, g, ctx, alice, r.ID, r.Hash) // a second time
 	g.Reject(ctx, bob, r.ID, "")
 	g.Reject(ctx, alice, r.ID, "")
 	g.RWStatus(ctx, bob, r.ID, 0)
@@ -96,7 +96,7 @@ func TestDenialsAudited(t *testing.T) {
 	g.Queue.TTL = time.Millisecond
 	x := submit()
 	time.Sleep(5 * time.Millisecond)
-	if _, err := g.Approve(ctx, alice, x.ID, x.Hash); code(err) != CodeNotPending {
+	if _, err := approveT(t, g, ctx, alice, x.ID, x.Hash); code(err) != CodeNotPending {
 		t.Fatalf("approve expired: %v", err)
 	}
 	if ev := mem.denial(alice, "approve", CodeNotPending); ev == nil {

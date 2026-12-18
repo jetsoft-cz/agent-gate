@@ -105,7 +105,7 @@ func renderAllPages(t *testing.T) []renderedPage {
 		}{{"member", member}, {"admin", admin}} {
 			pages := []struct{ name, p string }{{"dashboard", "/"}, {"passkeys", "/passkeys"}}
 			if c.who == "admin" {
-				pages = append(pages, struct{ name, p string }{"settings", "/settings"})
+				pages = append(pages, struct{ name, p string }{"settings", "/settings"}, struct{ name, p string }{"secrets", "/settings/secrets"}, struct{ name, p string }{"runners", "/settings/runners"})
 			}
 			for _, pg := range pages {
 				r, b := c.cl.get(t, path(pg.p))
@@ -142,11 +142,37 @@ func renderAllPages(t *testing.T) []renderedPage {
 	admin.post(t, path("/view-all"), url.Values{"csrf": {sessionCSRF(f, admin)}, "all": {"0"}})
 
 	// a flash after an action, and the conflict page of the editor
-	r, _ = member.post(t, path("/activate"), url.Values{"csrf": {sessionCSRF(f, member)}, "otp": {"000000"}})
+	r = fixtureUnlock(t, f, member, "000000")
 	r, b = member.get(t, path("/"))
 	add("dashboard-flash-member", "member", r, b)
 	r, b = admin.post(t, path("/assignments/set"), url.Values{"csrf": {sessionCSRF(f, admin)}, "role": {"agent-gate-scope-ops"}, "target": {"api"}, "right": {"ro"}, "expect": {"rw"}})
 	add("settings-conflict-admin", "admin", r, b)
+	// the policy pages (0006): editors, import, a prepared change, the seal
+	for _, pg := range []struct{ name, p string }{
+		{"settings-edit-target-admin", "/settings/edit?kind=targets&name=api"},
+		{"settings-edit-new-admin", "/settings/edit?kind=allowlists"},
+		{"settings-edit-settings-admin", "/settings/edit?kind=settings"},
+		{"settings-import-admin", "/settings/import"},
+		{"settings-change-admin", "/settings/change/" + fixChangeID},
+		{"settings-seal-admin", "/settings/seal"},
+		// the secrets (0006 step 5)
+		{"settings-secrets-admin", "/settings/secrets"},
+		{"settings-secret-put-admin", "/settings/secrets/new?op=put"},
+		{"settings-secret-replace-admin", "/settings/secrets/new?op=put&name=token:api"},
+		{"settings-secret-ssh-admin", "/settings/secrets/new?op=generate-ssh"},
+		{"settings-secret-cert-admin", "/settings/secrets/new?op=generate-cert"},
+		{"settings-secret-passbolt-admin", "/settings/secrets/new?op=passbolt-key"},
+		{"settings-secret-change-admin", "/settings/secrets/change/" + fixSecretChangeID},
+	} {
+		r, b = admin.get(t, path(pg.p))
+		add(pg.name, "admin", r, b)
+	}
+	f.gate.set(fixtureState{Forward: "up", Seal: "mismatch"})
+	r, b = admin.get(t, path("/settings"))
+	add("settings-mismatch-admin", "admin", r, b)
+	r, b = admin.get(t, path("/settings/seal"))
+	add("settings-seal-mismatch-admin", "admin", r, b)
+	f.gate.set(fixtureState{Forward: "up"})
 
 	// error and message pages
 	r, b = member.get(t, path("/settings"))
@@ -188,7 +214,7 @@ func sessionCSRF(f *fixtureUI, c *fixtureClient) string {
 func TestCSPExact(t *testing.T) {
 	f := newFixtureUI()
 	c := f.client(t, &fixMember)
-	want := "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+	want := "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self' https://login.microsoftonline.com; frame-ancestors 'none'; base-uri 'none'"
 	for _, p := range []string{"/", "/passkeys", "/rw/" + idPrefixed, "/settings", "/static/nope.css"} {
 		resp, _ := c.get(t, path(p))
 		if got := resp.Header.Get("Content-Security-Policy"); got != want {

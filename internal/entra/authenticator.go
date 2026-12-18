@@ -54,9 +54,18 @@ func NewAuthenticator(ctx context.Context, cfg Config, redirectURL string, opts 
 		verifier: p.provider.Verifier(&oidc.Config{
 			ClientID:             p.cfg.ClientID,
 			SupportedSigningAlgs: signingAlgs,
+			// The lifetime is checked in Exchange, with idTokenLeeway.
+			SkipExpiryCheck: true,
 		}),
 	}, nil
 }
+
+// idTokenLeeway is how long past its exp an ID token from the code exchange
+// is still accepted. With max_age=0 (FreshLogin) Entra issues an ID token
+// whose exp equals its iat, so a strict check refuses every step-up; the
+// token comes straight from the token endpoint over TLS, in answer to our
+// own code and PKCE verifier, so a short tolerance gives nothing away.
+const idTokenLeeway = 30 * time.Second
 
 // AuthOption modifies an authorization request (AuthCodeURL).
 type AuthOption struct{ freshLogin bool }
@@ -113,6 +122,9 @@ func (a *Authenticator) Exchange(ctx context.Context, code, nonce, verifier stri
 	idt, err := a.verifier.Verify(ctx, raw)
 	if err != nil {
 		return Principal{}, fmt.Errorf("%w: id_token: %v", ErrInvalidToken, err)
+	}
+	if time.Now().After(idt.Expiry.Add(idTokenLeeway)) {
+		return Principal{}, fmt.Errorf("%w: id_token: expired at %s", ErrInvalidToken, idt.Expiry.UTC().Format(time.RFC3339))
 	}
 	if subtle.ConstantTimeCompare([]byte(idt.Nonce), []byte(nonce)) != 1 {
 		return Principal{}, fmt.Errorf("%w: id_token nonce mismatch", ErrNotAcceptable)

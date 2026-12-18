@@ -15,18 +15,39 @@ import (
 )
 
 // lvEnv is a gate that keeps its secrets in its own store: nobody is
-// activated, the store holds token:api and nobody is enrolled.
+// activated, the store holds token:api and was created by root (an
+// administrator) with the passkey rootKey; nobody else is enrolled.
 type lvEnv struct {
 	*pkEnv
 	store    *local.Store
 	recovery []byte
+	rootKey  *passkeytest.Authenticator
 }
 
-func newLocalVaultEnv(t *testing.T) *lvEnv { return newLocalVaultEnvWith(t, false) }
+// root is the administrator whose enrolment created the store of lvEnv.
+var root = access.Principal{OID: "oid-root", Name: "Root", Roles: []string{access.RoleAdmin, "agent-gate-scope-ops"}}
 
-// newLocalVaultEnvWith: first = the store offers the first access (it was
-// created for this gate's key), as on a gate set up by the book.
-func newLocalVaultEnvWith(t *testing.T, first bool) *lvEnv {
+func newLocalVaultEnv(t *testing.T) *lvEnv {
+	t.Helper()
+	e := newEmptyLocalVaultEnv(t)
+	e.rootKey = passkeytest.New(t, true)
+	e.register(t, root, e.rootKey, "root")
+	ctx := context.Background()
+	res, err := e.g.FinishVaultEnroll(ctx, root, vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultEnroll(ctx, root) }))
+	if err != nil || !res.Created {
+		t.Fatalf("creating the store: %+v %v", res, err)
+	}
+	if e.recovery, err = local.ParseRecoveryKey(res.RecoveryKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.Put(local.Entry{Name: "token:api", Secret: []byte("SECRET-TOKEN"), URI: e.g.conf().Targets["api"].BaseURL, Description: config.ReadOnlyMarker}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// newEmptyLocalVaultEnv is lvEnv before the store exists.
+func newEmptyLocalVaultEnv(t *testing.T) *lvEnv {
 	t.Helper()
 	srv, hits := recorder(t, func(string) int { return 200 })
 	e := newEnv(t, srv.URL)
@@ -35,29 +56,9 @@ func newLocalVaultEnvWith(t *testing.T, first bool) *lvEnv {
 	e.g.SetClock(e.clock.now)
 	rec := &memAudit{}
 	e.g.Audit = rec
-	gateKey := local.NewGateKey()
-	var gatePub []byte
-	if first {
-		gatePub, _ = local.GatePublicKey(gateKey)
-	}
-	recovery, err := local.Init(dir, nil, gatePub, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
 	store := local.Open(dir)
-	info, err := store.Info()
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := local.Seal(info.StoreKey, []local.Plain{{Name: "token:api", Secret: []byte("SECRET-TOKEN")}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := store.Import(b, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	e.g.SetLocalVault(store, gateKey)
-	return &lvEnv{pkEnv: &pkEnv{env: e, dir: dir, rec: rec, hits: hits}, store: store, recovery: recovery}
+	e.g.SetLocalVault(store)
+	return &lvEnv{pkEnv: &pkEnv{env: e, dir: dir, rec: rec, hits: hits}, store: store}
 }
 
 // proof runs a vault ceremony begun by begin with the authenticator a.
@@ -83,7 +84,7 @@ func (e *lvEnv) unlock(t *testing.T, p access.Principal, a *passkeytest.Authenti
 	t.Helper()
 	ctx := context.Background()
 	proof := vaultProof(t, p, a, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, p) })
-	return e.g.ActivateWithPasskey(ctx, p, proof, 0, OpenAll)
+	return e.g.ActivateWithPasskey(ctx, p, proof, "", 0, OpenAll)
 }
 
 func (e *lvEnv) active(t *testing.T, p access.Principal) bool {
@@ -98,11 +99,11 @@ func (e *lvEnv) active(t *testing.T, p access.Principal) bool {
 func TestLocalVaultLifecycle(t *testing.T) {
 	e := newLocalVaultEnv(t)
 	ctx := context.Background()
-	if e.g.VaultBackend() != config.VaultLocal {
-		t.Fatalf("backend = %q", e.g.VaultBackend())
+	if va := e.g.VaultAccess(alice); !va.Local || va.Passbolt {
+		t.Fatalf("vault access %+v", va)
 	}
 
-	// No OTP on this gate.
+	// No activation without a passkey: the OTP-only test seam is refused.
 	if _, err := e.g.Activate(ctx, alice, goodOTP, 0); code(err) != CodeBadRequest {
 		t.Fatalf("OTP activation: %v", err)
 	}
@@ -128,11 +129,11 @@ func TestLocalVaultLifecycle(t *testing.T) {
 	}
 	// A second enrolment of the same passkey changes nothing.
 	proof := vaultProof(t, alice, a, func() ([]byte, []byte, error) { return e.g.BeginVaultEnroll(ctx, alice) })
-	if res, err := e.g.FinishVaultEnroll(ctx, alice, proof); err != nil || !res.Already || res.First {
+	if res, err := e.g.FinishVaultEnroll(ctx, alice, proof); err != nil || !res.Already || res.Created {
 		t.Fatalf("second enrolment: %+v err=%v", res, err)
 	}
 
-	// This store was created without a first access: the recovery key grants.
+	// The recovery key grants (as agent-gate recover does offline).
 	if n, err := e.store.GrantWithRecovery(e.recovery, alice.OID, time.Now()); err != nil || n != 1 {
 		t.Fatalf("recovery grant: %d %v", n, err)
 	}
@@ -179,41 +180,41 @@ func TestLocalVaultRefusals(t *testing.T) {
 
 	// One use per ceremony.
 	proof := vaultProof(t, alice, a, begin)
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, 0, OpenAll); err != nil {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.g.Lock(ctx, alice); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, 0, OpenAll); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll); code(err) != CodePasskeyFailed {
 		t.Fatalf("reused ceremony: %v", err)
 	}
 
 	// A valid assertion with the wrong key material opens nothing.
 	proof = vaultProof(t, alice, a, begin)
 	proof.PRF = other.PRF(t, mustOptions(t, begin))
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, 0, OpenAll); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll); code(err) != CodePasskeyFailed {
 		t.Fatalf("wrong PRF output: %v", err)
 	}
 	// No key material at all.
 	proof = vaultProof(t, alice, a, begin)
 	proof.PRF = ""
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, 0, OpenAll); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll); code(err) != CodePasskeyFailed {
 		t.Fatalf("no PRF output: %v", err)
 	}
 	// Somebody else's ceremony.
 	proof = vaultProof(t, alice, a, begin)
-	if _, err := e.g.ActivateWithPasskey(ctx, erin, proof, 0, OpenAll); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, erin, proof, "", 0, OpenAll); code(err) != CodePasskeyFailed {
 		t.Fatalf("another person's ceremony: %v", err)
 	}
 	// A ceremony of another purpose: an enrolment is not an unlock …
 	proof = vaultProof(t, alice, a, func() ([]byte, []byte, error) { return e.g.BeginVaultEnroll(ctx, alice) })
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, 0, OpenAll); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll); code(err) != CodePasskeyFailed {
 		t.Fatalf("enrolment ceremony as unlock: %v", err)
 	}
 	// … and an approval ceremony is not one either (nor the other way round).
 	ap := e.proofFor(t, alice, vaultBinding(vaultUnlock, ""), a)
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, &VaultProof{Pending: ap.Pending, Response: ap.Response, PRF: a.PRF(t, mustOptions(t, begin))}, 0, OpenAll); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, &VaultProof{Pending: ap.Pending, Response: ap.Response, PRF: a.PRF(t, mustOptions(t, begin))}, "", 0, OpenAll); code(err) != CodePasskeyFailed {
 		t.Fatalf("approval ceremony as unlock: %v", err)
 	}
 	svc, err := e.g.passkeyService()
@@ -228,13 +229,8 @@ func TestLocalVaultRefusals(t *testing.T) {
 		t.Fatal("alice was activated by a refused ceremony")
 	}
 
-	// Another gate key (the file moved to another VM): the entry does not open.
-	e.g.SetLocalVault(e.store, local.NewGateKey())
-	if _, err := e.unlock(t, alice, a); code(err) != CodePasskeyFailed {
-		t.Fatalf("another gate key: %v", err)
-	}
 	for _, ev := range e.rec.all() {
-		for _, secret := range []string{a.PRF(t, mustOptions(t, begin)), "SECRET-TOKEN"} {
+		for _, secret := range []string{a.PRF(t, mustOptions(t, begin)), "SECRET-TOKEN", local.FormatRecoveryKey(e.recovery)} {
 			if strings.Contains(ev.Message, secret) {
 				t.Fatalf("key material in the audit log: %s", ev.Message)
 			}
@@ -308,21 +304,39 @@ func TestLocalVaultGrantAndRemove(t *testing.T) {
 		t.Fatalf("self-grant: %d %v", n, err)
 	}
 	people, err := e.g.VaultPeople(boss)
-	if err != nil || len(people) != 2 {
+	if err != nil || len(people) != 3 {
 		t.Fatalf("people: %+v %v", people, err)
 	}
 
 	// Removing a passkey drops its enrolment; removing the person locks them.
-	if err := e.g.RemovePasskey(ctx, erin, passkeytest.B64(ae2.CredID)); err != nil {
+	// it holds the store: without the gesture refused, with it removed
+	if err := e.g.RemovePasskey(ctx, erin, passkeytest.B64(ae2.CredID), nil); code(err) != CodePasskeyRequired {
+		t.Fatalf("removing a passkey that holds the store without a gesture: %v", err)
+	}
+	if err := e.g.RemovePasskey(ctx, erin, passkeytest.B64(ae2.CredID), gesture(t, erin, ae2, func() ([]byte, []byte, error) {
+		return e.g.BeginRemovePasskey(ctx, erin, passkeytest.B64(ae2.CredID))
+	})); err != nil {
 		t.Fatal(err)
 	}
 	if va := e.g.VaultAccess(erin); len(va.Passkeys) != 1 || !va.CanUnlock {
 		t.Fatalf("after removing one passkey: %+v", va)
 	}
-	if _, err := e.g.RemoveVaultPerson(ctx, erin, erin.OID); code(err) != CodeForbidden {
+	if _, err := e.g.RemoveVaultPerson(ctx, erin, erin.OID, false, nil); code(err) != CodeForbidden {
 		t.Fatalf("member removing a person: %v", err)
 	}
-	if n, err := e.g.RemoveVaultPerson(ctx, boss, erin.OID); err != nil || n != 1 {
+	// a signed-in session alone (an agent in the administrator's browser)
+	// cannot take the store from anybody
+	if _, err := e.g.RemoveVaultPerson(ctx, boss, erin.OID, false, nil); code(err) != CodePasskeyRequired {
+		t.Fatalf("remove person without a gesture: %v", err)
+	}
+	// a gesture for another person does not remove this one
+	other := gesture(t, boss, ab, func() ([]byte, []byte, error) { return e.g.BeginRemoveVaultPerson(ctx, boss, alice.OID, false) })
+	if _, err := e.g.RemoveVaultPerson(ctx, boss, erin.OID, false, other); code(err) != CodePasskeyFailed {
+		t.Fatalf("gesture of another removal: %v", err)
+	}
+	if n, err := e.g.RemoveVaultPerson(ctx, boss, erin.OID, false, gesture(t, boss, ab, func() ([]byte, []byte, error) {
+		return e.g.BeginRemoveVaultPerson(ctx, boss, erin.OID, false)
+	})); err != nil || n != 1 {
 		t.Fatalf("remove person: %d %v", n, err)
 	}
 	if e.active(t, erin) {
@@ -336,31 +350,35 @@ func TestLocalVaultGrantAndRemove(t *testing.T) {
 	}
 }
 
-func TestLocalVaultOnlyWithLocalBackend(t *testing.T) {
-	e := newPasskeyEnv(t, "")
+// A gate built without its store (only tests build one) unlocks nothing with
+// a passkey.
+func TestLocalVaultNotSetUp(t *testing.T) {
+	e := newPasskeyEnv(t)
 	ctx := context.Background()
-	if e.g.VaultBackend() != config.VaultPassbolt || e.g.VaultAccess(alice).Local {
-		t.Fatal("the default backend is Passbolt")
+	if e.g.VaultAccess(alice).Local {
+		t.Fatal("a store without SetLocalVault")
 	}
-	if _, _, err := e.g.BeginVaultUnlock(ctx, alice); code(err) != CodeBadRequest {
+	if _, _, err := e.g.BeginVaultUnlock(ctx, alice); code(err) != CodeUnavailable {
 		t.Fatalf("begin: %v", err)
 	}
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, &VaultProof{}, 0, OpenAll); code(err) != CodeBadRequest {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, &VaultProof{}, "", 0, OpenAll); code(err) != CodeUnavailable {
 		t.Fatalf("activate: %v", err)
 	}
-	if _, _, err := e.g.BeginVaultEnroll(ctx, alice); code(err) != CodeBadRequest {
+	if _, _, err := e.g.BeginVaultEnroll(ctx, alice); code(err) != CodeUnavailable {
 		t.Fatalf("enroll: %v", err)
 	}
 }
 
-// The first access: the first administrator who enrols a passkey gets the
-// store with that ceremony; a member does not, and it happens once.
-func TestLocalVaultFirstAccess(t *testing.T) {
-	e := newLocalVaultEnvWith(t, true)
+// Creation (0006 §5.2): there is no store until an administrator enrols a
+// passkey; that enrolment creates it, gives it to the passkey and hands out
+// the recovery key once. A member is refused before; a second administrator
+// only enrols.
+func TestLocalVaultCreation(t *testing.T) {
+	e := newEmptyLocalVaultEnv(t)
 	ctx := context.Background()
 	boss := access.Principal{OID: "oid-boss", Name: "Boss", Roles: []string{access.RoleAdmin, "agent-gate-scope-ops"}}
 	boss2 := access.Principal{OID: "oid-boss2", Name: "Boss Two", Roles: []string{access.RoleAdmin}}
-	aa, ab, ab2, ac := passkeytest.New(t, true), passkeytest.New(t, true), passkeytest.New(t, true), passkeytest.New(t, true)
+	aa, ab, ac := passkeytest.New(t, true), passkeytest.New(t, true), passkeytest.New(t, true)
 	e.register(t, alice, aa, "alice")
 	e.register(t, boss, ab, "boss")
 	e.register(t, boss2, ac, "boss2")
@@ -373,78 +391,143 @@ func TestLocalVaultFirstAccess(t *testing.T) {
 		return res
 	}
 
-	if va := e.g.VaultAccess(alice); !va.Unclaimed || va.First {
-		t.Fatalf("member before the first access: %+v", va)
+	if va := e.g.VaultAccess(alice); !va.Local || !va.NoStore || va.MayCreate || va.Problem != "" {
+		t.Fatalf("member before the store exists: %+v", va)
 	}
-	if va := e.g.VaultAccess(boss); !va.Unclaimed || !va.First {
-		t.Fatalf("administrator before the first access: %+v", va)
+	if va := e.g.VaultAccess(boss); !va.NoStore || !va.MayCreate {
+		t.Fatalf("administrator before the store exists: %+v", va)
 	}
-	// A member who enrols first only waits.
-	if res := enroll(alice, aa); res.First || res.Already {
-		t.Fatalf("member enrolment: %+v", res)
+	// A member can neither begin nor finish an enrolment yet.
+	_, _, err := e.g.BeginVaultEnroll(ctx, alice)
+	if code(err) != CodeForbidden || !strings.Contains(err.Error(), "administrator creates it") {
+		t.Fatalf("member enrolment before the store: %v", err)
 	}
-	if va := e.g.VaultAccess(alice); va.CanUnlock || !va.Waiting || !va.Unclaimed {
-		t.Fatalf("member after enrolment: %+v", va)
+	if _, err := e.g.FinishVaultEnroll(ctx, alice, &VaultProof{Pending: []byte("x"), Response: []byte("y"), PRF: "z"}); code(err) != CodeForbidden {
+		t.Fatalf("member finishing an enrolment before the store: %v", err)
 	}
-	// The administrator gets the store with the enrolment.
-	if res := enroll(boss, ab); !res.First || res.Already {
+	if _, _, err := e.g.BeginVaultUnlock(ctx, boss); code(err) != CodeUnavailable {
+		t.Fatalf("unlock before the store: %v", err)
+	}
+	if _, err := e.store.Info(); err == nil {
+		t.Fatal("a refused enrolment created the store")
+	}
+
+	// The administrator's enrolment creates the store.
+	res := enroll(boss, ab)
+	if !res.Created || res.Already || res.StoreKey == "" || res.Recovery == "" {
 		t.Fatalf("administrator enrolment: %+v", res)
 	}
-	if va := e.g.VaultAccess(boss); !va.CanUnlock || va.Waiting || va.Unclaimed || va.First {
-		t.Fatalf("administrator after the first access: %+v", va)
+	recovery, err := local.ParseRecoveryKey(res.RecoveryKey)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if n, err := e.unlock(t, boss, ab); err != nil || n == 0 {
-		t.Fatalf("unlock after the first access: %d %v", n, err)
+	if va := e.g.VaultAccess(boss); !va.CanUnlock || va.Waiting || va.NoStore || va.MayCreate {
+		t.Fatalf("administrator after creating the store: %+v", va)
 	}
-	var first []audit.Event
+	if n, err := e.unlock(t, boss, ab); err != nil || n != 0 {
+		t.Fatalf("unlock of the new store: %d %v", n, err)
+	}
+	var created []audit.Event
 	for _, ev := range e.rec.ofType(audit.TypeVault) {
-		if ev.Code == "granted" {
-			first = append(first, ev)
+		if ev.Code == "created" {
+			created = append(created, ev)
+		}
+		if strings.Contains(ev.Message, res.RecoveryKey) {
+			t.Fatalf("the recovery key is in the audit log: %s", ev.Message)
 		}
 	}
-	if len(first) != 1 || !strings.Contains(first[0].Message, "first access") || first[0].Principal != boss.OID {
-		t.Fatalf("audit of the first access: %+v", first)
+	if len(created) != 1 || created[0].Principal != boss.OID || !strings.Contains(created[0].Message, res.Recovery) {
+		t.Fatalf("audit of the creation: %+v", created)
 	}
-	// Once only: neither another administrator nor the same one's second
-	// passkey gets it that way.
-	if res := enroll(boss2, ac); res.First {
+
+	// A second administrator does not create it again: an ordinary
+	// enrolment, waiting for a grant.
+	if res := enroll(boss2, ac); res.Created || res.RecoveryKey != "" || res.Already {
 		t.Fatalf("second administrator: %+v", res)
-	}
-	e.register(t, boss, ab2, "phone")
-	if res := enroll(boss, ab2); res.First {
-		t.Fatalf("second passkey of the first administrator: %+v", res)
 	}
 	if _, _, err := e.g.BeginVaultUnlock(ctx, boss2); code(err) != CodeForbidden {
 		t.Fatalf("second administrator unlock: %v", err)
 	}
-	// From here on people grant: the first administrator to the member.
-	opts, pend, err := e.g.BeginVaultGrant(ctx, boss, alice.OID)
+	// Members enrol now, and the recovery key opens the store for them.
+	if res := enroll(alice, aa); res.Created || res.Already {
+		t.Fatalf("member enrolment: %+v", res)
+	}
+	if n, err := e.store.GrantWithRecovery(recovery, alice.OID, time.Now()); err != nil || n != 1 {
+		t.Fatalf("recovery grant: %d %v", n, err)
+	}
+	if _, err := e.unlock(t, alice, aa); err != nil {
+		t.Fatalf("member unlock: %v", err)
+	}
+	// The creator grants as usual.
+	opts, pend, err := e.g.BeginVaultGrant(ctx, boss, boss2.OID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := e.g.FinishVaultGrant(ctx, boss, alice.OID, &VaultProof{Pending: pend, Response: ab.Assert(t, opts, []byte(boss.OID), passkeytest.Tweak{}), PRF: ab.PRF(t, opts)}); err != nil || n != 1 {
-		t.Fatalf("grant to the member: %d %v", n, err)
-	}
-	if n, err := e.unlock(t, alice, aa); err != nil || n == 0 {
-		t.Fatalf("member unlock: %d %v", n, err)
+	if n, err := e.g.FinishVaultGrant(ctx, boss, boss2.OID, &VaultProof{Pending: pend, Response: ab.Assert(t, opts, []byte(boss.OID), passkeytest.Tweak{}), PRF: ab.PRF(t, opts)}); err != nil || n != 1 {
+		t.Fatalf("grant to the second administrator: %d %v", n, err)
 	}
 }
 
-// An administrator whose passkey was enrolled before (waiting) takes the
-// first access by running the enrolment again with it.
-func TestLocalVaultFirstAccessWaitingPasskey(t *testing.T) {
-	e := newLocalVaultEnvWith(t, true)
+// Two administrators who begin before the store exists: the first to finish
+// creates it, the other one's enrolment fits it (same salt) and waits.
+func TestLocalVaultCreationRace(t *testing.T) {
+	e := newEmptyLocalVaultEnv(t)
 	ctx := context.Background()
-	a := passkeytest.New(t, true)
-	e.register(t, alice, a, "alice")
-	e.enroll(t, alice, a)
-	promoted := alice
-	promoted.Roles = append([]string{access.RoleAdmin}, alice.Roles...)
-	res, err := e.g.FinishVaultEnroll(ctx, promoted, vaultProof(t, promoted, a, func() ([]byte, []byte, error) { return e.g.BeginVaultEnroll(ctx, promoted) }))
-	if err != nil || !res.Already || !res.First {
-		t.Fatalf("enrolment again as an administrator: %+v %v", res, err)
+	boss2 := access.Principal{OID: "oid-boss2", Name: "Boss Two", Roles: []string{access.RoleAdmin}}
+	a1, a2 := passkeytest.New(t, true), passkeytest.New(t, true)
+	e.register(t, root, a1, "root")
+	e.register(t, boss2, a2, "boss2")
+	p1 := vaultProof(t, root, a1, func() ([]byte, []byte, error) { return e.g.BeginVaultEnroll(ctx, root) })
+	p2 := vaultProof(t, boss2, a2, func() ([]byte, []byte, error) { return e.g.BeginVaultEnroll(ctx, boss2) })
+	if res, err := e.g.FinishVaultEnroll(ctx, boss2, p2); err != nil || !res.Created {
+		t.Fatalf("first to finish: %+v %v", res, err)
 	}
-	if n, err := e.unlock(t, promoted, a); err != nil || n == 0 {
-		t.Fatalf("unlock: %d %v", n, err)
+	res, err := e.g.FinishVaultEnroll(ctx, root, p1)
+	if err != nil || res.Created || res.RecoveryKey != "" {
+		t.Fatalf("second to finish: %+v %v", res, err)
+	}
+	opts, pend, err := e.g.BeginVaultGrant(ctx, boss2, root.OID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.g.FinishVaultGrant(ctx, boss2, root.OID, &VaultProof{Pending: pend, Response: a2.Assert(t, opts, []byte(boss2.OID), passkeytest.Tweak{}), PRF: a2.PRF(t, opts)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.unlock(t, root, a1); err != nil {
+		t.Fatalf("the slower administrator's passkey does not open the store: %v", err)
+	}
+}
+
+// Removing the last person who holds the store needs the confirmation that
+// the recovery key is at hand (offline recovery is then the only way back).
+func TestLocalVaultRemoveLastHolder(t *testing.T) {
+	e := newLocalVaultEnv(t)
+	ctx := context.Background()
+	people, err := e.g.VaultPeople(root)
+	if err != nil || len(people) != 1 || !people[0].LastHolder {
+		t.Fatalf("people: %+v %v", people, err)
+	}
+	if _, _, err := e.g.BeginRemoveVaultPerson(ctx, root, root.OID, false); code(err) != CodeConflict || !strings.Contains(err.Error(), "recovery key") {
+		t.Fatalf("removing the last holder: %v", err)
+	}
+	// nor by removing all their passkeys, or their own last one
+	if _, _, err := e.g.BeginRemovePersonPasskeys(ctx, root, root.OID, false); code(err) != CodeConflict {
+		t.Fatalf("removing the last holder's passkeys: %v", err)
+	}
+	if _, _, err := e.g.BeginRemovePasskey(ctx, root, passkeytest.B64(e.rootKey.CredID)); code(err) != CodeConflict {
+		t.Fatalf("the last holder removing their last passkey: %v", err)
+	}
+	if err := e.g.RemovePasskey(ctx, root, passkeytest.B64(e.rootKey.CredID), nil); code(err) != CodeConflict {
+		t.Fatalf("the last holder removing their last passkey: %v", err)
+	}
+	if info, _ := e.store.Info(); !info.Person(root.OID).Granted() {
+		t.Fatal("removed anyway")
+	}
+	// the gesture binds the confirmation: one made without it does not
+	// serve a removal with it, and the other way round
+	if n, err := e.g.RemoveVaultPerson(ctx, root, root.OID, true, gesture(t, root, e.rootKey, func() ([]byte, []byte, error) {
+		return e.g.BeginRemoveVaultPerson(ctx, root, root.OID, true)
+	})); err != nil || n != 1 {
+		t.Fatalf("with the recovery key at hand: %d %v", n, err)
 	}
 }

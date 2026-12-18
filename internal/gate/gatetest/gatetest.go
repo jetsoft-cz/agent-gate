@@ -28,7 +28,8 @@ const Secret = "SECRET-TOKEN"
 type Source struct {
 	mu     sync.Mutex
 	Data   map[string][]byte
-	Delay  time.Duration // how long a login takes (set before use)
+	Meta   map[string]vault.Resource // URI, username, description of a record (no Value)
+	Delay  time.Duration             // how long a login takes (set before use)
 	logins int
 }
 
@@ -43,6 +44,24 @@ func (s *Source) Fetch(_ context.Context, otp string) (map[string][]byte, error)
 	out := map[string][]byte{}
 	for k, v := range s.Data {
 		out[k] = append([]byte(nil), v...)
+	}
+	return out, nil
+}
+
+// FetchResources is Fetch with the records' metadata (Meta; a record
+// without an entry has none).
+func (s *Source) FetchResources(ctx context.Context, otp string) (map[string]vault.Resource, error) {
+	data, err := s.Fetch(ctx, otp)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]vault.Resource{}
+	for k, v := range data {
+		r := s.Meta[k]
+		r.Value = v
+		out[k] = r
 	}
 	return out, nil
 }
@@ -78,7 +97,6 @@ tls_cert = "/etc/agent-gate/tls.crt"
 tls_key = "/etc/agent-gate/tls.key"
 state_dir = "/var/lib/agent-gate"
 audit_dir = "/var/log/agent-gate"
-ui_targets = true
 
 [entra]
 tenant_id = "11111111-2222-3333-4444-555555555555"
@@ -87,7 +105,6 @@ mcp_client_ids = ["cccccccc-0000-0000-0000-000000000001"]
 
 [passbolt]
 url = "https://passbolt.test"
-credential = "passbolt-gate"
 folder_id = "f1"
 
 [unlock]
@@ -154,22 +171,13 @@ type Env struct {
 // New builds the environment; http targets point at base, gateURL is the
 // configured public base URL of the gate ([server] url, e.g.
 // "https://gate.test"; the MCP URL is gateURL + "/mcp").
-func New(t testing.TB, base, gateURL string) *Env { return build(t, base, gateURL, true) }
+func New(t testing.TB, base, gateURL string) *Env { return build(t, base, gateURL) }
 
-// NewWithoutUITargets is New with [server] ui_targets off (the default of a
-// real configuration): targets come only from the configuration.
-func NewWithoutUITargets(t testing.TB, base, gateURL string) *Env {
-	return build(t, base, gateURL, false)
-}
-
-func build(t testing.TB, base, gateURL string, uiTargets bool) *Env {
+func build(t testing.TB, base, gateURL string) *Env {
 	t.Helper()
 	dir := t.TempDir()
 	p := filepath.Join(dir, "c.toml")
 	src := strings.NewReplacer("BASE", base, "GATEURL", gateURL).Replace(cfgTemplate)
-	if !uiTargets {
-		src = strings.Replace(src, "ui_targets = true\n", "", 1)
-	}
 	if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -194,15 +202,15 @@ func build(t testing.TB, base, gateURL string, uiTargets bool) *Env {
 			t.Fatal(err)
 		}
 	}
-	s := &Source{Data: map[string][]byte{"token:api": []byte(Secret), "ssh:box": []byte("not-a-real-key")}}
+	s := &Source{Data: map[string][]byte{"token:api": []byte(Secret), "ssh:box": []byte("not-a-real-key")},
+		// the records allow what the targets do (every credential is bound, 0006)
+		Meta: map[string]vault.Resource{"token:api": {URI: base}, "ssh:box": {URI: "ssh://127.0.0.1:1", Username: "root"}}}
 	c := &Clock{t: time.Now()}
 	v := vault.New(s, cfg.Unlock.MaxTTL.Duration)
 	v.SetClock(c.Now)
 	g := gate.New(cfg, v, access.NewDecider(store, targets))
 	g.Timeout = 2 * time.Second
-	if _, err := g.LoadUITargets(dir); err != nil {
-		t.Fatal(err)
-	}
+	g.SetPasskeyStateDir(dir)
 	return &Env{Gate: g, Config: cfg, Store: store, Source: s, Clock: c}
 }
 

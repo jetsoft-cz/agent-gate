@@ -15,8 +15,8 @@ import (
 
 // Sizes of the key material.
 const (
-	// KeySize is the size of an X25519 key (public or private), of the gate
-	// key and of a PRF output, in bytes.
+	// KeySize is the size of an X25519 key (public or private) and of a PRF
+	// output, in bytes.
 	KeySize = 32
 	// maxCredentialIDLen: WebAuthn credential ids are at most 1023 bytes.
 	maxCredentialIDLen = 1023
@@ -26,35 +26,23 @@ const (
 // its purpose and to what it belongs to (a record's name, a person and
 // credential) through the HPKE info or the AEAD's additional data, so a
 // ciphertext moved to another place in the file does not open there.
+//
+// Version 2 of the file (0006) changed only the KEK: it is derived from the
+// PRF output alone, without the gate key of version 1. Its label says so, so
+// that a version 1 entry can never be taken for a version 2 one. Version 3
+// (0006 §5.3) changed only the records: a record's binding – name, kind,
+// username, URI, description, public half, who added it and when – is the
+// associated data of its encryption (recordAAD, store.go), under a label of
+// its own. Version 4 (the review of 0006) binds a person's wrapped key to the
+// store's public key as well (personAAD), under a new label.
+// The other constructions are unchanged and keep their labels.
 const (
-	labelRecord   = "agent-gate local v1 record\x00"
+	labelRecord   = "agent-gate local v3 record\x00"
 	labelStoreKey = "agent-gate local v1 store key\x00"
 	labelRecovery = "agent-gate local v1 recovery\x00"
-	labelPerson   = "agent-gate local v1 person key\x00"
-	labelKEK      = "agent-gate local v1 kek\x00"
-	labelFirst    = "agent-gate local v1 first access\x00"
+	labelPerson   = "agent-gate local v4 person key\x00"
+	labelKEK      = "agent-gate local v2 kek\x00"
 )
-
-// gateFirstKey derives the X25519 private key the gate key stands for in the
-// first access to a new store (Store.Claim). The caller wipes it.
-func gateFirstKey(gateKey []byte) ([]byte, error) {
-	if len(gateKey) != KeySize {
-		return nil, fmt.Errorf("%w: the gate key must be %d bytes", ErrInvalid, KeySize)
-	}
-	return hkdf.Key(sha256.New, gateKey, nil, labelFirst, KeySize)
-}
-
-// GatePublicKey is the public half of the key pair derived from the gate key
-// for the first access. It is not a secret: the gate writes it next to the
-// store (GatePublicFile) and Init encrypts the store key to it.
-func GatePublicKey(gateKey []byte) ([]byte, error) {
-	priv, err := gateFirstKey(gateKey)
-	if err != nil {
-		return nil, err
-	}
-	defer wipe(priv)
-	return publicOf(priv)
-}
 
 func wipe(b []byte) {
 	for i := range b {
@@ -117,29 +105,78 @@ func openWith(priv []byte, info string, ciphertext []byte) ([]byte, error) {
 	return hpke.Open(sk, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte(info), ciphertext)
 }
 
+// hpkeEncSize is the size of the encapsulated key of DHKEM(X25519).
+const hpkeEncSize = 32
+
+// sealWithAAD is sealTo with associated data: the same HPKE suite, one
+// message of a single-use context, aad authenticated but not encrypted.
+// The result is enc || ciphertext.
+func sealWithAAD(pub []byte, info string, aad, plaintext []byte) ([]byte, error) {
+	k, err := ecdh.X25519().NewPublicKey(pub)
+	if err != nil {
+		return nil, fmt.Errorf("public key: %w", err)
+	}
+	pk, err := hpke.NewDHKEMPublicKey(k)
+	if err != nil {
+		return nil, err
+	}
+	enc, snd, err := hpke.NewSender(pk, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte(info))
+	if err != nil {
+		return nil, err
+	}
+	ct, err := snd.Seal(aad, plaintext)
+	if err != nil {
+		return nil, err
+	}
+	return append(enc, ct...), nil
+}
+
+// openWithAAD reverses sealWithAAD; a change of aad, info or the ciphertext
+// makes it fail.
+func openWithAAD(priv []byte, info string, aad, box []byte) ([]byte, error) {
+	if len(box) < hpkeEncSize {
+		return nil, errWrongKey
+	}
+	k, err := ecdh.X25519().NewPrivateKey(priv)
+	if err != nil {
+		return nil, fmt.Errorf("private key: %w", err)
+	}
+	sk, err := hpke.NewDHKEMPrivateKey(k)
+	if err != nil {
+		return nil, err
+	}
+	rcp, err := hpke.NewRecipient(box[:hpkeEncSize], sk, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte(info))
+	if err != nil {
+		return nil, err
+	}
+	return rcp.Open(aad, box[hpkeEncSize:])
+}
+
 // kek derives the key that wraps a person's private key:
 //
-//	HKDF-SHA256( ikm = PRF output || gate key, salt = credential id,
-//	             info = "agent-gate local v1 kek" || 0x00 || oid )
+//	HKDF-SHA256( ikm = PRF output, salt = credential id,
+//	             info = "agent-gate local v2 kek" || 0x00 || oid )
 //
-// Both halves are needed: the PRF output exists only while the person's
-// authenticator answers (after user verification), the gate key only on the
-// gate VM (sealed to its vTPM). The caller wipes the result.
-func kek(prf, gateKey, credentialID []byte, oid string) ([]byte, error) {
+// The PRF output exists only while the person's authenticator answers (after
+// user verification); nothing on the server takes part (0006 §5.1). The
+// caller wipes the result.
+func kek(prf, credentialID []byte, oid string) ([]byte, error) {
 	if len(prf) != KeySize {
 		return nil, fmt.Errorf("%w: the PRF output must be %d bytes", ErrInvalid, KeySize)
 	}
-	if len(gateKey) != KeySize {
-		return nil, fmt.Errorf("%w: the gate key must be %d bytes", ErrInvalid, KeySize)
-	}
-	ikm := make([]byte, 0, 2*KeySize)
-	ikm = append(append(ikm, prf...), gateKey...)
-	defer wipe(ikm)
-	return hkdf.Key(sha256.New, ikm, credentialID, labelKEK+oid, KeySize)
+	return hkdf.Key(sha256.New, prf, credentialID, labelKEK+oid, KeySize)
 }
 
-func personAAD(oid string, credentialID []byte) []byte {
-	return []byte(labelPerson + oid + "\x00" + b64(credentialID))
+// personAAD binds a wrapped person key to its person, its passkey and the
+// store's public key (base64url, as in the file). The last one is what makes
+// the store's identity something the file alone cannot change (version 4):
+// whoever can write secrets.json can put another public key and, for every
+// person, another store key encrypted to their (public) person key – but the
+// wrapped person keys were made by the people's passkeys for the real store
+// key and no longer open, so such a file unlocks nothing and nothing new is
+// sealed to the substituted key (Holder, the gate's checks at a change).
+func personAAD(oid string, credentialID []byte, storePub string) []byte {
+	return []byte(labelPerson + oid + "\x00" + b64(credentialID) + "\x00" + storePub)
 }
 
 func personInfo(oid string, credentialID []byte) string {
@@ -219,11 +256,3 @@ func ParseRecoveryKey(s string) ([]byte, error) {
 	}
 	return b, nil
 }
-
-// NewRecoveryKey returns a new recovery key pair, for an operator who makes
-// it away from the gate (Init then gets only the public half). The caller
-// wipes priv.
-func NewRecoveryKey() (priv, pub []byte) { return keyPair() }
-
-// NewGateKey returns a new random gate key (to be sealed to the vTPM).
-func NewGateKey() []byte { return random(KeySize) }

@@ -5,6 +5,8 @@
 **Builds on:** [design.md](../design.md) §3, §12; [0001](0001-generalization.md) §3.1, §3.5, §8 (**amends** them); [0004](0004-local-secret-store.md) (passkeys, `secrets grant`)
 **Precedent:** `[vault] backend` (0004 §8.1) – a string choice in the configuration, the old value as the default, the other branch's keys refused
 
+> **Note (2026-12-17):** this draft predates [0006](0006-hosted-gate-and-runners.md) and was written for the VM / `[vault] backend` / `secrets grant` model, which no longer exists (secrets, grants and policy are now managed in the browser). If it is taken up, it needs to be revisited against 0006 and [design.md](../design.md).
+
 ## 1. Why
 
 Today, only a person with an account in one Entra tenant can use the gate. Two kinds of deployment are left out:

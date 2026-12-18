@@ -27,13 +27,12 @@ type pkEnv struct {
 	hits func() []hit
 }
 
-// newPasskeyEnv is a gate whose [approval] passkey is global; alice and erin
+// newPasskeyEnv is a gate with a passkey store; alice and erin
 // are activated.
-func newPasskeyEnv(t *testing.T, global string) *pkEnv {
+func newPasskeyEnv(t *testing.T) *pkEnv {
 	t.Helper()
 	srv, hits := recorder(t, func(string) int { return 200 })
 	e := newEnv(t, srv.URL)
-	e.g.conf().Approval.Passkey = global
 	dir := t.TempDir()
 	e.g.SetPasskeyStateDir(dir)
 	e.g.SetClock(e.clock.now)
@@ -42,12 +41,6 @@ func newPasskeyEnv(t *testing.T, global string) *pkEnv {
 	activate(t, e.g, alice)
 	activate(t, e.g, erin)
 	return &pkEnv{env: e, dir: dir, rec: rec, hits: hits}
-}
-
-func (e *pkEnv) setTarget(name, v string) {
-	tg := e.g.conf().Targets[name]
-	tg.ApprovalPasskey = v
-	e.g.conf().Targets[name] = tg
 }
 
 func (e *pkEnv) register(t *testing.T, p access.Principal, a *passkeytest.Authenticator, label string) passkey.Credential {
@@ -79,7 +72,7 @@ func (e *pkEnv) proof(t *testing.T, p access.Principal, id string, a *passkeytes
 	if err != nil {
 		t.Fatalf("begin approval: %v", err)
 	}
-	return &PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{})}
+	return &PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{}), PRF: a.PRF(t, opts)}
 }
 
 func (e *pkEnv) state(t *testing.T, id string) string {
@@ -118,7 +111,7 @@ func (e *pkEnv) mustRefuse(t *testing.T, what string, p access.Principal, r *app
 }
 
 func TestPasskeyApprovalRequired(t *testing.T) {
-	e := newPasskeyEnv(t, config.PasskeyRequired)
+	e := newPasskeyEnv(t)
 	a := passkeytest.New(t, true)
 	r := e.submit(t, alice, "1")
 
@@ -138,7 +131,7 @@ func TestPasskeyApprovalRequired(t *testing.T) {
 	// plain Approve (no ceremony material): passkey_required, still pending, audited
 	e.mustRefuse(t, "plain approve", alice, r, nil, CodePasskeyRequired)
 	e.mustRefuse(t, "empty proof", alice, r, &PasskeyProof{}, CodePasskeyRequired)
-	if _, err := e.g.Approve(context.Background(), alice, r.ID, r.Hash); code(err) != CodePasskeyRequired {
+	if _, err := e.g.ApproveWithPasskey(context.Background(), alice, r.ID, r.Hash, nil); code(err) != CodePasskeyRequired {
 		t.Fatalf("Approve: %v", err)
 	}
 	if d := e.denials(r.ID); len(d) != 5 || d[0] != CodePasskeyRequired {
@@ -195,11 +188,11 @@ func (e *pkEnv) proofFor(t *testing.T, p access.Principal, b passkey.Binding, a 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{})}
+	return &PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(p.OID), passkeytest.Tweak{}), PRF: a.PRF(t, opts)}
 }
 
 func TestPasskeyApprovalBypasses(t *testing.T) {
-	e := newPasskeyEnv(t, config.PasskeyRequired)
+	e := newPasskeyEnv(t)
 	a := passkeytest.New(t, false) // non-counting: reuse is caught by the gate, not by the counter
 	d := passkeytest.New(t, false)
 	e.register(t, alice, a, "Alice key")
@@ -220,7 +213,7 @@ func TestPasskeyApprovalBypasses(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.mustRefuse(t, "another person's authenticator", alice, r1,
-		&PasskeyProof{Pending: pend, Response: d.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{})}, CodePasskeyFailed)
+		&PasskeyProof{Pending: pend, Response: d.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{}), PRF: d.PRF(t, opts)}, CodePasskeyFailed)
 	// erin cannot even start a ceremony for alice's request: not_found
 	if _, _, err := e.g.BeginPasskeyApproval(context.Background(), erin, r1.ID); code(err) != CodeNotFound {
 		t.Fatalf("erin begins for alice's request: %v", err)
@@ -241,9 +234,9 @@ func TestPasskeyApprovalBypasses(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.mustRefuse(t, "first try, wrong authenticator", alice, r1,
-		&PasskeyProof{Pending: pend, Response: d.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{})}, CodePasskeyFailed)
+		&PasskeyProof{Pending: pend, Response: d.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{}), PRF: d.PRF(t, opts)}, CodePasskeyFailed)
 	e.mustRefuse(t, "reuse after a failure", alice, r1,
-		&PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{})}, CodePasskeyFailed)
+		&PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{}), PRF: a.PRF(t, opts)}, CodePasskeyFailed)
 
 	// reuse after a successful verification: the passkey verified, but the
 	// approval failed later (the hash the person saw differs); the request
@@ -290,7 +283,7 @@ func TestPasskeyApprovalBypasses(t *testing.T) {
 }
 
 func TestPasskeyCloneSuspected(t *testing.T) {
-	e := newPasskeyEnv(t, config.PasskeyRequired)
+	e := newPasskeyEnv(t)
 	a := passkeytest.New(t, true)
 	e.register(t, alice, a, "Key")
 	r := e.submit(t, alice, "1")
@@ -300,7 +293,7 @@ func TestPasskeyCloneSuspected(t *testing.T) {
 	}
 	stale := a.Counter // the counter stored at registration: not increased
 	e.mustRefuse(t, "counter did not increase", alice, r,
-		&PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{Counter: &stale})}, CodePasskeyFailed)
+		&PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{Counter: &stale}), PRF: a.PRF(t, opts)}, CodePasskeyFailed)
 	found := false
 	for _, ev := range e.rec.all() {
 		if ev.Type == audit.TypeError && ev.Code == "passkey_clone_suspected" && ev.Request == r.ID && ev.Principal == alice.OID {
@@ -313,7 +306,7 @@ func TestPasskeyCloneSuspected(t *testing.T) {
 }
 
 func TestPasskeyStoreBroken(t *testing.T) {
-	e := newPasskeyEnv(t, config.PasskeyRequired)
+	e := newPasskeyEnv(t)
 	a := passkeytest.New(t, false)
 	e.register(t, alice, a, "Key")
 	r := e.submit(t, alice, "1")
@@ -334,14 +327,14 @@ func TestPasskeyStoreBroken(t *testing.T) {
 	}
 	// removed after it existed: still refused, never "nobody has passkeys"
 	os.Remove(f)
-	if _, err := e.g.Approve(context.Background(), alice, r.ID, r.Hash); code(err) != CodePasskeyUnavailable {
+	if _, err := e.g.ApproveWithPasskey(context.Background(), alice, r.ID, r.Hash, nil); code(err) != CodePasskeyUnavailable {
 		t.Fatalf("vanished file: %v", err)
 	}
 	// broken at start (a gate opening the store for the first time)
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, passkey.FileName), []byte("[]"), 0o600)
 	e.g.SetPasskeyStateDir(dir)
-	if _, err := e.g.Approve(context.Background(), alice, r.ID, r.Hash); code(err) != CodePasskeyUnavailable {
+	if _, err := e.g.ApproveWithPasskey(context.Background(), alice, r.ID, r.Hash, nil); code(err) != CodePasskeyUnavailable {
 		t.Fatalf("broken at start: %v", err)
 	}
 	if e.state(t, r.ID) != approval.Pending || len(e.hits()) != 0 {
@@ -352,50 +345,42 @@ func TestPasskeyStoreBroken(t *testing.T) {
 	}
 	// repaired: works again without a restart
 	os.WriteFile(filepath.Join(dir, passkey.FileName), []byte(`{"version":1,"people":{}}`), 0o600)
-	if _, err := e.g.Approve(context.Background(), alice, r.ID, r.Hash); code(err) != CodePasskeyRequired {
+	if _, err := e.g.ApproveWithPasskey(context.Background(), alice, r.ID, r.Hash, nil); code(err) != CodePasskeyRequired {
 		t.Fatalf("repaired: %v", err)
 	}
 }
 
-// The target's setting wins in both directions.
-func TestPasskeyTargetOverride(t *testing.T) {
-	// global required, api off: plain approval works
-	e := newPasskeyEnv(t, config.PasskeyRequired)
-	e.setTarget("api", config.PasskeyOff)
-	r := e.submit(t, alice, "1")
-	if need, err := e.g.PasskeyNeeded(alice, r); need || err != nil {
-		t.Fatalf("PasskeyNeeded: %v %v", need, err)
+// [approval] passkey = "off" and a target's approval_passkey are gone
+// (0006): a configuration with either does not load, and there is no
+// approval without a passkey on any target.
+func TestPasskeyAlwaysRequired(t *testing.T) {
+	for _, extra := range []string{"\n[approval]\npasskey = \"off\"\n", "\n[approval]\npasskey = \"required\"\n"} {
+		c := strings.ReplaceAll(cfgTemplate, "BASE", "http://127.0.0.1:1") + extra
+		if _, err := loadConfigText(t, c); err == nil || !strings.Contains(err.Error(), "approval.passkey") {
+			t.Fatalf("%q: %v", extra, err)
+		}
 	}
-	done, err := e.g.Approve(context.Background(), alice, r.ID, r.Hash)
-	if err != nil {
-		t.Fatalf("plain approval under a target override off: %v", err)
+	c := strings.Replace(strings.ReplaceAll(cfgTemplate, "BASE", "http://127.0.0.1:1"), "[targets.short]\n", "[targets.short]\napproval_passkey = \"off\"\n", 1)
+	if _, err := loadConfigText(t, c); err == nil || !strings.Contains(err.Error(), "approval_passkey") {
+		t.Fatalf("approval_passkey: %v", err)
 	}
-	<-done
-	if _, _, err := e.g.BeginPasskeyApproval(context.Background(), alice, e.submit(t, alice, "x").ID); code(err) != CodeBadRequest {
-		t.Fatalf("begin where no passkey is needed: %v", err)
-	}
-
-	// global off, api required: refused without a passkey
-	e2 := newPasskeyEnv(t, config.PasskeyOff)
-	e2.setTarget("api", config.PasskeyRequired)
-	r2 := e2.submit(t, alice, "1")
-	e2.mustRefuse(t, "target required under global off", alice, r2, nil, CodePasskeyRequired)
-	// another target without override follows the global off
-	r3, err := e2.g.RWRequest(context.Background(), alice, "short", []approval.Step{httpStep("POST", "/x", "")}, "s")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if done, err := e2.g.Approve(context.Background(), alice, r3.ID, r3.Hash); err != nil {
-		t.Fatalf("short: %v", err)
-	} else {
-		<-done
+	e := newPasskeyEnv(t)
+	for _, target := range []string{"api", "short"} {
+		r, err := e.g.RWRequest(context.Background(), alice, target, []approval.Step{httpStep("POST", "/x", "")}, "s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if need, _ := e.g.PasskeyNeeded(alice, r); !need {
+			t.Fatalf("%s: PasskeyNeeded false", target)
+		}
+		e.mustRefuse(t, target+" without a passkey", alice, r, nil, CodePasskeyRequired)
 	}
 }
 
 // The pre-existing order holds: no rights → not_found, not active →
 // locked, administrator → forbidden – never a passkey prompt.
 func TestPasskeyOrdering(t *testing.T) {
-	e := newPasskeyEnv(t, config.PasskeyRequired)
+	e := newPasskeyEnv(t)
 	a := passkeytest.New(t, false)
 	e.register(t, alice, a, "Key")
 	r := e.submit(t, alice, "1")
@@ -440,7 +425,7 @@ func TestPasskeyOrdering(t *testing.T) {
 // Concurrent approvals with the same ceremony material: exactly one wins,
 // the request runs once.
 func TestPasskeyConcurrentReuse(t *testing.T) {
-	e := newPasskeyEnv(t, config.PasskeyRequired)
+	e := newPasskeyEnv(t)
 	a := passkeytest.New(t, false)
 	e.register(t, alice, a, "Key")
 	r := e.submit(t, alice, "1")
@@ -472,7 +457,7 @@ func TestPasskeyConcurrentReuse(t *testing.T) {
 }
 
 func TestPasskeyManagement(t *testing.T) {
-	e := newPasskeyEnv(t, config.PasskeyOff)
+	e := newPasskeyEnv(t)
 	ctx := context.Background()
 	a, b := passkeytest.New(t, false), passkeytest.New(t, false)
 	ca := e.register(t, alice, a, "Laptop")
@@ -500,27 +485,34 @@ func TestPasskeyManagement(t *testing.T) {
 		t.Fatalf("registration reuse: %v", err)
 	}
 	// erin cannot remove alice's passkey; alice removes her own
-	if err := e.g.RemovePasskey(ctx, erin, ca.IDString()); code(err) != CodeNotFound {
+	if err := e.g.RemovePasskey(ctx, erin, ca.IDString(), nil); code(err) != CodeNotFound {
 		t.Fatalf("erin removes alice's: %v", err)
 	}
-	if err := e.g.RemovePasskey(ctx, alice, ca.IDString()); err != nil {
+	if err := e.g.RemovePasskey(ctx, alice, ca.IDString(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.g.RemovePasskey(ctx, alice, "not base64!"); code(err) != CodeNotFound {
+	if err := e.g.RemovePasskey(ctx, alice, "not base64!", nil); code(err) != CodeNotFound {
 		t.Fatalf("garbage id: %v", err)
 	}
 	// administrators: overview and removal; members may not
 	if _, err := e.g.PasskeyHolders(alice); code(err) != CodeForbidden {
 		t.Fatalf("member overview: %v", err)
 	}
-	if _, err := e.g.RemovePersonPasskeys(ctx, alice, erin.OID); code(err) != CodeForbidden {
+	if _, err := e.g.RemovePersonPasskeys(ctx, alice, erin.OID, false, nil); code(err) != CodeForbidden {
 		t.Fatalf("member removal: %v", err)
 	}
 	hs, err := e.g.PasskeyHolders(admin)
 	if err != nil || len(hs) != 2 || hs[0].OID != alice.OID || hs[0].Count != 1 || hs[0].Name != "Alice" || hs[1].Count != 1 {
 		t.Fatalf("holders %+v %v", hs, err)
 	}
-	if n, err := e.g.RemovePersonPasskeys(ctx, admin, erin.OID); err != nil || n != 1 {
+	if _, err := e.g.RemovePersonPasskeys(ctx, admin, erin.OID, false, nil); code(err) == "" {
+		t.Fatal("admin removal without a gesture")
+	}
+	ka := passkeytest.New(t, false)
+	e.register(t, admin, ka, "admin")
+	if n, err := e.g.RemovePersonPasskeys(ctx, admin, erin.OID, false, gesture(t, admin, ka, func() ([]byte, []byte, error) {
+		return e.g.BeginRemovePersonPasskeys(ctx, admin, erin.OID, false)
+	})); err != nil || n != 1 {
 		t.Fatalf("admin removal: %d %v", n, err)
 	}
 	var types []string
@@ -531,7 +523,7 @@ func TestPasskeyManagement(t *testing.T) {
 		}
 	}
 	want := []string{"passkey_registered/oid-alice", "passkey_registered/oid-alice", "passkey_registered/oid-erin",
-		"passkey_removed/oid-alice", "passkey_removed/oid-admin"}
+		"passkey_removed/oid-alice", "passkey_registered/oid-admin", "passkey_removed/oid-admin"}
 	if strings.Join(types, ",") != strings.Join(want, ",") {
 		t.Fatalf("records %v", types)
 	}
@@ -548,10 +540,20 @@ func TestPasskeyManagement(t *testing.T) {
 // With [server] url an IP address, passkeys are unavailable (config
 // validation refuses "required" in that case; here everything is off).
 func TestPasskeysUnavailableOnIPURL(t *testing.T) {
-	e := newPasskeyEnv(t, config.PasskeyOff)
+	e := newPasskeyEnv(t)
 	e.g.conf().Server.URL = "https://192.0.2.7"
 	e.g.SetPasskeyStateDir(e.dir)
 	if err := e.g.PasskeysAvailable(); code(err) != CodePasskeyUnavailable || !strings.Contains(err.Error(), "IP address") {
 		t.Fatalf("%v", err)
 	}
+}
+
+// loadConfigText loads a configuration from text.
+func loadConfigText(t *testing.T, text string) (*config.Config, error) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "c.toml")
+	if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return config.Load(p)
 }

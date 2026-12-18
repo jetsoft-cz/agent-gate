@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/exec/httpexec"
 	"github.com/jetsoft-cz/agent-gate/internal/vault"
 )
@@ -29,7 +30,7 @@ func TestBasicUsernameField(t *testing.T) {
 	e := newEnv(t, srv.URL)
 	e.src.mu.Lock()
 	e.src.data["token:cam"] = []byte("pa:ss-word")
-	e.src.meta = map[string]vault.Resource{"token:cam": {Username: "claude-ro"}}
+	e.src.meta = map[string]vault.Resource{"token:cam": {Username: "claude-ro", URI: srv.URL, Description: config.ReadOnlyMarker}}
 	e.src.mu.Unlock()
 	activate(t, e.g, alice)
 

@@ -71,8 +71,8 @@ type targetsPageData struct {
 	Problem    *access.Problem
 	Error      string // why the last submission changed nothing
 	Add        addForm
-	UIEnabled  bool            // targets can be defined on this page
-	Broken     []gate.UITarget // UI targets not in effect
+	Policy     *gate.PolicyView // the stored policy (nil: not kept by this gate)
+	Sections   []policySection
 }
 
 // adminTargetsMoved sends the former address of the page to Settings.
@@ -99,13 +99,8 @@ func (s *Server) renderTargets(w http.ResponseWriter, ss *session, status int, m
 	}
 	d := targetsPageData{header: s.header(ss, "Settings", "settings"), Targets: defs, Problem: a.Problem, Error: msg, Add: add,
 		AddOptions: []option{{"ro", "ro"}, {"rw", "rw"}}}
-	d.UIEnabled = s.gate.UITargetsEnabled()
-	if list, err := s.gate.UITargets(ss.p); err == nil {
-		for _, t := range list {
-			if t.Problem != "" {
-				d.Broken = append(d.Broken, t)
-			}
-		}
+	if v, err := s.gate.Policy(ss.p); err == nil && v.Stored {
+		d.Policy, d.Sections = v, policySections(v)
 	}
 
 	// the configuration's filters (each listed once, with the kinds it applies to)
@@ -224,39 +219,29 @@ func formGrant(v string) access.Grant {
 func (s *Server) assignmentSet(w http.ResponseWriter, r *http.Request, ss *session) {
 	role, target := r.PostFormValue("role"), r.PostFormValue("target")
 	right, expect := formGrant(r.PostFormValue("right")), formGrant(r.PostFormValue("expect"))
-	var (
-		c   access.Change
-		err error
-	)
-	if right.Right == access.None && right.Filter == "" {
-		c, err = s.gate.RemoveAssignmentGrant(r.Context(), ss.p, role, target, expect)
-	} else {
-		c, err = s.gate.SetAssignmentGrant(r.Context(), ss.p, role, target, right, expect)
-	}
+	c, err := s.gate.PrepareAssignment(r.Context(), ss.p, clientAddr(r), role, target, right, expect)
 	add := addForm{Right: "ro"}
 	if r.PostFormValue("form") == "add" {
 		// refilled bounded; the template escapes it
 		add = addForm{Role: gate.Clip(role), Target: gate.Clip(target), Right: gate.Clip(r.PostFormValue("right"))}
 	}
-	s.afterChange(w, r, ss, c, err, add)
+	s.afterAssignment(w, r, ss, c, err, add)
 }
 
 // assignmentRemove revokes one assignment (also a dangling one).
 func (s *Server) assignmentRemove(w http.ResponseWriter, r *http.Request, ss *session) {
-	c, err := s.gate.RemoveAssignmentGrant(r.Context(), ss.p, r.PostFormValue("role"), r.PostFormValue("target"), formGrant(r.PostFormValue("expect")))
-	s.afterChange(w, r, ss, c, err, addForm{Right: "ro"})
+	c, err := s.gate.PrepareAssignment(r.Context(), ss.p, clientAddr(r), r.PostFormValue("role"), r.PostFormValue("target"),
+		access.Grant{}, formGrant(r.PostFormValue("expect")))
+	s.afterAssignment(w, r, ss, c, err, addForm{Right: "ro"})
 }
 
-func (s *Server) afterChange(w http.ResponseWriter, r *http.Request, ss *session, c access.Change, err error, add addForm) {
+// afterAssignment sends a prepared assignment change to its page (it takes
+// effect once confirmed with the passkey); a refusal shows the page again.
+func (s *Server) afterAssignment(w http.ResponseWriter, r *http.Request, ss *session, c *gate.PolicyChange, err error, add addForm) {
 	var ge *gate.Error
 	switch {
 	case err == nil:
-		if c.NoOp() {
-			s.setFlash(ss, toneInfo, "no change: "+c.Role+" → "+c.Target+" is already "+c.NewGrant().String())
-		} else {
-			s.setFlash(ss, toneSuccess, c.Role+" → "+c.Target+": "+c.OldGrant().String()+" → "+c.NewGrant().String()+" – applies to every request from now on")
-		}
-		http.Redirect(w, r, path("/settings"), http.StatusSeeOther)
+		http.Redirect(w, r, path("/settings/change/"+c.ID), http.StatusSeeOther)
 	case errors.As(err, &ge) && ge.Code == gate.CodeForbidden:
 		adminOnly(w)
 	case errors.As(err, &ge) && ge.Code == gate.CodeConflict:
@@ -264,6 +249,6 @@ func (s *Server) afterChange(w http.ResponseWriter, r *http.Request, ss *session
 	case errors.As(err, &ge) && ge.Code == gate.CodeUnavailable:
 		s.renderTargets(w, ss, http.StatusServiceUnavailable, "Nothing was changed: "+ge.Msg, add)
 	default:
-		s.renderTargets(w, ss, http.StatusBadRequest, "Nothing was changed: "+errMsg(err), add)
+		s.renderTargets(w, ss, statusOf(err), "Nothing was changed: "+errMsg(err), add)
 	}
 }

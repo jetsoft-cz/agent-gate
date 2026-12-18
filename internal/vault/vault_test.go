@@ -3,8 +3,7 @@ package vault
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -318,26 +317,24 @@ func TestValues(t *testing.T) {
 	}
 }
 
-func TestCredsDir(t *testing.T) {
-	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "good"), []byte(`{"private_key":"-----BEGIN PGP…","passphrase":"pw"}`), 0o600)
-	os.WriteFile(filepath.Join(dir, "partial"), []byte(`{"private_key":"x"}`), 0o600)
-	os.WriteFile(filepath.Join(dir, "garbage"), []byte(`nope`), 0o600)
-	d := CredsDir{Dir: dir}
-	if k, err := d.Load("good"); err != nil || k.Passphrase != "pw" {
+func TestParseAccountKey(t *testing.T) {
+	if k, err := ParseAccountKey([]byte(`{"private_key":"-----BEGIN PGP PRIVATE KEY BLOCK-----\n…","passphrase":"pw"}`)); err != nil || k.Passphrase != "pw" {
 		t.Fatalf("good: %v", err)
 	}
-	for _, name := range []string{"partial", "garbage", "missing", "../good", "Good"} {
-		if _, err := d.Load(name); err == nil {
-			t.Errorf("%s: want error", name)
+	for _, b := range []string{`{"private_key":"x","passphrase":"pw"}`, `{"private_key":"-----BEGIN PGP PRIVATE KEY BLOCK-----"}`, `nope`, ``} {
+		if _, err := ParseAccountKey([]byte(b)); !errors.Is(err, ErrAccountKey) || strings.Contains(err.Error(), "pw") {
+			t.Errorf("%q: %v", b, err)
 		}
+	}
+	if ValidName(PassboltRecord) || KindPassbolt.known() {
+		t.Fatal("the account key record is a credential name")
 	}
 }
 
 func TestOTPFormat(t *testing.T) {
-	p := &Passbolt{URL: "https://passbolt.invalid", Keys: CredsDir{Dir: t.TempDir()}, Credential: "c", FolderID: "f"}
+	p := &Passbolt{URL: "https://passbolt.invalid", FolderID: "f"}
 	for _, o := range []string{"", "12345", "123456789", "12a456", " 123456"} {
-		_, err := p.Fetch(context.Background(), o)
+		_, err := p.FetchResources(context.Background(), &AccountKey{}, o)
 		if !errors.Is(err, ErrOTPFormat) || errors.Is(err, ErrOTP) || errors.Is(err, ErrUnavailable) {
 			t.Errorf("otp %q: want only ErrOTPFormat before any network call, got %v", o, err)
 		}

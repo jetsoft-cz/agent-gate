@@ -151,7 +151,7 @@ func TestLoginCookieRefusals(t *testing.T) {
 
 	// sealed by the process before a restart
 	st, ck = a.login()
-	restarted := New(e.Gate, e.events, e.ui.auth)
+	restarted := New(seamGate{e.Gate}, e.events, e.ui.auth)
 	b := &anonymous{t: t, h: restarted.Handler(), remote: a.remote}
 	refused("before restart", b.callback(st, "x", ck))
 

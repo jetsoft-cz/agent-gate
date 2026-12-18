@@ -271,7 +271,7 @@ func (g *Gate) TargetSheet(ctx context.Context, p access.Principal, target strin
 
 // sheet builds the sheet of a target p is authorized to see.
 func (g *Gate) sheet(p access.Principal, name string, t config.Target) *TargetSheet {
-	s := &TargetSheet{Name: name, Kind: t.Kind, Description: t.Description, AgentNotes: t.AgentNotes,
+	s := &TargetSheet{Name: name, Kind: t.Kind, Description: g.operatorText(t.Description), AgentNotes: g.operatorText(t.AgentNotes),
 		TTL: g.conf().TargetTTL(name), UIURL: g.UIURL}
 	if until, live := g.liveFor(p, name); live {
 		s.Active, s.Until = true, until
@@ -306,7 +306,7 @@ func (g *Gate) sheet(p access.Principal, name string, t config.Target) *TargetSh
 	w.Scope = RWNone
 	if t.RW != nil {
 		if sc, err := g.access.WriteScope(p, name); err == nil {
-			w.Passkey = g.conf().PasskeyRequired(name)
+			w.Passkey = true // approval always needs a passkey (0006)
 			w.Cloud = cloudOf(t.RW)
 			w.Scope = RWUnrestricted
 			filters := sortedNames(sc.Filters)
@@ -605,11 +605,7 @@ func (s *TargetSheet) Markdown() string {
 		} else {
 			pf("\n\n")
 		}
-		if w.Passkey {
-			pf("Approving a write here needs a passkey gesture of the human – nothing for you to do.\n")
-		} else {
-			pf("Approving needs no passkey here.\n")
-		}
+		pf("Approving a write here needs a passkey gesture of the human – nothing for you to do.\n")
 		if w.Cloud != "" && w.Cloud != r.Cloud {
 			pf("Writes authenticate differently from reads (see gate_help(\"cloud\")).\n")
 		}

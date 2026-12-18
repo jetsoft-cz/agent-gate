@@ -25,7 +25,7 @@ func TestNoTestSupportInBinary(t *testing.T) {
 		if !strings.Contains(deps, "github.com/jetsoft-cz/agent-gate/internal/passkey\n") {
 			t.Fatalf("%s: internal/passkey not linked? %s", goos, deps)
 		}
-		for _, bad := range []string{"/passkeytest", "/entratest", "/gatetest", "/minttest", "/sshtest", "\ntesting\n"} {
+		for _, bad := range []string{"/passkeytest", "/entratest", "/gatetest", "/minttest", "/sshtest", "/passbolttest", "\ntesting\n"} {
 			if strings.Contains("\n"+deps, bad) {
 				t.Errorf("%s: the binary links %q", goos, strings.TrimSpace(bad))
 			}

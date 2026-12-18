@@ -4,6 +4,8 @@
 **Status:** agreed 2026-12-05, G1 implemented, G2 implemented (2026-12-06; passkeys tested with a software authenticator only), G3 implemented · first draft 2026-11-23
 **Builds on:** [design.md](../design.md) (v0.3, M1 + M2 implemented, never deployed)
 
+> **Note (2026-12-17):** historical. The VM, Passbolt-only and file-deployed parts of this document are superseded by [0006](0006-hosted-gate-and-runners.md): the gate is one container configured in the browser, secrets live in its own store opened by a passkey (Passbolt optional), and policy is changed with an administrator's passkey (I4 became I4′). Section numbers cited from `deploy.md` or `docs/installation` here refer to the VM-era versions (see git history); [design.md](../design.md) describes the tool as built.
+
 ## 1. Why
 
 agent-gate was built for one shape of deployment: an agent on a dedicated VM, identified by a static token per *profile*, each profile with its own Passbolt account and a fixed list of targets; humans were a flat list of Google e-mail addresses who could all unlock and approve everything.
@@ -16,6 +18,13 @@ The four invariants of the design stay and everything below is judged against th
 - **I2** A read is guaranteed to be a read by the target or by the gate, never by the agent.
 - **I3** A write executes only the verbatim content a human approved, once.
 - **I4** What a target is and how its read guarantee is produced is deployed by humans; nothing reachable by an agent can change it.
+
+> **Changed 2026-12-17** by [0006](0006-hosted-gate-and-runners.md) §6: I4 is replaced by **I4′** – *Policy – what a
+> target is, how its read is guaranteed, where a credential may go, who gets what – changes only by an administrator's
+> passkey gesture bound to that exact change. A UI session alone, an MCP token, or write access to the stored files
+> cannot change it.* The policy is no longer deployed from a file; it is stored in the gate's state directory, sealed
+> with a key derived from the secret store, and edited in the UI (0006 §12 "As built"). Statements below that rely
+> on "deployed by humans" (the table in §3, the rejected "database-backed policy" in §8) describe the earlier model.
 
 ## 2. How it works after the change
 

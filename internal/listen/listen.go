@@ -46,13 +46,24 @@ func NewServer(addr string, h http.Handler, cfg *tls.Config, errorLog *log.Logge
 
 // ServeTLS listens on s.Addr and serves TLS behind Limit(MaxConns,
 // MaxConnsPerSource), tracking idle connections through s.ConnState.
-func ServeTLS(s *http.Server) error {
+func ServeTLS(s *http.Server) error { return Serve(s, true, MaxConnsPerSource) }
+
+// Serve is ServeTLS with a choice: plain HTTP (behind a platform or reverse
+// proxy that ends TLS) instead of TLS, and the per-source connection cap.
+// Behind a proxy every connection comes from the proxy, so a per-source cap
+// of the connection address would throttle everybody together: the caller
+// passes MaxConns there, and the global cap and the per-client limiters
+// (client address from X-Forwarded-For) remain.
+func Serve(s *http.Server, tls bool, perSource int) error {
 	ln, err := net.Listen("tcp", s.Addr)
 	if err != nil {
 		return err
 	}
-	l := Limit(ln, MaxConns, MaxConnsPerSource)
+	l := Limit(ln, MaxConns, perSource)
 	l.Track(s)
+	if !tls {
+		return s.Serve(l)
+	}
 	return s.ServeTLS(l, "", "")
 }
 
