@@ -358,8 +358,11 @@ and the *Directory (tenant) ID*.
 
 1. **Generate the key and certificate in the gate**: *Settings → Secrets → Generate a certificate*. Name it
    `key:azure-reader-arm` (one per target and principal), URI `https://management.azure.com`, tick *Read-only* for the
-   reader. The gate creates an RSA 3072 key and a self-signed certificate valid for **one year**; the key never leaves the
-   store. Confirm with your passkey, then download the certificate (PEM or CER).
+   reader, and choose the **validity**: 1, 2, 3, 5 or 10 years (1 by default). The gate creates an RSA 3072 key and a
+   self-signed certificate valid for the chosen time; the key never leaves the store. A longer validity means fewer
+   rotations but keeps a leaked key usable longer; an Entra app-management policy may limit how long a credential
+   may be valid (the upload is then refused – choose a shorter one). Confirm with your passkey, then download the
+   certificate (PEM or CER).
 2. **Upload the public certificate** to the app registration: *Certificates & secrets → Certificates → Upload
    certificate*. Do **not** create a client secret – the gate does not support them (they expire within two years at
    most and would be sent to the token endpoint on every mint; with a certificate only a signed 5-minute assertion
@@ -367,7 +370,7 @@ and the *Directory (tenant) ID*.
 3. **Note the expiry date where the operators see it** (the infrastructure repository's inventory, a calendar). The gate
    helps too: when a bundle is first used for minting it writes a `warning` / `certificate_expiring` audit record if the
    certificate expires within 60 days, and refuses an expired one (`credential_rejected`, audit
-   `error` / `credential_expired`). Rotation, once a year: *Replace* the record with *Generate a certificate*, upload the new
+   `error` / `credential_expired`). Rotation, before the chosen validity runs out: *Replace* the record with *Generate a certificate*, upload the new
    certificate (both may be registered at once), unlock again (the reload drops the old tokens), then remove the old
    certificate from the app registration.
    A certificate made elsewhere (RSA, at least 2048 bits – the gate refuses shorter keys and EC keys; the secret is the

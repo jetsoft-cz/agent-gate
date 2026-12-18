@@ -172,6 +172,12 @@ func TestSecretsPages(t *testing.T) {
 		if op == "passbolt-key" && !strings.Contains(b, `autocomplete="new-password"`) {
 			t.Fatal("passphrase field without autocomplete=new-password")
 		}
+		if hasYears := strings.Contains(b, `name="cert_years"`); hasYears != (op == "generate-cert") {
+			t.Fatalf("form %s: validity field %v", op, hasYears)
+		}
+		if op == "generate-cert" && (!strings.Contains(b, `<option value="1" selected>1 year</option>`) || !strings.Contains(b, `<option value="10">10 years</option>`)) {
+			t.Fatalf("certificate form: %s", b)
+		}
 	}
 	if r, b := a.get(t, path("/settings/secrets/new?op=put&name=token:api")); r.StatusCode != 200 || !strings.Contains(b, "https://api.example.net") || !strings.Contains(b, "monitoring API token") {
 		t.Fatalf("replace form: %d", r.StatusCode)
@@ -223,6 +229,23 @@ func TestSecretsPages(t *testing.T) {
 	}
 	if r, b := a.get(t, path("/settings/secrets/change/"+fixSecretChangeID)); r.StatusCode != 200 || !strings.Contains(b, fixSSHPublic) || !strings.Contains(b, strings.Repeat("5e", 32)) || !strings.Contains(b, "data-passkey-approve") {
 		t.Fatalf("change page: %d %s", r.StatusCode, b)
+	}
+	// a certificate's validity goes to the gate as chosen; a refused form keeps it
+	lastForm := func() gate.SecretForm {
+		forms := f.gate.secretForms()
+		return forms[len(forms)-1]
+	}
+	r, _ = a.post(t, path("/settings/secrets/prepare"), url.Values{"csrf": {sessionCSRF(f, a)}, "op": {"generate-cert"}, "name": {"key:sp"}, "cert_years": {"5"}})
+	if got := lastForm(); r.StatusCode != http.StatusSeeOther || got.Op != gate.SecretGenerateCert || got.CertYears != 5 {
+		t.Fatalf("certificate: %d %+v", r.StatusCode, got)
+	}
+	r, b = a.post(t, path("/settings/secrets/prepare"), url.Values{"csrf": {sessionCSRF(f, a)}, "op": {"generate-cert"}, "name": {"key:bad"}, "cert_years": {"3"}})
+	if r.StatusCode != http.StatusBadRequest || !strings.Contains(b, `<option value="3" selected>3 years</option>`) || strings.Contains(b, `<option value="1" selected>`) {
+		t.Fatalf("refused certificate form: %d %s", r.StatusCode, b)
+	}
+	a.post(t, path("/settings/secrets/prepare"), url.Values{"csrf": {sessionCSRF(f, a)}, "op": {"generate-cert"}, "name": {"key:sp"}, "cert_years": {"forever"}})
+	if got := lastForm(); got.CertYears != -1 {
+		t.Fatalf("unparsable validity reached the gate as %d", got.CertYears)
 	}
 	// removal refused while in use: back to the list with the reason
 	r, _ = a.post(t, path("/settings/secrets/remove"), url.Values{"csrf": {sessionCSRF(f, a)}, "name": {"token:api"}})

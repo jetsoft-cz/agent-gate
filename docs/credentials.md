@@ -17,8 +17,10 @@ store, and audited – name, binding and public fingerprints, never the secret.
   shows `ssh-ed25519 AAAA… agent-gate:<name>` for the server's `authorized_keys`; it stays visible in the list
   (and downloadable as `.pub`).
 - **Generate a certificate** – for an Entra service principal: the gate creates an RSA key and a self-signed
-  certificate valid for one year; you download the certificate (PEM or CER) and upload it to the app registration.
-  The gate warns before it expires.
+  certificate valid for the time you choose – 1, 2, 3, 5 or 10 years, 1 by default; you download the certificate
+  (PEM or CER) and upload it to the app registration. The gate warns before it expires. A longer validity means
+  fewer rotations but keeps a leaked key usable longer; an Entra app-management policy may limit how long a
+  credential may be valid.
 - **A GitHub App's key** is always pasted (GitHub generates it): **Add a secret**, `key:<name>`, the `.pem`.
 - **Remove** is refused while a target (or the Passbolt connection) uses the record; the list says which.
 - **Passbolt account key** – the armored OpenPGP private key of the gate's Passbolt account and its passphrase; the
