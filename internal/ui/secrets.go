@@ -4,6 +4,7 @@ import (
 	"encoding/pem"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/jetsoft-cz/agent-gate/internal/gate"
@@ -134,7 +135,7 @@ var adminSecretFormPage = parse("adminsecretform", `{{template "start" .}}{{$f :
 <div class="alert alert-info">{{icon "info"}}<div class="alert-body">
 {{if eq $f.Op "generate-ssh"}}<p>The gate generates an Ed25519 key pair. The private key goes straight into the store and never leaves it; you get the public key
 (<code>ssh-ed25519 AAAA… agent-gate:&lt;name&gt;</code>) to add to the server's <code>authorized_keys</code>. The public key stays visible in the list.</p>
-{{else if eq $f.Op "generate-cert"}}<p>The gate generates an RSA key and a self-signed certificate valid for one year, for an Entra service principal (client credentials).
+{{else if eq $f.Op "generate-cert"}}<p>The gate generates an RSA key and a self-signed certificate, valid for the time you choose (1 year by default), for an Entra service principal (client credentials).
 The key stays in the store; you get the certificate (PEM or CER) to upload to the app registration. The gate warns before it expires.</p>
 <p>A GitHub App's key cannot be generated: GitHub creates it. Paste the downloaded <code>.pem</code> with <a href="{{path "/settings/secrets/new"}}?op=put">Add a secret</a> (<code>key:&lt;name&gt;</code>).</p>
 {{else if eq $f.Op "passbolt-key"}}<p>The OpenPGP private key of the gate's Passbolt account (armored, as Passbolt's recovery kit gives it) and its passphrase.
@@ -156,6 +157,8 @@ The gate checks that the passphrase opens the key, then seals both in the store 
 <div class="field"><input id="s-ro" type="checkbox" name="read_only" value="1"{{if $f.ReadOnly}} checked{{end}}> <label for="s-ro">Read-only: never used for a write (rw)</label></div>
 {{if ne $f.Op "generate-ssh"}}<div class="field"><label for="s-pin">Pinned TLS certificate (sha256, optional)</label><input id="s-pin" name="pin" value="{{$f.Pin}}" size="72" maxlength="100" autocomplete="off" spellcheck="false">
 <p class="help">For a device with a self-signed certificate: the SHA-256 of its certificate, hex (colons allowed).</p></div>{{end}}
+{{if eq $f.Op "generate-cert"}}<div class="field"><label for="s-years">Validity</label><select id="s-years" name="cert_years">{{range .CertYears}}<option value="{{.}}"{{if eq . $.Years}} selected{{end}}>{{.}} year{{if ne . 1}}s{{end}}</option>{{end}}</select>
+<p class="help">How long the certificate is valid. A longer validity keeps a leaked key usable longer; an Entra app-management policy may refuse a long-lived credential.</p></div>{{end}}
 {{if eq $f.Op "put"}}<div class="field"><label for="s-secret">Secret</label><textarea id="s-secret" name="secret" class="code-input" rows="8" required autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true"></textarea>
 <p class="help">Never pre-filled and never shown again. For a key, paste the whole PEM.</p></div>{{end}}
 {{else}}
@@ -173,6 +176,17 @@ type secretFormData struct {
 	Replace  bool
 	NameHint string
 	Error    string
+}
+
+// CertYears are the validities offered for a generated certificate.
+func (d secretFormData) CertYears() []int { return gate.CertYears }
+
+// Years is the validity selected in the form.
+func (d secretFormData) Years() int {
+	if d.Form.CertYears == 0 {
+		return gate.DefaultCertYears
+	}
+	return d.Form.CertYears
 }
 
 func secretFormTitle(op string, replace bool) (title, hint string) {
@@ -263,6 +277,13 @@ func (s *Server) secretPrepare(w http.ResponseWriter, r *http.Request, ss *sessi
 		Op: r.PostFormValue("op"), Name: strings.TrimSpace(r.PostFormValue("name")),
 		Username: r.PostFormValue("username"), URI: r.PostFormValue("uri"), Description: r.PostFormValue("description"),
 		ReadOnly: r.PostFormValue("read_only") == "1", Pin: r.PostFormValue("pin"),
+	}
+	if v := r.PostFormValue("cert_years"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			f.CertYears = n
+		} else {
+			f.CertYears = -1 // refused by the gate
+		}
 	}
 	f.Secret, f.Passphrase = takeSecret(r, "secret"), takeSecret(r, "passphrase")
 	replace := r.PostFormValue("replace") == "1"

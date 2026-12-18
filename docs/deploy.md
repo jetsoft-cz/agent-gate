@@ -461,7 +461,7 @@ and for review; the gate's copy is the one in effect.
 
 - **Generate** where the system allows: *Generate an SSH key* (the private key is created inside the gate and never seen by a
   person or a browser; you copy the shown public line into the server's `authorized_keys`) and *Generate a certificate* (for an Entra
-  service principal; you upload the certificate to the app registration; valid one year).
+  service principal; you upload the certificate to the app registration; valid 1 to 10 years, as chosen).
 - **Paste** what a system issues: tokens and passwords, a GitHub App's key. The secret goes through the administrator's browser once
   and is never shown again (0006 H9: the moment of typing is the residual risk).
 
@@ -670,7 +670,7 @@ an `assignments.json` in the state directory is read as the stored assignments; 
 **Watching it.** The server log: start errors, "fetching keys" errors, seal mismatches. Audit records worth alerting on:
 `policy_seal` (a seal mismatch), `vault_record_broken`, `runner_open`, `otp_lockout_global`, `audit_forward_lost` without a later
 `audit_forward_recovered`, `certificate_expiring`, `mint_escalated_grant`, `credential_binding`,
-`passkey_clone_suspected`. Service principal certificates expire after a year; note the dates where operators see them.
+`passkey_clone_suspected`. Service principal certificates expire after the validity chosen when they were generated; note the dates where operators see them.
 
 **Emergency.** *Lock all* in the UI (administrator): every activation ends and the secrets are wiped from memory. If the gate itself is
 suspect: stop the app, rotate the affected target credentials, and read the forwarded audit copy, not only the local one. With

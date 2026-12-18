@@ -399,7 +399,7 @@ func TestSecretGenerateSSH(t *testing.T) {
 }
 
 // A service principal's certificate generated in the gate: it matches the
-// sealed key, expires in a year, and the key mints with it.
+// sealed key, expires in a year by default, and the key mints with it.
 func TestSecretGenerateCert(t *testing.T) {
 	e := newPolicyEnv(t)
 	ctx := context.Background()
@@ -412,8 +412,8 @@ func TestSecretGenerateCert(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := cert.NotAfter.Sub(e.clock.now()); d < CertValidity-time.Hour || d > CertValidity+time.Hour || !c.Record.CertExpires.Equal(cert.NotAfter) {
-		t.Fatalf("validity %v", d)
+	if want := e.clock.now().AddDate(1, 0, 0).UTC().Truncate(time.Second); !cert.NotAfter.Equal(want) || !c.Record.CertExpires.Equal(cert.NotAfter) || c.CertYears != 1 {
+		t.Fatalf("validity: not after %v, want %v (%d years)", cert.NotAfter, want, c.CertYears)
 	}
 	if strings.Contains(c.Record.Public, "PRIVATE KEY") {
 		t.Fatal("the public half holds a private key")
@@ -446,6 +446,41 @@ func TestSecretGenerateCert(t *testing.T) {
 	}
 	if pub, err := e.g.SecretPublic(root, "key:sp"); err != nil || pub != c.Record.Public {
 		t.Fatalf("download: %v", err)
+	}
+	ok := false
+	for _, ev := range e.records(audit.TypeVault) {
+		if ev.Code == "record_generated" && strings.Contains(ev.Message, "valid for 1 year, until "+cert.NotAfter.Format(time.DateOnly)) {
+			ok = true
+		}
+	}
+	if !ok {
+		t.Fatal("no audit record of the certificate's validity")
+	}
+}
+
+// The validity of a generated certificate is chosen from CertYears; any
+// other value is refused before anything is generated.
+func TestSecretGenerateCertValidity(t *testing.T) {
+	e := newPolicyEnv(t)
+	ctx := context.Background()
+	for _, years := range CertYears {
+		c, err := e.g.PrepareSecret(ctx, root, SecretForm{Op: SecretGenerateCert, Name: fmt.Sprintf("key:sp%d", years), CertYears: years})
+		if err != nil {
+			t.Fatalf("%d years: %v", years, err)
+		}
+		b, _ := pem.Decode([]byte(c.Record.Public))
+		cert, err := x509.ParseCertificate(b.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := e.clock.now().AddDate(years, 0, 0).UTC().Truncate(time.Second); !cert.NotAfter.Equal(want) || !c.Record.CertExpires.Equal(want) || c.CertYears != years {
+			t.Fatalf("%d years: not after %v, want %v", years, cert.NotAfter, want)
+		}
+	}
+	for _, years := range []int{-1, 4, 11, 100} {
+		if _, err := e.g.PrepareSecret(ctx, root, SecretForm{Op: SecretGenerateCert, Name: "key:bad", CertYears: years}); code(err) != CodeBadRequest || !strings.Contains(err.Error(), "validity") {
+			t.Fatalf("%d years: %v", years, err)
+		}
 	}
 }
 

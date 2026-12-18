@@ -87,15 +87,21 @@ const (
 const (
 	secretChangeTTL  = 15 * time.Minute
 	maxSecretChanges = 10
-	// CertValidity is the validity of a certificate generated in the gate.
-	// The gate warns before a certificate expires (minted.go).
-	CertValidity = 365 * 24 * time.Hour
-	certRSABits  = 3072
+	// DefaultCertYears is the validity of a certificate generated in the
+	// gate when the form names none. The gate warns before a certificate
+	// expires (minted.go).
+	DefaultCertYears = 1
+	certRSABits      = 3072
 	// maxNoteLen bounds the free description (the marker lines come on top).
 	maxNoteLen = 1024
 )
 
 var rePin = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// CertYears are the validities, in years, a certificate generated in the gate
+// may have. A longer one keeps a leaked key usable longer; an Entra
+// app-management policy may also refuse a long-lived credential.
+var CertYears = []int{1, 2, 3, 5, 10}
 
 // SecretRecord is a record as administrators see it: its binding and what
 // it means; never the secret.
@@ -159,6 +165,9 @@ type SecretForm struct {
 	Pin         string // a certificate's SHA-256 (hex, colons allowed)
 	Secret      []byte // SecretPut: the secret; SecretPassbolt: the armored private key
 	Passphrase  []byte // SecretPassbolt
+	// CertYears is the validity of a generated certificate (SecretGenerateCert),
+	// one of CertYears; 0: DefaultCertYears.
+	CertYears int
 }
 
 // SecretChange is a prepared change of a record, waiting for the
@@ -171,9 +180,11 @@ type SecretChange struct {
 	Record   SecretRecord // the record as it will be written, or (remove) as it is
 	// OpenPGP is the fingerprint of a Passbolt account key.
 	OpenPGP string
-	Hash    string
-	Created time.Time
-	Expires time.Time
+	// CertYears is the validity of a generated certificate, in years.
+	CertYears int
+	Hash      string
+	Created   time.Time
+	Expires   time.Time
 
 	oid    string
 	sealed *local.Sealed // nil for a removal
@@ -419,6 +430,7 @@ func (g *Gate) prepareSecret(p access.Principal, form SecretForm) (*SecretChange
 	}
 	e := local.Entry{Name: form.Name, Username: form.Username, URI: form.URI, AddedBy: p.Name, AddedByOID: p.OID}
 	var openpgp string
+	var certYears int
 	switch form.Op {
 	case SecretPut, SecretGenerateSSH, SecretGenerateCert:
 		e.Name = strings.TrimSpace(e.Name)
@@ -447,7 +459,14 @@ func (g *Gate) prepareSecret(p access.Principal, form SecretForm) (*SecretChange
 			if kind != string(vault.KindKey) {
 				return nil, errf(CodeBadRequest, "a certificate is generated for a key: record (a service principal's minted credentials)")
 			}
-			secret, public, err := generateCert(short, g.now())
+			certYears = form.CertYears
+			if certYears == 0 {
+				certYears = DefaultCertYears
+			}
+			if !slices.Contains(CertYears, certYears) {
+				return nil, errf(CodeBadRequest, "the certificate validity must be 1, 2, 3, 5 or 10 years")
+			}
+			secret, public, err := generateCert(short, g.now(), certYears)
 			if err != nil {
 				return nil, errf(CodeUnavailable, "the certificate could not be generated: %v", err)
 			}
@@ -479,7 +498,7 @@ func (g *Gate) prepareSecret(p access.Principal, form SecretForm) (*SecretChange
 	if err != nil && !errors.Is(err, local.ErrNotFound) {
 		return nil, g.vaultError(err)
 	}
-	c := &SecretChange{Op: form.Op, Name: e.Name, Replaces: prev != "", OpenPGP: openpgp, sealed: sealed, prev: prev,
+	c := &SecretChange{Op: form.Op, Name: e.Name, Replaces: prev != "", OpenPGP: openpgp, CertYears: certYears, sealed: sealed, prev: prev,
 		Record: secretRecordOf(sealed.Record(), g.conf())}
 	return g.keepSecretChange(p, c), nil
 }
@@ -604,11 +623,11 @@ func generateSSH(short string) (private []byte, public string) {
 }
 
 // generateCert makes what minted Entra credentials need (internal/mint): an
-// RSA key and a self-signed certificate for it, valid CertValidity from now.
+// RSA key and a self-signed certificate for it, valid years from now.
 // private is the key (PKCS #8) and the certificate in PEM, the record's
 // secret (the caller wipes it); public is the certificate alone, to upload to
 // the app registration.
-func generateCert(short string, now time.Time) (private []byte, public string, err error) {
+func generateCert(short string, now time.Time, years int) (private []byte, public string, err error) {
 	key, err := rsa.GenerateKey(rand.Reader, certRSABits)
 	if err != nil {
 		return nil, "", err
@@ -621,7 +640,7 @@ func generateCert(short string, now time.Time) (private []byte, public string, e
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: "agent-gate " + short},
 		NotBefore:    now.Add(-5 * time.Minute).UTC(),
-		NotAfter:     now.Add(CertValidity).UTC(),
+		NotAfter:     now.AddDate(years, 0, 0).UTC(),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
@@ -897,6 +916,14 @@ func (g *Gate) applySecretChange(ctx context.Context, p access.Principal, id, ha
 	return &cp, nil
 }
 
+// yearsText is "1 year" or "n years".
+func yearsText(n int) string {
+	if n == 1 {
+		return "1 year"
+	}
+	return fmt.Sprintf("%d years", n)
+}
+
 func secretAuditCode(c *SecretChange) string {
 	switch {
 	case c.Op == SecretRemove:
@@ -920,7 +947,7 @@ func secretAuditText(c *SecretChange, use passkey.CredentialUse) string {
 	case SecretGenerateSSH:
 		what = "generated in the gate (Ed25519 SSH key; the private key exists only in the store)"
 	case SecretGenerateCert:
-		what = fmt.Sprintf("generated in the gate (RSA key and self-signed certificate valid until %s; the private key exists only in the store)", r.CertExpires.UTC().Format(time.DateOnly))
+		what = fmt.Sprintf("generated in the gate (RSA key and self-signed certificate valid for %s, until %s; the private key exists only in the store)", yearsText(c.CertYears), r.CertExpires.UTC().Format(time.DateOnly))
 	case SecretPassbolt:
 		what = "put into the secret store: the Passbolt account key, OpenPGP fingerprint " + c.OpenPGP
 	default:

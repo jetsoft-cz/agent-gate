@@ -9,7 +9,8 @@ locks the gate until somebody unlocks it with a passkey, so there is nothing to 
 `VERSION` holds `MAJOR.MINOR` and is changed by hand in a pull request when the line changes. The workflow adds the
 PATCH: the highest existing tag `vMAJOR.MINOR.N` plus one, or `0` for a new line. Each merged pull request therefore
 gets its own version (`v1.0.1`, `v1.0.2`, …); changing `VERSION` to `1.1` makes the next merge `v1.1.0`. The `ci` check
-refuses a `VERSION` that is not `MAJOR.MINOR` or that goes down. Tags `v*` are created by the workflow only.
+refuses a `VERSION` that is not `MAJOR.MINOR` or that goes down. Tags `v*` are created by the workflow; do not create
+them by hand – a manual tag starts nothing, but a higher PATCH would shift the numbering of the next release.
 
 ## What a release contains
 
@@ -35,5 +36,6 @@ credentials). Then restart and unlock (deploy.md §15, *Upgrading*).
 ## Repository settings (main)
 
 A ruleset on `main`: pull request required, the `ci` check required, no force push, no deletion; squash merge is the
-only merge method; head branches are deleted after the merge. A ruleset on tags `v*` lets only the release workflow
-create them.
+only merge method; head branches are deleted after the merge. A ruleset on tags `v*` forbids moving and deleting them,
+so a published release keeps pointing to the commit it was built from. Creating tags is not restricted: a ruleset cannot
+exempt GitHub Actions in a repository, so forbidding creation would stop the release workflow too.
