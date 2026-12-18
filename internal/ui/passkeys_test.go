@@ -563,7 +563,7 @@ func TestStaticScriptsAndCSP(t *testing.T) {
 		}
 	}
 	if directives["script-src"] != "'self'" || directives["default-src"] != "'none'" || directives["connect-src"] != "'self'" ||
-		directives["form-action"] != "'self'" || directives["frame-ancestors"] != "'none'" || strings.Contains(got, "unsafe-eval") {
+		directives["form-action"] != "'self' https://login.microsoftonline.com" || directives["frame-ancestors"] != "'none'" || strings.Contains(got, "unsafe-eval") {
 		t.Fatalf("CSP %q", got)
 	}
 

@@ -14,6 +14,7 @@ import (
 
 	"github.com/jetsoft-cz/agent-gate/internal/approval"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
+	"github.com/jetsoft-cz/agent-gate/internal/entra"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey"
 )
 
@@ -92,8 +93,11 @@ func scripts() template.HTML {
 // styles only from our own origin (the static files; no inline script or
 // style, no eval), images only from our own origin (the favicon; icons are
 // inline SVG elements), fetch only to ourselves, forms only to ourselves, no
-// framing, no <base>.
-const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+// framing, no <base>. form-action also names the Entra authority: "Add a
+// passkey" is a form POST answered by a redirect to the Entra sign-in, and
+// Chromium applies form-action to the redirects of a form submission; with
+// 'self' alone it drops that navigation silently and the button does nothing.
+const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self' " + entra.DefaultAuthorityBase + "; frame-ancestors 'none'; base-uri 'none'"
 
 // staticFile is a file served under /admin/static/.
 type staticFile struct {

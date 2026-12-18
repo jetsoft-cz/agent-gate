@@ -214,7 +214,7 @@ func sessionCSRF(f *fixtureUI, c *fixtureClient) string {
 func TestCSPExact(t *testing.T) {
 	f := newFixtureUI()
 	c := f.client(t, &fixMember)
-	want := "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+	want := "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self' https://login.microsoftonline.com; frame-ancestors 'none'; base-uri 'none'"
 	for _, p := range []string{"/", "/passkeys", "/rw/" + idPrefixed, "/settings", "/static/nope.css"} {
 		resp, _ := c.get(t, path(p))
 		if got := resp.Header.Get("Content-Security-Policy"); got != want {
