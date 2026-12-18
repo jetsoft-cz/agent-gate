@@ -2,6 +2,7 @@
 # MAJOR.MINOR comes from VERSION, PATCH is the highest existing tag of that line + 1 (0 for a new line).
 # Builds binaries for four platforms and the container image, attests both, and publishes a GitHub Release
 # with the binaries, SHA256SUMS and deploy.json (image + digest). Deploying stays manual. See docs/releasing.md.
+# No vet or tests here: they ran in pr-gate, the required check of the pull request that made this commit.
 name: release
 
 on:
@@ -46,8 +47,6 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test ./...
 
       - name: binaries
         env:

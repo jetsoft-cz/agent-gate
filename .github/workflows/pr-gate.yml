@@ -1,5 +1,6 @@
-# CI for pull requests into main – the required check before a squash merge (docs/releasing.md).
-name: ci
+# pr-gate: the checks of a pull request into main (VERSION, vet, tests, cross-build, image) – the required
+# status check before a squash merge (docs/releasing.md). The only place the tests run: release does not repeat them.
+name: pr-gate
 
 on:
   pull_request:
@@ -9,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  ci:
+  pr-gate:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
