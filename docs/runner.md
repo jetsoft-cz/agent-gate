@@ -125,8 +125,10 @@ runner. A change of the identity key that nobody made is a warning sign in the s
 network allows it: the list in the file is the runner's own check, a firewall is a second one. Updates are installed by the site's
 people; the gate cannot update a runner. The gate side needs WebSockets passed through by whatever terminates TLS in front of it
 ([deploy.md](deploy.md) §4), and every runner must be able to reach the gate's URL **outbound on 443** (or the port in the URL) and
-trust the gate's certificate – a gate with a self-signed certificate is not reachable for a runner either. Runners have been tested
-in-process only; a runner against a gate on App Service (its WebSockets and their lifetime) is not verified yet ([deploy.md §16](deploy.md#16-what-has-not-been-verified)).
+trust the gate's certificate – a gate with a self-signed certificate is not reachable for a runner either. A runner against a gate on App Service has run since 2026-12-18 (Windows service, PAN-OS API through it, reads and
+approved writes). Up to v1.1.1 a stream was sometimes torn down without a WebSocket close, and the gate lost the end of a response
+(`failed to read frame header: EOF`) – also of a write that the destination had carried out; both sides now close streams with a
+close handshake. The lifetime of standing WebSockets on App Service is still not verified ([deploy.md §16](deploy.md#16-what-has-not-been-verified)).
 
 ## 7. Install as a service
 
