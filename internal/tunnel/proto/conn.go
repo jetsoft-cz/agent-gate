@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"sync"
 
 	"github.com/coder/websocket"
 )
@@ -60,4 +62,37 @@ func CloseCode(err error) (int, string) {
 		return int(ce.Code), ce.Reason
 	}
 	return -1, ""
+}
+
+// StreamConn is the byte stream of a stream connection (binary frames) as a
+// net.Conn, for both sides. Its Close ends the WebSocket with a close
+// handshake before it lets go of the connection.
+//
+// websocket.NetConn's own Close cancels the context of a Read in progress
+// first, and that tears the TCP connection down at once: then the peer can
+// see "failed to read frame header: EOF" instead of the end of the stream,
+// and a proxy in between (Azure App Service) may drop frames it has not
+// passed on yet – the last bytes of a response that the destination sent
+// just before it closed.
+func StreamConn(ctx context.Context, ws *websocket.Conn) net.Conn {
+	return &streamConn{Conn: websocket.NetConn(ctx, ws, websocket.MessageBinary), ws: ws}
+}
+
+type streamConn struct {
+	net.Conn
+	ws   *websocket.Conn
+	once sync.Once
+	err  error
+}
+
+func (c *streamConn) Close() error {
+	c.once.Do(func() {
+		// A close frame after everything written so far, and wait (bounded by
+		// the library) for the peer's: it ends the peer's reads with io.EOF.
+		c.err = c.ws.Close(websocket.StatusNormalClosure, "")
+		// releases the NetConn's contexts; the WebSocket is already closed,
+		// so its "use of closed network connection" says nothing new
+		c.Conn.Close()
+	})
+	return c.err
 }

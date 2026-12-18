@@ -1031,7 +1031,7 @@ func (h *Hub) serveStream(ws *websocket.Conn, src netip.Addr, gateNonce []byte, 
 		op.ch <- nil
 		return
 	}
-	sc.Conn = websocket.NetConn(ctx, ws, websocket.MessageBinary)
+	sc.Conn = proto.StreamConn(ctx, ws)
 	ws.SetReadLimit(proto.MaxFrame) // after NetConn, which lifts the limit
 	op.ch <- sc
 	select {

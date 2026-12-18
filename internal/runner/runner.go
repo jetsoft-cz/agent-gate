@@ -625,7 +625,7 @@ func (r *Runner) pipe(ctx context.Context, dest string, dc net.Conn, ws *websock
 	defer r.nStreams.Add(-1)
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	nc := websocket.NetConn(sctx, ws, websocket.MessageBinary)
+	nc := proto.StreamConn(sctx, ws)
 	ws.SetReadLimit(proto.MaxFrame) // after NetConn, which lifts the limit
 	r.log.printf("open %s", dest)
 	var last atomic.Int64

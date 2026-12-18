@@ -125,21 +125,23 @@ runner. A change of the identity key that nobody made is a warning sign in the s
 network allows it: the list in the file is the runner's own check, a firewall is a second one. Updates are installed by the site's
 people; the gate cannot update a runner. The gate side needs WebSockets passed through by whatever terminates TLS in front of it
 ([deploy.md](deploy.md) §4), and every runner must be able to reach the gate's URL **outbound on 443** (or the port in the URL) and
-trust the gate's certificate – a gate with a self-signed certificate is not reachable for a runner either. Runners have been tested
-in-process only; a runner against a gate on App Service (its WebSockets and their lifetime) is not verified yet ([deploy.md §16](deploy.md#16-what-has-not-been-verified)).
+trust the gate's certificate – a gate with a self-signed certificate is not reachable for a runner either. A runner against a gate on App Service has run since 2026-12-18 (Windows service, PAN-OS API through it, reads and
+approved writes). Up to v1.1.1 a stream was sometimes torn down without a WebSocket close, and the gate lost the end of a response
+(`failed to read frame header: EOF`) – also of a write that the destination had carried out; both sides now close streams with a
+close handshake. The lifetime of standing WebSockets on App Service is still not verified ([deploy.md §16](deploy.md#16-what-has-not-been-verified)).
 
 ## 7. Install as a service
 
 Releases carry ready binaries (`agent-gate_<version>_<os>_<arch>[.exe]`, linux and windows, amd64 and arm64) and a `SHA256SUMS`
-file, built by `.github/workflows/release.yml` from a tag `v*` – no release has been published yet, so until then build the binary
-yourself (`go build ./cmd/agent-gate`, or `GOOS=windows`). The same command installs the gate as a service
+file, built by `.github/workflows/release.yml` ([releasing.md](releasing.md)); `go build ./cmd/agent-gate` (or with `GOOS=windows`) builds
+the same binary from source. The same command installs the gate as a service
 ([deploy.md §4.4](deploy.md)); `--mode runner` makes it a runner. First write the runner's file (§1; its `gate_key` and
 the destinations come from the gate's Settings → Runners page).
 
 **Linux (systemd)**
 
 ```sh
-V=v1.0.0   # the release
+V=v1.1.2   # the release
 curl -fsSLO https://github.com/jetsoft-cz/agent-gate/releases/download/$V/agent-gate_${V}_linux_amd64
 curl -fsSLO https://github.com/jetsoft-cz/agent-gate/releases/download/$V/SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS          # must say: agent-gate_..._linux_amd64: OK
@@ -164,7 +166,7 @@ Options: `--name`, `--data`, `--account <user>`, `--no-start`.
 From an **elevated** PowerShell (the command refuses otherwise):
 
 ```powershell
-$V = "v1.0.0"
+$V = "v1.1.2"
 $base = "https://github.com/jetsoft-cz/agent-gate/releases/download/$V"
 New-Item -ItemType Directory "C:\Program Files\agent-gate" -Force
 Invoke-WebRequest "$base/agent-gate_${V}_windows_amd64.exe" -OutFile "$env:TEMP\agent-gate.exe"
@@ -181,10 +183,16 @@ Keep the binary in a directory only administrators can write (`C:\Program Files`
 `install` creates the service `agent-gate-runner` (automatic, delayed start; restarts after a failure after 5 s, 30 s and 2 min),
 the account `NT SERVICE\agent-gate-runner` (a virtual account that exists for this service alone – not LocalSystem, no password),
 the directory `%ProgramData%\agent-gate-runner` closed to **Administrators, SYSTEM and that account** (permissions not inherited; read
-back and checked after they are set) and copies the file there as `runner.toml`. The key (`runner.key`), the status file and the
+back and checked after they are set), copies the file there as `runner.toml` and registers the service with that copy (`--config` on
+the service's command line; a file already inside the data directory is used as it is). The key (`runner.key`), the status file and the
 service's log (`logs\agent-gate-runner.log`, 8 MB, three older files kept) live in that directory; start errors are also in the Windows
 Event Log (source `agent-gate`). Options: `--name`, `--data`, `--account` (e.g. a domain service account for a destination that needs
 one – then give the account the right *Log on as a service*), `--no-start`.
+
+*Up to v1.1.1* the service was registered with the original path of the file: it read the file there and created `runner.key` and
+the status file beside it, outside the closed directory. `sc.exe qc agent-gate-runner` shows it in `BINARY_PATH_NAME`. To repair: `service
+uninstall --mode runner`, then `service install` again with this version (or, with v1.1.1, with the file moved into
+`%ProgramData%\agent-gate-runner` first); delete the old key and status files, and approve the new runner id on the gate (remove the old one).
 
 **Updating the binary:** download and verify the new one as above, then `service stop --mode runner`, replace the file,
 `service start --mode runner` (Linux: `sudo systemctl restart agent-gate-runner` after replacing it). The key, the id and the approval stay.
