@@ -27,9 +27,20 @@ type pkEnv struct {
 	hits func() []hit
 }
 
-// newPasskeyEnv is a gate with a passkey store; alice and erin
-// are activated.
+// newPasskeyEnv is a gate with a passkey store whose targets all require
+// the passkey at approval; alice and erin are activated.
 func newPasskeyEnv(t *testing.T) *pkEnv {
+	t.Helper()
+	e := newPasskeyEnvOptional(t)
+	for name := range e.g.conf().Targets {
+		requirePasskey(e.g, name, true)
+	}
+	return e
+}
+
+// newPasskeyEnvOptional is newPasskeyEnv with the targets as configured:
+// approving needs no passkey (the default).
+func newPasskeyEnvOptional(t *testing.T) *pkEnv {
 	t.Helper()
 	srv, hits := recorder(t, func(string) int { return 200 })
 	e := newEnv(t, srv.URL)
@@ -42,6 +53,9 @@ func newPasskeyEnv(t *testing.T) *pkEnv {
 	activate(t, e.g, erin)
 	return &pkEnv{env: e, dir: dir, rec: rec, hits: hits}
 }
+
+// requirePasskey sets a target's approval_passkey (tests: before use).
+func requirePasskey(g *Gate, name string, on bool) { g.SetPasskeyAtApproval(name, on) }
 
 func (e *pkEnv) register(t *testing.T, p access.Principal, a *passkeytest.Authenticator, label string) passkey.Credential {
 	t.Helper()
@@ -350,31 +364,79 @@ func TestPasskeyStoreBroken(t *testing.T) {
 	}
 }
 
-// [approval] passkey = "off" and a target's approval_passkey are gone
-// (0006): a configuration with either does not load, and there is no
-// approval without a passkey on any target.
-func TestPasskeyAlwaysRequired(t *testing.T) {
+// Whether approving needs a passkey is the target's approval_passkey:
+// [approval] stays gone, a target takes only "required" (or nothing), a
+// target without it is approved with a click (audited as such), one with it
+// only with the passkey – and a request is decided by its targets as they
+// are when it is approved.
+func TestPasskeyPerTarget(t *testing.T) {
 	for _, extra := range []string{"\n[approval]\npasskey = \"off\"\n", "\n[approval]\npasskey = \"required\"\n"} {
 		c := strings.ReplaceAll(cfgTemplate, "BASE", "http://127.0.0.1:1") + extra
 		if _, err := loadConfigText(t, c); err == nil || !strings.Contains(err.Error(), "approval.passkey") {
 			t.Fatalf("%q: %v", extra, err)
 		}
 	}
-	c := strings.Replace(strings.ReplaceAll(cfgTemplate, "BASE", "http://127.0.0.1:1"), "[targets.short]\n", "[targets.short]\napproval_passkey = \"off\"\n", 1)
+	base := strings.ReplaceAll(cfgTemplate, "BASE", "http://127.0.0.1:1")
+	c := strings.Replace(base, "[targets.short]\n", "[targets.short]\napproval_passkey = \"off\"\n", 1)
 	if _, err := loadConfigText(t, c); err == nil || !strings.Contains(err.Error(), "approval_passkey") {
-		t.Fatalf("approval_passkey: %v", err)
+		t.Fatalf("approval_passkey = off: %v", err)
 	}
-	e := newPasskeyEnv(t)
-	for _, target := range []string{"api", "short"} {
+	c = strings.Replace(base, "[targets.short]\n", "[targets.short]\napproval_passkey = \"required\"\n", 1)
+	cfg, err := loadConfigText(t, c)
+	if err != nil || !cfg.Targets["short"].PasskeyAtApproval() || cfg.Targets["api"].PasskeyAtApproval() {
+		t.Fatalf("approval_passkey = required: %v", err)
+	}
+
+	e := newPasskeyEnvOptional(t)
+	requirePasskey(e.g, "short", true)
+	submit := func(target string) *approval.Request {
 		r, err := e.g.RWRequest(context.Background(), alice, target, []approval.Step{httpStep("POST", "/x", "")}, "s")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if need, _ := e.g.PasskeyNeeded(alice, r); !need {
-			t.Fatalf("%s: PasskeyNeeded false", target)
-		}
-		e.mustRefuse(t, target+" without a passkey", alice, r, nil, CodePasskeyRequired)
+		return r
 	}
+
+	// required: refused without the passkey, never a click
+	rs := submit("short")
+	if need, _ := e.g.PasskeyNeeded(alice, rs); !need {
+		t.Fatal("short: PasskeyNeeded false")
+	}
+	e.mustRefuse(t, "short without a passkey", alice, rs, nil, CodePasskeyRequired)
+
+	// the default: a click, without any passkey registered
+	ra := submit("api")
+	if need, err := e.g.PasskeyNeeded(alice, ra); need || err != nil {
+		t.Fatalf("api: PasskeyNeeded %v %v", need, err)
+	}
+	done, err := e.g.ApproveWithPasskey(context.Background(), alice, ra.ID, ra.Hash, nil)
+	if err != nil {
+		t.Fatalf("api with a click: %v", err)
+	}
+	<-done
+	var approved bool
+	for _, ev := range e.rec.all() {
+		if ev.Type == audit.TypeRWDecision && ev.Request == ra.ID && ev.Code == "approved" && strings.Contains(ev.Message, "without a passkey") {
+			approved = true
+		}
+	}
+	if !approved {
+		t.Fatal("no approval record saying it was without a passkey")
+	}
+
+	// still the activation and the requester: a click by somebody else, or
+	// without a live activation, is refused as before
+	rb := submit("api")
+	if _, err := e.g.ApproveWithPasskey(context.Background(), erin, rb.ID, rb.Hash, nil); code(err) != CodeNotFound {
+		t.Fatalf("erin approves alice's request: %v", err)
+	}
+
+	// material handed over anyway is verified: a broken proof never passes
+	e.mustRefuse(t, "api with a bogus proof", alice, rb, &PasskeyProof{Pending: []byte("x"), Response: []byte("y")}, CodePasskeyFailed)
+
+	// switched on later: the pending request needs the passkey now
+	requirePasskey(e.g, "api", true)
+	e.mustRefuse(t, "api after it was switched on", alice, rb, nil, CodePasskeyRequired)
 }
 
 // The pre-existing order holds: no rights → not_found, not active →

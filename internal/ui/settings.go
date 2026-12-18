@@ -94,6 +94,7 @@ host_key    = "ssh-ed25519 AAAA…"
 # via       = "site-a"   # an approved runner (Settings → Runners); default "internal"
 ro = { mode = "ssh-allowlist", user = "claude-ro", credential = "name-ro", allowlist = "linux-read" }
 rw = { user = "claude-rw", credential = "name-rw" }
+# approval_passkey = "required"   # approving each write needs your passkey; default: a click while the target is active
 `
 
 const exampleHTTP = `kind        = "http"
@@ -104,6 +105,7 @@ base_url    = "https://192.168.1.12:8123"
 # via = "site-a"   # an approved runner (Settings → Runners); default "internal"
 ro = { mode = "http-get", credential = "name", auth = "bearer" }
 rw = { credential = "name", auth = "bearer" }
+# approval_passkey = "required"   # approving each write needs your passkey; default: a click while the target is active
 `
 
 // policySection is one kind's list on the settings page.

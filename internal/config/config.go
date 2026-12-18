@@ -270,9 +270,11 @@ type Target struct {
 	// UnlockTTL optionally shortens (or, up to max_ttl, lengthens) how long a
 	// person's activation opens this target; 0 = [unlock] default_ttl.
 	UnlockTTL Duration `toml:"unlock_ttl,omitempty"`
-	// ApprovalPasskey is the former per-target override of [approval]
-	// passkey; parsed only to refuse it (Validate) or to drop it with a note
-	// (ParseImport).
+	// ApprovalPasskey is whether approving a write on this target needs the
+	// approver's passkey gesture, bound to the request: "required", or ""
+	// (the default) – then approving is a click of the signed-in requester
+	// with a live activation of the target. Changing it is a policy change,
+	// which always needs a passkey (PasskeyAtApproval).
 	ApprovalPasskey string `toml:"approval_passkey,omitempty"`
 	// AgentNotes is free text written by the operator for agents (e.g. "Home
 	// Assistant REST API; states are under /api/states"), shown verbatim –
@@ -958,8 +960,8 @@ func (c *Config) validateTarget(name string, t Target, maxTTL time.Duration) []e
 	if d := t.UnlockTTL.Duration; d != 0 && (d < time.Minute || d > maxTTL) {
 		add("unlock_ttl must be between 1m and unlock.max_ttl (%s)", maxTTL)
 	}
-	if t.ApprovalPasskey != "" {
-		add("approval_passkey is no longer used: approving a write always needs the approver's passkey (0006) – remove it")
+	if t.ApprovalPasskey != "" && t.ApprovalPasskey != PasskeyRequired {
+		add("approval_passkey must be %q or left out (approving with a click), got %q", PasskeyRequired, t.ApprovalPasskey)
 	}
 	if err := CheckAgentNotes(t.AgentNotes); err != nil {
 		add("%v", err)
@@ -1467,6 +1469,15 @@ type Runner struct {
 	// Description is a note of the administrator (one line).
 	Description string `toml:"description,omitempty"`
 }
+
+// PasskeyRequired is the value of targets.*.approval_passkey that makes
+// approving a write on the target need the approver's passkey.
+const PasskeyRequired = "required"
+
+// PasskeyAtApproval reports whether approving a write on this target needs
+// the approver's passkey gesture (approval_passkey = "required"); without it
+// the signed-in requester approves with a click during a live activation.
+func (t Target) PasskeyAtApproval() bool { return t.ApprovalPasskey == PasskeyRequired }
 
 // ViaRunner returns the runner a target is reached through ("" for the
 // gate's own dial).

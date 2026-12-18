@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -13,14 +14,15 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/access"
 	"github.com/jetsoft-cz/agent-gate/internal/approval"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
+	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey"
 	"github.com/jetsoft-cz/agent-gate/internal/vault/local"
 )
 
 // ── passkey at approval ─────────────────────────────────────────────────────
 //
-// Where the configuration requires it ([approval] passkey, per target
-// approval_passkey; config.PasskeyRequired), approving a write request needs
+// Where a target of the request requires it (approval_passkey = "required";
+// config.Target.PasskeyAtApproval), approving a write request needs
 // a user-verified WebAuthn assertion bound to that request's id and content
 // hash (internal/passkey). The check lives here, in Approve, not in the UI:
 // every entry point that approves goes through approve(), which decides from
@@ -78,6 +80,21 @@ func (g *Gate) SetPasskeyStateDir(dir string) {
 	g.pk.dir, g.pk.svc = dir, nil
 	g.pk.mu.Unlock()
 }
+
+// SetPasskeyAtApproval sets a target's approval_passkey in the
+// configuration in effect, bypassing the sealed policy. Tests only; call
+// before use.
+func (g *Gate) SetPasskeyAtApproval(target string, required bool) {
+	t := g.conf().Targets[target]
+	t.ApprovalPasskey = ""
+	if required {
+		t.ApprovalPasskey = config.PasskeyRequired
+	}
+	g.conf().Targets[target] = t
+}
+
+// TargetNames lists the targets of the configuration in effect. Tests only.
+func (g *Gate) TargetNames() []string { return slices.Sorted(maps.Keys(g.conf().Targets)) }
 
 // SetClock replaces the gate's clock (activation guard, audit budget,
 // passkey ceremonies). Tests only; call before use.
@@ -197,13 +214,29 @@ func passkeyDetail(err error) string {
 	return ""
 }
 
-// PasskeyNeeded reports, for display, whether p can approve r with a
-// passkey: approving always needs one (0006: there is no way to turn it
-// off). It is a CodePasskeyRequired error if p has none registered,
-// CodePasskeyUnavailable if the store cannot be used. The first result is
-// always true (kept for the callers' display logic). ApproveWithPasskey
-// decides again by itself.
+// passkeyAtApproval reports whether approving r needs the approver's passkey:
+// when any target of r sets approval_passkey = "required" – or is no longer
+// defined (fail closed; such a request cannot be approved anyway). Callers
+// that decide hold defMu or accept a display answer.
+func (g *Gate) passkeyAtApproval(r *approval.Request) bool {
+	c := g.conf()
+	for _, name := range r.Targets() {
+		t, ok := c.Targets[name]
+		if !ok || t.PasskeyAtApproval() {
+			return true
+		}
+	}
+	return false
+}
+
+// PasskeyNeeded reports, for display, whether approving r needs a passkey
+// (the targets' approval_passkey) and, if so, whether p can give one: a
+// CodePasskeyRequired error if p has none registered, CodePasskeyUnavailable
+// if the store cannot be used. ApproveWithPasskey decides again by itself.
 func (g *Gate) PasskeyNeeded(p access.Principal, r *approval.Request) (bool, error) {
+	if !g.passkeyAtApproval(r) {
+		return false, nil
+	}
 	svc, err := g.passkeyService()
 	if err != nil {
 		return true, errPasskeyUnavailable(err)

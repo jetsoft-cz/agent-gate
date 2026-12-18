@@ -97,21 +97,36 @@ func TestAllowedSources(t *testing.T) {
 	}
 }
 
-// Approval always needs a passkey (0006): [approval] passkey and a target's
-// approval_passkey are refused with a message saying so, whatever their
-// value; the URL's host must be usable as a WebAuthn RP ID anyway
-// (unlocking needs a passkey).
-func TestPasskeySettingsGone(t *testing.T) {
+// [approval] passkey is refused whatever its value (0006); whether approving
+// needs a passkey is a target's approval_passkey, "required" or nothing.
+// The URL's host must be usable as a WebAuthn RP ID anyway (unlocking needs
+// a passkey).
+func TestPasskeySettings(t *testing.T) {
 	const target = `unlock_ttl  = "1h"`
 	for _, v := range []string{"off", "required"} {
 		if _, err := loadMutated(t, "[unlock]\n", "[approval]\npasskey = \""+v+"\"\n\n[unlock]\n"); err == nil || !strings.Contains(err.Error(), "approval.passkey") {
 			t.Errorf("[approval] passkey = %q: %v", v, err)
 		}
-		if _, err := loadMutated(t, target, target+"\napproval_passkey = \""+v+"\""); err == nil || !strings.Contains(err.Error(), "approval_passkey is no longer used") {
+	}
+	for _, v := range []string{"off", "Required", "yes"} {
+		if _, err := loadMutated(t, target, target+"\napproval_passkey = \""+v+"\""); err == nil || !strings.Contains(err.Error(), `approval_passkey must be "required"`) {
 			t.Errorf("approval_passkey = %q: %v", v, err)
 		}
 	}
-	c, err := Load(example)
+	c, err := loadMutated(t, target, target+"\napproval_passkey = \"required\"")
+	if err != nil {
+		t.Fatalf("approval_passkey = required: %v", err)
+	}
+	var on int
+	for _, tg := range c.Targets {
+		if tg.PasskeyAtApproval() {
+			on++
+		}
+	}
+	if on != 1 {
+		t.Errorf("%d targets require the passkey, want 1", on)
+	}
+	c, err = Load(example)
 	if err != nil {
 		t.Fatal(err)
 	}

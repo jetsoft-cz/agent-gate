@@ -221,8 +221,9 @@ func (s *Server) rwApprove(w http.ResponseWriter, r *http.Request, ss *session) 
 	// every finish attempt takes the approval ceremony out of the session,
 	// whatever happens next (one use)
 	c := s.takeApproval(ss)
-	// approval always needs the passkey: without its response the gate
-	// refuses (passkey_required)
+	// where a target requires the passkey, the gate refuses an approval
+	// without its response (passkey_required); elsewhere the plain form is
+	// enough
 	var proof *gate.PasskeyProof
 	if resp := r.PostFormValue("passkey"); resp != "" {
 		proof = &gate.PasskeyProof{Response: []byte(resp), PRF: r.PostFormValue("prf")}
@@ -260,15 +261,19 @@ func (s *Server) rwReject(w http.ResponseWriter, r *http.Request, ss *session) {
 }
 
 // rwLists splits requests for a page: every pending one in full, the most
-// recent others (at most max) as a history.
-func (s *Server) rwLists(ss *session, reqs []*approval.Request, max int) (pending, history []rwView) {
+// recent others (at most max) as a history; more reports that there are
+// older finished ones than those listed.
+func (s *Server) rwLists(ss *session, reqs []*approval.Request, max int) (pending, history []rwView, more bool) {
 	for _, r := range reqs {
-		if r.State == approval.Pending {
+		switch {
+		case r.State == approval.Pending:
 			pending = append(pending, s.view(ss, r))
-		} else if len(history) < max {
+		case len(history) < max:
 			v := s.view(ss, r)
 			v.Open = true // inside the row's own disclosure: the whole card at once
 			history = append(history, v)
+		default:
+			more = true
 		}
 	}
 	return

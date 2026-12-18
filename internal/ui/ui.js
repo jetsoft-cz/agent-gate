@@ -39,9 +39,15 @@
     return text;
   }
 
+  // The listener is delegated (one on the document, as for unlock below): the
+  // live updates replace cards – a pending request's card arrives after the
+  // page loaded, and its own page re-renders its region – and a listener
+  // bound to the buttons present at load would leave the new ones dead.
   function wire(selector, run) {
-    document.querySelectorAll(selector).forEach(function (btn) {
-      btn.addEventListener("click", async function () {
+    document.addEventListener("click", async function (e) {
+      const btn = e.target.closest ? e.target.closest(selector) : null;
+      if (!btn || btn.disabled) { return; }
+      {
         const form = document.getElementById(btn.getAttribute("data-form"));
         if (!form) { return; }
         if (!window.PublicKeyCredential || !window.agentGatePasskey) {
@@ -60,13 +66,22 @@
         setStatus(btn, "waiting for your passkey…");
         try {
           const options = await begin(btn.getAttribute("data-begin"), form);
-          form.elements[btn.getAttribute("data-field")].value = await run(options, form);
-          form.submit();
-        } catch (e) {
-          setStatus(btn, "not done: " + (e && e.message ? e.message : String(e)));
+          const value = await run(options, form);
+          // a live update may have replaced the card (and this form) meanwhile
+          const f = form.isConnected ? form : (document.getElementById(btn.getAttribute("data-form")) || form);
+          if (f !== form) {
+            f.querySelectorAll("input[type=hidden]").forEach(function (i) {
+              const o = form.elements[i.name];
+              if (o && o.value && !i.value) { i.value = o.value; }
+            });
+          }
+          f.elements[btn.getAttribute("data-field")].value = value;
+          f.submit();
+        } catch (err) {
+          setStatus(btn, "not done: " + (err && err.message ? err.message : String(err)));
           btn.disabled = false;
         }
-      });
+      }
     });
   }
 

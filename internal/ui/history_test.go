@@ -21,10 +21,10 @@ type withFiles struct {
 func (w withFiles) History(f func(audit.Event) bool) error { return w.files.History(f) }
 
 // History lists the audit records from the files on disk – also those from
-// before a restart, which the in-memory buffer no longer has – 50 at a time
-// with "Show older events", only the person's own (everybody's with "View
-// all"), and the search narrows them: every word, any field, any case, the
-// search kept by the paging links.
+// before a restart, which the in-memory buffer no longer has – 100 at a time
+// with "Show older events", in one long page (no scroll box), only the
+// person's own (everybody's with "View all"), and the search narrows them:
+// every word, any field, any case, the search kept by the paging links.
 func TestHistoryEventsFromDiskAndSearch(t *testing.T) {
 	e := setup(t)
 	dir := t.TempDir()
@@ -34,8 +34,8 @@ func TestHistoryEventsFromDiskAndSearch(t *testing.T) {
 	}
 	t.Cleanup(func() { l.Close() })
 	old := time.Date(2026, 10, 1, 9, 0, 0, 0, time.Local)
-	for i := range 60 {
-		l.Record(audit.Event{Time: old.Add(time.Duration(i) * time.Minute), Type: audit.TypeRO, Principal: alice.OID, PrincipalName: "Alice", Target: "box", Command: fmt.Sprintf("uptime-%02d", i)})
+	for i := range 120 {
+		l.Record(audit.Event{Time: old.Add(time.Duration(i) * time.Minute), Type: audit.TypeRO, Principal: alice.OID, PrincipalName: "Alice", Target: "box", Command: fmt.Sprintf("uptime-%03d", i)})
 	}
 	l.Record(audit.Event{Time: old.Add(-24 * time.Hour), Type: audit.TypeRWRequest, Principal: alice.OID, PrincipalName: "Alice", Target: "box",
 		Command: "systemctl restart Kafka", Message: "the broker hangs"})
@@ -44,15 +44,18 @@ func TestHistoryEventsFromDiskAndSearch(t *testing.T) {
 
 	a := e.signedIn(t, alice)
 	_, page := a.get(t, "/history")
-	if !strings.Contains(page, "from the audit log on disk") || strings.Count(page, `class="ev-row`) != 50 ||
-		!strings.Contains(page, "uptime-59") || strings.Contains(page, "uptime-09") {
+	if !strings.Contains(page, "from the audit log on disk") || strings.Count(page, `class="ev-row`) != 100 ||
+		!strings.Contains(page, "uptime-119") || strings.Contains(page, "uptime-019") {
 		t.Fatalf("first page: %d rows", strings.Count(page, `class="ev-row`))
 	}
-	if !strings.Contains(page, `href="`+path("/history")+`?events=100#events"`) {
+	if strings.Contains(page, "table-wrap scroll") {
+		t.Error("History lists events in a scroll box")
+	}
+	if !strings.Contains(page, `href="`+path("/history")+`?events=200#events"`) {
 		t.Error("no Show older events link")
 	}
-	_, page = a.get(t, "/history?events=100")
-	if strings.Count(page, `class="ev-row`) != 61 || !strings.Contains(page, "Kafka") || strings.Contains(page, "bobs-only-file") {
+	_, page = a.get(t, "/history?events=200")
+	if strings.Count(page, `class="ev-row`) != 121 || !strings.Contains(page, "Kafka") || strings.Contains(page, "bobs-only-file") {
 		t.Errorf("all of Alice's records: %d rows", strings.Count(page, `class="ev-row`))
 	}
 	if strings.Contains(page, "Show older events") {
@@ -60,7 +63,7 @@ func TestHistoryEventsFromDiskAndSearch(t *testing.T) {
 	}
 
 	// the search: every word, any case, any field (command and reason)
-	for q, want := range map[string]int{"kafka": 1, "RESTART broker": 1, "kafka nothing": 0, "uptime-5": 10} {
+	for q, want := range map[string]int{"kafka": 1, "RESTART broker": 1, "kafka nothing": 0, "uptime-05": 10} {
 		_, page := a.get(t, "/history?q="+url.QueryEscape(q))
 		if n := strings.Count(page, `class="ev-row`); n != want {
 			t.Errorf("search %q: %d rows, want %d", q, n, want)
@@ -74,7 +77,7 @@ func TestHistoryEventsFromDiskAndSearch(t *testing.T) {
 	}
 	// paging keeps the search; the fragment is the page's region
 	_, page = a.get(t, "/history?q=uptime")
-	if !strings.Contains(page, `href="`+path("/history")+`?events=100&amp;q=uptime#events"`) {
+	if !strings.Contains(page, `href="`+path("/history")+`?events=200&amp;q=uptime#events"`) {
 		t.Error("Show older events drops the search")
 	}
 	if _, frag := a.get(t, "/history?q=kafka&fragment=events"); strings.Count(frag, `class="ev-row`) != 1 || !strings.Contains(page+frag, frag) {

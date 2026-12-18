@@ -62,6 +62,11 @@ func pkSetup(t *testing.T, required bool) *env {
 	t.Helper()
 	e := setup(t)
 	e.Gate.SetPasskeyStateDir(t.TempDir())
+	if required {
+		for _, name := range e.Gate.TargetNames() {
+			e.Gate.SetPasskeyAtApproval(name, true)
+		}
+	}
 	return e
 }
 
@@ -332,6 +337,24 @@ func TestPasskeyLogoutClearsCeremony(t *testing.T) {
 	e.ui.mu.Unlock()
 	if !gone {
 		t.Fatal("logout left ceremony state")
+	}
+}
+
+// A target without approval_passkey (the default) is approved with a click
+// of the requester while the target is active: the plain form, no passkey
+// registered, no ceremony.
+func TestClickApprovalInUI(t *testing.T) {
+	e := pkSetup(t, false)
+	b := e.signedIn(t, alice)
+	r := e.request(t, alice, "api", "x")
+	b.unlock(t, url.Values{"otp": {gatetest.OTP}})
+	_, page := b.get(t, "/rw/"+r.ID)
+	if !strings.Contains(page, "Approve and run") || strings.Contains(page, "Approve with passkey") || strings.Contains(page, "none registered") {
+		t.Fatalf("page: %s", page)
+	}
+	b.action(t, "/rw/"+r.ID+"/approve", url.Values{"hash": {r.Hash}})
+	if st := e.state(t, r.ID); st == approval.Pending {
+		t.Fatalf("still %s after the click", st)
 	}
 }
 
