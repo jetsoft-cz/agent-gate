@@ -120,7 +120,7 @@ var Codes = []CodeInfo{
 		Retry:   "After reviewing the current state.",
 		Action:  "The administrator reviews the page and saves again."},
 	{Code: CodePasskeyRequired,
-		Meaning: "Approving this request needs a passkey gesture of the human.",
+		Meaning: "Approving this request needs a passkey gesture of the human (a target of it requires one).",
 		Retry:   "With the passkey.",
 		Action:  "Nothing for the agent: the human approves with their passkey (and registers one first if they have none)."},
 	{Code: CodePasskeyFailed,

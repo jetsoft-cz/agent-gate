@@ -13,7 +13,7 @@ The agent asks, the gate holds the secrets and executes, the human decides.
 - **Keys live in the gate's own store, opened by a passkey** – an encrypted file in the gate's volume. A person unlocks with their passkey; the gate gets the keys only then, and keeps them in memory for a limited time. Passbolt can be added as an extra source of credentials behind the passkey.
 - **Two paths** – a read (`ro`) goes straight to the target; a write (`rw`) waits in the gate for a human.
 - **Private networks need no VPN** – a small **runner** inside the network connects *out* to the gate and opens TCP connections only to destinations on its own list. SSH and TLS still end in the gate, so a runner sees ciphertext and holds no credential ([docs/runner.md](docs/runner.md)).
-- **The person stands outside the agent's zone** – approval happens only in the browser under `/admin`, with a passkey gesture bound to that exact request; the MCP side has no tool to approve.
+- **The person stands outside the agent's zone** – approval happens only in the browser under `/admin`, by the requester during their live activation – with a passkey gesture bound to that exact request on targets that require it (`approval_passkey = "required"`); the MCP side has no tool to approve.
 
 The agent connects to `/mcp` signed in as the person it works for; `/mcp`, `/admin` and the runners' endpoints are served on one address. Identities and roles come from Microsoft Entra ID. The components inside the gate are described in [docs/design.md](docs/design.md).
 
@@ -48,7 +48,7 @@ Only the person whose agent asked can approve, and only while their access to th
 |---|---|---|---|
 | Secrets | never | in memory only, for a limited time | unlocks their own access with a passkey |
 | Reads (`ro`) | asks | runs at once, over a path that cannot write | – |
-| Writes (`rw`) | only proposes | holds, then executes verbatim after approval | approves their own requests with a passkey |
+| Writes (`rw`) | only proposes | holds, then executes verbatim after approval | approves their own requests (with a passkey where the target requires it) |
 | Targets | sees only those the person has a role for | decides in one place | by Entra app roles |
 | Policy (targets, filters, assignments) | cannot change it | stores it sealed, applies it | an administrator changes it in the browser, each change confirmed with a passkey |
 
@@ -63,7 +63,7 @@ The screenshots come from the UI preview with fixture data (`go test ./internal/
 ## Features
 
 - **`ro` – reads** run immediately, but only over a path that cannot write (a read-only account on the target, HTTP `GET`, an allowlist of read-only programs).
-- **`rw` – writes** are generic (any command / HTTP request), but always wait until the person whose agent asked approves the **verbatim** content in the UI, with a passkey gesture bound to that request.
+- **`rw` – writes** are generic (any command / HTTP request), but always wait until the person whose agent asked approves the **verbatim** content in the UI – with a click while the target is active, or with a passkey gesture bound to that request on targets that require it.
 - **Deploying files from git (`put_file`)** – the agent names a file in a configured repository at a full commit SHA and its destination; the gate fetches the content itself, the person approves a diff against the file on the target, and exactly those bytes are written – atomically, and only if the target file is still what was shown.
 - **People, not profiles** – people sign in with Microsoft Entra ID, in the UI and from MCP clients (the agent signs in as the person it works for). Entra app roles `agent-gate-scope-<name>` map to targets with `ro` or `rw`; a target without a right is invisible.
 - **Secrets** are kept in the gate's own encrypted store and entered in the browser, write-only; an SSH key or a service principal's certificate can be **generated inside the gate** so that it never exists anywhere else. Each record names where it may be used, and the gate hands it out nowhere else. A person unlocks with a passkey (WebAuthn PRF); Passbolt can be an extra source behind it. Keys are kept in memory only, per person and per target for a limited time.

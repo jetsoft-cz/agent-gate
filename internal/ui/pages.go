@@ -86,7 +86,9 @@ type pageData struct {
 	ViewAll     bool // an administrator with "View all" on: everybody's requests and events
 	Events      []audit.Event
 	EventsCap   int                 // at most this many events are listed (the page's ?events=)
+	EventsStep  int                 // the first step of events and of each "Show older events"
 	EventsOlder int                 // ?events= of the "Show older events" link; 0: nothing older
+	ReqOlder    int                 // History: ?requests= of the "Show older requests" link; 0: nothing older
 	Forward     *audit.ForwardState // "View all": the audit forwarder, nil when off
 	HistoryCap  int                 // at most this many finished requests are listed
 	Page        string              // the page's own path ("/" or "/history"), for the events links
@@ -96,14 +98,40 @@ type pageData struct {
 }
 
 // EventsExpanded reports whether older events than the first step are shown.
-func (d pageData) EventsExpanded() bool { return d.EventsCap > eventsStep }
+func (d pageData) EventsExpanded() bool { return d.EventsCap > d.EventsStep }
+
+// RequestsExpanded reports whether History lists older requests than its
+// first step.
+func (d pageData) RequestsExpanded() bool { return d.OnHistory && d.HistoryCap > historyStep }
 
 // EventsURL is the page's own URL listing n events (0: the first step), the
-// search kept, anchored at the events.
+// search and the number of requests kept, anchored at the events.
 func (d pageData) EventsURL(n int) string {
+	reqs := 0
+	if d.RequestsExpanded() {
+		reqs = d.HistoryCap
+	}
+	return d.pageURL(n, reqs) + "#events"
+}
+
+// RequestsURL is History's own URL listing n finished requests (0: the
+// first step), the search and the number of events kept, anchored at the
+// requests.
+func (d pageData) RequestsURL(n int) string {
+	events := 0
+	if d.EventsExpanded() {
+		events = d.EventsCap
+	}
+	return d.pageURL(events, n) + "#requests"
+}
+
+func (d pageData) pageURL(events, requests int) string {
 	v := url.Values{}
-	if n > 0 {
-		v.Set("events", strconv.Itoa(n))
+	if events > 0 {
+		v.Set("events", strconv.Itoa(events))
+	}
+	if requests > 0 {
+		v.Set("requests", strconv.Itoa(requests))
 	}
 	if d.Query != "" {
 		v.Set("q", d.Query)
@@ -112,7 +140,7 @@ func (d pageData) EventsURL(n int) string {
 	if q := v.Encode(); q != "" {
 		u += "?" + q
 	}
-	return u + "#events"
+	return u
 }
 
 // TargetsOpen counts the targets whose access is open now.
@@ -176,12 +204,14 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request, ss *session) {
 // History is the page with the whole record: every request the gate keeps in
 // memory (since it started; up to fullHistory) that is no longer pending,
 // and the audit records from the daily files on disk – also those from
-// before the last restart – 50 at a time with "Show older events". A
-// full-text search (?q=) narrows both lists. The same "View all" rules and
-// live regions as the dashboard.
+// before the last restart. Both lists are one long page without scroll
+// boxes, historyStep rows at first and historyStep more with each "Show
+// older …" link (?requests=N, ?events=N); finding something old is the
+// full-text search (?q=), which narrows both lists. The same "View all"
+// rules and live regions as the dashboard.
 func (s *Server) historyPage(w http.ResponseWriter, r *http.Request, ss *session) {
 	d := pageData{header: s.liveHeader(r, ss, "History", "history", "history")}
-	d.HistoryCap, d.Page, d.OnHistory = fullHistory, "/history", true
+	d.HistoryCap, d.Page, d.OnHistory = stepLimit(r, "requests", historyStep, fullHistory), "/history", true
 	d.Query = searchQuery(r)
 	s.lists(r, ss, &d)
 	d.Pending = nil // the History page lists only finished requests
@@ -211,18 +241,25 @@ func (s *Server) lists(r *http.Request, ss *session, d *pageData) {
 		}
 		reqs = hit
 	}
-	d.Pending, d.History = s.rwLists(ss, reqs, d.HistoryCap)
+	var more bool
+	d.Pending, d.History, more = s.rwLists(ss, reqs, d.HistoryCap)
 	if d.OnHistory {
-		d.EventsCap = eventsLimit(r, historyEventsMax)
+		if more && d.HistoryCap < fullHistory {
+			d.ReqOlder = min(d.HistoryCap+historyStep, fullHistory)
+		}
+		d.EventsStep = historyStep
+		d.EventsCap = stepLimit(r, "events", historyStep, historyEventsMax)
 		d.Events, d.EventsOlder, d.FromLog = s.loggedEvents(ss, d.ViewAll, d.EventsCap, terms)
 		return
 	}
+	d.EventsStep = eventsStep
 	d.EventsCap = eventsLimit(r, eventsMax)
 	d.Events, d.EventsOlder = s.recentEvents(ss, d.ViewAll, d.EventsCap)
 }
 
-// How many finished requests are listed: the most recent on the dashboard,
-// all the gate keeps (up to fullHistory) on the History page.
+// How many finished requests are listed: the most recent on the dashboard;
+// on the History page historyStep at first and historyStep more with each
+// "Show older requests" (?requests=N), up to all the gate keeps (fullHistory).
 const (
 	dashHistory = 20
 	fullHistory = 500
@@ -230,25 +267,30 @@ const (
 
 // How many audit records are listed: eventsStep at first, and eventsStep
 // more with each "Show older events" (?events=N) – on the dashboard at most
-// eventsMax (the records the audit log keeps in memory), on History at most
-// historyEventsMax (read from the files on disk).
+// eventsMax (the records the audit log keeps in memory), on History
+// historyStep at a time, at most historyEventsMax (read from the files on
+// disk).
 const (
 	eventsStep       = 50
 	eventsMax        = 500
+	historyStep      = 100
 	historyEventsMax = 5000
 )
 
-// eventsLimit is the number of events asked for with ?events=N, rounded up
-// to a whole step and kept within eventsStep … max.
-func eventsLimit(r *http.Request, max int) int {
-	n, err := strconv.Atoi(r.URL.Query().Get("events"))
-	if err != nil || n <= eventsStep {
-		return eventsStep
+// eventsLimit is the number of dashboard events asked for with ?events=N.
+func eventsLimit(r *http.Request, max int) int { return stepLimit(r, "events", eventsStep, max) }
+
+// stepLimit is the number of rows asked for with ?<param>=N, rounded up to
+// a whole step and kept within step … max.
+func stepLimit(r *http.Request, param string, step, max int) int {
+	n, err := strconv.Atoi(r.URL.Query().Get(param))
+	if err != nil || n <= step {
+		return step
 	}
 	if n >= max {
 		return max
 	}
-	return (n + eventsStep - 1) / eventsStep * eventsStep
+	return (n + step - 1) / step * step
 }
 
 // recentEvents returns the newest limit records of the recent audit log the
@@ -317,7 +359,7 @@ func (s *Server) loggedEvents(ss *session, all bool, limit int, terms []string) 
 		}
 	}
 	if more && limit < historyEventsMax {
-		older = min(limit+eventsStep, historyEventsMax)
+		older = min(limit+historyStep, historyEventsMax)
 	}
 	return out, older, fromLog
 }
@@ -433,7 +475,7 @@ var refusedMessage = messageData{Title: "Not allowed", Icon: "ban", Tone: toneWa
 // content – shortened with an explicit marker: this is a history list, not
 // an approval surface – and when it was decided; the row's disclosure holds
 // the full card (content, results, facts).
-const historyTable = `{{define "history"}}<div class="live-region" data-region="history" data-cap="{{.HistoryCap}}">{{if .History}}<section class="card" aria-labelledby="hist-h">
+const historyTable = `{{define "history"}}<div class="live-region" id="requests" data-region="history" data-cap="{{.HistoryCap}}">{{if .History}}<section class="card" aria-labelledby="hist-h">
 <div class="card-head"><h2 id="hist-h">{{icon "list"}}{{if .OnHistory}}{{if .ViewAll}}Request history – all people{{else}}Your request history{{end}}{{else}}{{if .ViewAll}}Recent requests – all people{{else}}Your recent requests{{end}}{{end}}</h2><span class="muted small">{{if .Query}}matching the search; {{end}}newest first; open a row for the whole request{{if .OnHistory}} · since the gate last started – older requests are in the events below{{else}} · <a href="{{path "/history"}}">all in History</a>{{end}}</span></div>
 <ul class="hist">
 {{range .History}}<li class="hist-row" data-rid="{{.ID}}" data-state="{{.State}}"><details class="hist-item"><summary class="hist-sum">
@@ -441,7 +483,9 @@ const historyTable = `{{define "history"}}<div class="live-region" data-region="
 <span class="hist-cmd"><code class="hist-line">{{.FirstLine}}</code>{{if .MoreLines}}<span class="hist-more">…(+{{.MoreLines}} lines)</span>{{end}}{{if .MoreSteps}}<span class="hist-more">(+{{.MoreSteps}} {{if eq .MoreSteps 1}}step{{else}}steps{{end}})</span>{{end}}</span>
 <span class="hist-when">{{.WhenLabel}} <span class="time">{{lt .When}}</span></span></summary>
 {{template "rwcard" .}}</details><a class="hist-link" href="{{path "/rw/"}}{{.ID}}">{{icon "arrow-right"}}<span class="vh">Request {{.ID}} on its own page</span></a></li>
-{{end}}</ul></section>{{else if .OnHistory}}<p class="empty">{{icon "info"}}{{if .Query}}No request since the gate last started matches the search.{{else if .ViewAll}}No requests since the gate last started.{{else}}No requests of yours since the gate last started.{{end}} Older requests are in the events below.</p>{{end}}</div>{{end}}`
+{{end}}</ul>
+{{if or .ReqOlder .RequestsExpanded}}<p class="events-more small">{{if .ReqOlder}}<a href="{{.RequestsURL .ReqOlder}}">{{icon "arrow-down"}}Show older requests</a>{{end}}{{if .RequestsExpanded}}<a href="{{.RequestsURL 0}}">Newest only</a>{{end}}</p>{{end}}
+</section>{{else if .OnHistory}}<p class="empty">{{icon "info"}}{{if .Query}}No request since the gate last started matches the search.{{else if .ViewAll}}No requests since the gate last started.{{else}}No requests of yours since the gate last started.{{end}} Older requests are in the events below.</p>{{end}}</div>{{end}}`
 
 // accessCard is the person's activation. Locked: a prominent panel with the
 // time and UNLOCK (the passkey, then an OTP where Passbolt is used). Active:
@@ -545,7 +589,7 @@ const forwardCard = `{{define "forward"}}<div class="live-region" data-region="f
 // out (badge and a tinted row), routine events stay quiet.
 const eventsSection = `{{define "eventsec"}}<div class="live-region" id="events" data-region="events" data-cap="{{.EventsCap}}">{{if .Events}}<section class="card" aria-labelledby="events-h">
 <div class="card-head"><h2 id="events-h">{{icon "file-text"}}{{if .ViewAll}}{{if .OnHistory}}Events{{else}}Recent events{{end}} – all people{{else}}Your {{if .OnHistory}}events{{else}}recent events{{end}}{{end}}</h2><span class="muted small">{{if .Query}}matching the search; {{end}}newest first; click a row to see all of it{{if .FromLog}} · from the audit log on disk{{end}}{{if not .OnHistory}} · <a href="{{path "/history"}}#events">all in History</a>{{end}}</span></div>
-<div class="table-wrap scroll"><table class="ev-table"><thead><tr><th scope="col">Time</th><th scope="col">Type</th><th scope="col">Person</th><th scope="col">Session</th><th scope="col">Target</th><th scope="col">Request</th><th scope="col">Result</th></tr></thead><tbody>
+<div class="table-wrap{{if not .OnHistory}} scroll{{end}}"><table class="ev-table"><thead><tr><th scope="col">Time</th><th scope="col">Type</th><th scope="col">Person</th><th scope="col">Session</th><th scope="col">Target</th><th scope="col">Request</th><th scope="col">Result</th></tr></thead><tbody>
 {{range .Events}}<tr data-key="{{evkey .}}" class="ev-row{{if or (eq .Type "denied") (eq .Type "error")}} row-danger{{else if eq .Type "warning"}} row-warning{{end}}" tabindex="0" aria-expanded="false"><td class="time ev-time">{{lt .Time}}</td><td>{{template "badge" (badge "event" .Type)}}</td><td>{{.PrincipalName}}</td>
 <td class="mono">{{printf "%.8s" .Session}}</td><td>{{if .Target}}<span class="tname">{{.Target}}</span>{{end}}</td>
 <td class="mono ev-clip">{{if .Command}}{{.Command}}{{else}}{{.Method}} {{.Path}}{{end}}</td>

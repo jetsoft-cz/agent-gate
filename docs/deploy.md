@@ -662,7 +662,7 @@ tell the people who are unlocked first. The stored files are read by the new ver
 stricter rule is not put into effect and Settings says so. Runners are upgraded separately, by the site's people.
 
 **Coming from the VM variant** (before 0006): nothing migrates by itself. The old `agent-gate.toml` imports as policy (§6; the removed
-keys `[approval]`, `ui_targets`, `[vault]`, `approval_passkey` are dropped with notes or refused with a message saying what replaced them);
+keys `[approval]`, `ui_targets`, `[vault]` are dropped with notes or refused with a message saying what replaced them; a target's `approval_passkey` takes only `"required"`);
 an `assignments.json` in the state directory is read as the stored assignments; a `targets.json` is ignored with a warning
 (copy the definitions into an import). The secret store is new: file versions 1 and 2 are refused, so secrets are entered again
 (Settings → Secrets) and people enrol passkeys again.

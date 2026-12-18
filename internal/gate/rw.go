@@ -16,6 +16,7 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/exec/httpexec"
 	"github.com/jetsoft-cz/agent-gate/internal/exec/sshexec"
+	"github.com/jetsoft-cz/agent-gate/internal/passkey"
 	"github.com/jetsoft-cz/agent-gate/internal/vault"
 )
 
@@ -495,11 +496,13 @@ func (g *Gate) flagSecret(p access.Principal, r *approval.Request) {
 // ApproveWithPasskey starts a pending request of p whose content hash
 // matches what p saw. Only the requester approves (an administrator gets
 // forbidden, anybody else not_found), with rw on every target of the
-// request at this moment and a live activation for each, and always with
-// the material of a passkey ceremony (BeginPasskeyApproval): the assertion
-// is verified against the stored request's id and hash and p, after every
-// other check and before the request leaves pending (passkeys.go). There is
-// no approval without a passkey (0006 removed [approval] passkey = "off").
+// request at this moment and a live activation for each. Where a target of
+// the request sets approval_passkey = "required", also with the material of
+// a passkey ceremony (BeginPasskeyApproval): the assertion is verified
+// against the stored request's id and hash and p, after every other check
+// and before the request leaves pending (passkeys.go). Elsewhere approving
+// is the click of the signed-in requester; material handed over anyway is
+// verified all the same (a failed passkey is never ignored).
 // Execution runs in the background and checks rights and activation again
 // before every step; done is closed when it ends.
 func (g *Gate) ApproveWithPasskey(ctx context.Context, p access.Principal, id, hash string, proof *PasskeyProof) (done <-chan struct{}, err error) {
@@ -550,9 +553,13 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 	if r.State != approval.Pending {
 		return nil, r.Target, errf(CodeNotPending, "request %s is no longer pending", Clip(id))
 	}
-	use, err := g.verifyPasskey(ctx, p, r, proof)
-	if err != nil {
-		return nil, r.Target, err
+	// the targets' approval_passkey as in effect now (defMu is held)
+	withPasskey := g.passkeyAtApproval(r) || (proof != nil && len(proof.Response) > 0)
+	var use passkey.CredentialUse
+	if withPasskey {
+		if use, err = g.verifyPasskey(ctx, p, r, proof); err != nil {
+			return nil, r.Target, err
+		}
 	}
 	r, err = g.Queue.Approve(id, hash, approval.Person{OID: p.OID, Name: p.Name})
 	switch {
@@ -565,7 +572,11 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 	}
 	unlock()
 	e := audit.Event{Type: audit.TypeRWDecision, Target: r.Target, Request: r.ID, Code: "approved"}
-	e.Message = fmt.Sprintf("with passkey %q (credential %s)", use.Label, shortID(use.CredentialID))
+	if withPasskey {
+		e.Message = fmt.Sprintf("with passkey %q (credential %s)", use.Label, shortID(use.CredentialID))
+	} else {
+		e.Message = "with a click, without a passkey (not required by the target)"
+	}
 	g.record(ctx, p, e)
 
 	ch := make(chan struct{})

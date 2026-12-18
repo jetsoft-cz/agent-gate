@@ -285,9 +285,7 @@ func ItemsOf(c *Config) (Items, error) {
 		}
 	}
 	for _, name := range sortedKeys(c.Targets) {
-		t := c.Targets[name]
-		t.ApprovalPasskey = ""
-		if err := enc(KindTarget, name, t); err != nil {
+		if err := enc(KindTarget, name, c.Targets[name]); err != nil {
 			return nil, err
 		}
 	}
@@ -341,11 +339,7 @@ func ExportTOML(c *Config, assignments map[string]map[string]string) (string, er
 		a := c.Audit
 		d.Audit = &a
 	}
-	d.Targets = map[string]Target{}
-	for name, t := range c.Targets {
-		t.ApprovalPasskey = ""
-		d.Targets[name] = t
-	}
+	d.Targets = c.Targets
 	var b bytes.Buffer
 	b.WriteString("# agent-gate policy, exported from the gate. No secrets: credentials are names of records.\n" +
 		"# Import it on Settings → Import. Bootstrap settings (URL, Entra, listen, directories) are not part of it.\n\n")
@@ -447,7 +441,7 @@ const MaxImport = 1 << 20
 // ParseImport reads a complete agent-gate.toml (or an export) as a policy to
 // import: decoded strictly, validated as policy. Bootstrap settings in it
 // are ignored with a note (they come from the gate's environment), and so
-// are the settings 0006 removed ([approval], approval_passkey, ui_targets,
+// are the settings 0006 removed ([approval], ui_targets,
 // passbolt.credential, [vault]) – each named in notes. The result holds only
 // the policy (no bootstrap): combine it with WithItems(ItemsOf(…)).
 func ParseImport(data []byte) (c *Config, notes []string, err error) {
@@ -494,18 +488,18 @@ func ParseImport(data []byte) (c *Config, notes []string, err error) {
 		notes = append(notes, "ignored – passbolt.credential: the Passbolt account key is a record of the secret store")
 	}
 	if f.Approval.Passkey != "" {
-		notes = append(notes, fmt.Sprintf("ignored – approval.passkey = %q: approving a write always needs the approver's passkey", f.Approval.Passkey))
+		notes = append(notes, fmt.Sprintf("ignored – approval.passkey = %q: whether approving a write needs a passkey is set per target (approval_passkey = \"required\")", f.Approval.Passkey))
 	}
-	var perTarget []string
+	var offTargets []string
 	for _, name := range sortedKeys(f.Targets) {
-		if t := f.Targets[name]; t.ApprovalPasskey != "" {
-			perTarget = append(perTarget, name)
+		if t := f.Targets[name]; t.ApprovalPasskey == "off" {
+			offTargets = append(offTargets, name)
 			t.ApprovalPasskey = ""
 			f.Targets[name] = t
 		}
 	}
-	if len(perTarget) > 0 {
-		notes = append(notes, "ignored – approval_passkey of targets "+strings.Join(perTarget, ", ")+": approving a write always needs the approver's passkey")
+	if len(offTargets) > 0 {
+		notes = append(notes, "approval_passkey = \"off\" of targets "+strings.Join(offTargets, ", ")+" dropped: approving without a passkey is the default")
 	}
 	p := &Config{Version: Version, Server: Server{MCPAllowedSources: f.Server.MCPAllowedSources, UIAllowedSources: f.Server.UIAllowedSources},
 		Unlock: f.Unlock, Audit: f.Audit, Allowlists: f.Allowlists, RWFilters: f.RWFilters, Sources: f.Sources, Targets: f.Targets, Runners: f.Runners,
