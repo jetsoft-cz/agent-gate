@@ -87,6 +87,18 @@ func serviceCommandLine(o *serviceOpts) []string {
 	return args
 }
 
+// runnerConfigPlan says which file a runner service reads. A configuration
+// outside the data directory is copied into it as runner.toml and the service
+// is registered with the copy, so that the key and status files the runner
+// creates beside its file are in the closed directory (as on Linux). copyFrom
+// is empty when nothing is to be copied.
+func runnerConfigPlan(o *serviceOpts) (copyFrom, serviceConfig string) {
+	if o.Mode != modeRunner || pathInside("windows", o.Data, o.Config) {
+		return "", o.Config
+	}
+	return o.Config, filepath.Join(o.Data, "runner.toml")
+}
+
 func installWindows(o *serviceOpts) error {
 	if err := needElevation(); err != nil {
 		return err
@@ -137,7 +149,10 @@ func installWindows(o *serviceOpts) error {
 		Description:      map[string]string{modeGate: "agent-gate: gateway between AI agents and infrastructure (MCP + admin UI)", modeRunner: "agent-gate runner: opens connections into a private network when the gate asks"}[o.Mode],
 		ServiceStartName: account,
 	}
-	s, err := m.CreateService(o.Name, exe, cfg, serviceCommandLine(o)...)
+	copyFrom, serviceConfig := runnerConfigPlan(o)
+	so := *o
+	so.Config = serviceConfig
+	s, err := m.CreateService(o.Name, exe, cfg, serviceCommandLine(&so)...)
 	if err != nil {
 		if createdDir {
 			os.Remove(o.Data)
@@ -167,12 +182,11 @@ func installWindows(o *serviceOpts) error {
 	if err := lockDownDirectory(o.Data, account); err != nil {
 		return fail(err)
 	}
-	if o.Mode == modeRunner && !pathInside("windows", o.Data, o.Config) {
-		dst := filepath.Join(o.Data, "runner.toml")
-		if err := copyConfigFile(o.Config, dst); err != nil {
+	if copyFrom != "" {
+		if err := copyConfigFile(copyFrom, serviceConfig); err != nil {
 			return fail(err)
 		}
-		fmt.Printf("copied %s to %s: the runner's key and status are kept beside it\n", o.Config, dst)
+		fmt.Printf("copied %s to %s: the service reads the copy, the runner's key and status are kept beside it\n", copyFrom, serviceConfig)
 	}
 	// the event log source, so that start errors are readable in the Event Viewer
 	if err := eventlog.InstallAsEventCreate(eventSource, eventlog.Error|eventlog.Warning|eventlog.Info); err != nil && !strings.Contains(err.Error(), "registry key already exists") {

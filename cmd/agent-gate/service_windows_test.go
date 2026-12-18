@@ -28,6 +28,32 @@ func TestServiceCommandLine(t *testing.T) {
 	}
 }
 
+// A runner's file outside the data directory is copied, and the service must be
+// registered with the copy: with the original path the key and status were
+// created beside it, outside the closed directory (v1.1.1).
+func TestRunnerConfigPlan(t *testing.T) {
+	data := `C:\ProgramData\agent-gate-runner`
+	o := &serviceOpts{Mode: modeRunner, Data: data, Config: `D:\AgentGate-Runner\runner.toml`}
+	from, cfg := runnerConfigPlan(o)
+	if from != `D:\AgentGate-Runner\runner.toml` || cfg != data+`\runner.toml` {
+		t.Fatalf("outside: %q %q", from, cfg)
+	}
+	so := *o
+	so.Config = cfg
+	got := strings.Join(serviceCommandLine(&so), " ")
+	if want := `--config ` + data + `\runner.toml`; !strings.HasSuffix(got, want) || strings.Contains(got, `D:\`) {
+		t.Fatalf("command line: %s", got)
+	}
+	inside := &serviceOpts{Mode: modeRunner, Data: data, Config: `c:\programdata\AGENT-GATE-RUNNER\runner.toml`}
+	if from, cfg := runnerConfigPlan(inside); from != "" || cfg != inside.Config {
+		t.Fatalf("inside: %q %q", from, cfg)
+	}
+	gate := &serviceOpts{Mode: modeGate, Data: `C:\ProgramData\agent-gate`, Config: `D:\gate.toml`}
+	if from, cfg := runnerConfigPlan(gate); from != "" || cfg != gate.Config {
+		t.Fatalf("gate: %q %q", from, cfg)
+	}
+}
+
 func TestInstallNeedsElevation(t *testing.T) {
 	if isElevated() {
 		t.Skip("elevated: the refusal cannot be seen")
