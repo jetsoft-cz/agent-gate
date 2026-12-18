@@ -1,34 +1,58 @@
-# Release: on a tag v*, test, build static binaries for four platforms and
-# publish them with SHA256SUMS as a GitHub Release.
+# Release: every push to main (a squash-merged pull request) is a release vMAJOR.MINOR.PATCH.
+# MAJOR.MINOR comes from VERSION, PATCH is the highest existing tag of that line + 1 (0 for a new line).
+# Builds binaries for four platforms and the container image, attests both, and publishes a GitHub Release
+# with the binaries, SHA256SUMS and deploy.json (image + digest). Deploying stays manual. See docs/releasing.md.
 name: release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+
+# One release at a time: two quick merges must not compute the same version.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: write      # tag and GitHub Release
+  packages: write      # ghcr.io image
+  id-token: write      # attestation signing
+  attestations: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # all tags, for the next PATCH
+
+      - name: version
+        id: version
+        run: |
+          set -euo pipefail
+          line="$(tr -d '[:space:]' < VERSION)"
+          [[ "$line" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "::error file=VERSION::VERSION must be MAJOR.MINOR, got '$line'"; exit 1; }
+          last="$(git tag -l "v${line}.*" | sed -n "s/^v${line//./\\.}\.\([0-9][0-9]*\)$/\1/p" | sort -n | tail -n1)"
+          if [ -z "$last" ]; then patch=0; else patch=$((last + 1)); fi
+          v="v${line}.${patch}"
+          if git rev-parse -q --verify "refs/tags/$v" >/dev/null; then echo "::error::tag $v exists"; exit 1; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Release $v from ${GITHUB_SHA}"
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
 
-      - name: vet
-        run: go vet ./...
-
-      - name: test
-        run: go test ./...
-
-      - name: build
+      - name: binaries
         env:
           CGO_ENABLED: "0"
-          VERSION: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -43,11 +67,66 @@ jobs:
           done
           (cd dist && sha256sum agent-gate_* > SHA256SUMS && cat SHA256SUMS)
 
-      - name: release
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/agent-gate_*
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: image
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          build-args: VERSION=${{ steps.version.outputs.version }}
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+
+      - name: deploy.json and release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          jq -n --arg version "$VERSION" --arg image "$IMAGE" --arg digest "$DIGEST" --arg commit "$GITHUB_SHA" \
+            '{version: $version, image: $image, digest: $digest, ref: ($image + "@" + $digest), commit: $commit}' > dist/deploy.json
+          cat dist/deploy.json
+          {
+            echo "Image: \`${IMAGE}@${DIGEST}\` (also \`${IMAGE}:${VERSION}\`)"
+            echo
+            echo "Deploy by digest; verify first:"
+            echo
+            echo '```'
+            echo "gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GITHUB_REPOSITORY}"
+            echo '```'
+          } > notes.md
+
+      - name: GitHub Release (creates the tag)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          gh release create "${{ github.ref_name }}" dist/* \
-            --repo "${{ github.repository }}" \
-            --title "${{ github.ref_name }}" \
+          gh release create "$VERSION" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$VERSION" \
+            --notes-file notes.md \
             --generate-notes
