@@ -11,11 +11,15 @@ one guide for a first installation and for running it afterwards. Reference page
 | [credentials.md](credentials.md) | secret records: names, kinds, binding, generating keys |
 | [runner.md](runner.md) | runners for private networks |
 
-**Verification status – read this first.** The code is covered by tests, with a software authenticator (no real browser, no
-real passkey) and in-process runners. The `Dockerfile` and everything below about Azure App Service were written from
-documentation: **the image has not been built and run here, and nothing has been tried on a real App Service**, in a real
-browser with a real passkey, or against a real Entra tenant's `prompt=login` / `auth_time` behaviour. §16 lists what to check
-at the first deployment. Where a step below is a guess about a platform it says *unverified*.
+**Verification status – read this first.** The code is covered by tests, with a software authenticator and in-process
+runners. A first real deployment (2026-12-18: Azure App Service, Linux container on a B1 plan, a custom domain with an App
+Service managed certificate, a real Entra tenant, Chrome with a passkey in Google Password Manager) verified the path up to
+the first unlock: the image built from the `Dockerfile` (`az acr build`) and pulled from the registry, the container on
+App Service with its state under `/home`, the UI sign-in, the step-up of *Add a passkey*, registering a synced passkey with
+PRF, creating the secret store with its recovery key, and **UNLOCK**. Not yet verified: runners, an MCP client, approving a
+real write, Passbolt, the service install, built-in ACME issuance, the release workflow, audit forwarding – §16 lists them.
+Where a step below is a guess about a platform it says *unverified*. A step-by-step walk through the first setup, with
+screenshots: [first-setup.md](first-setup.md).
 
 ## 1. What you are deploying
 
@@ -51,7 +55,12 @@ domain later invalidates every passkey).
 ./scripts/entra-setup.ps1 -Url https://gate.example.com -Scopes site,farm -GrantAdminConsent
 ```
 
-It is idempotent, prints the four environment variables of §3 and what is left to do by hand. The same by hand:
+It is idempotent, prints the four environment variables of §3 and what is left to do by hand (the `auth_time` claim below,
+role assignments). It finds existing registrations by **display name** (`-GateAppName`, default `agent-gate`;
+`-ClientAppName`, default `agent-gate-claude`): renaming a registration in the portal makes the next run create a new one.
+An identifier URI can belong to only one registration in a tenant: *Another object with the same value for property
+identifierUris already exists* means another registration (an earlier try under another name) already has `<url>/mcp` –
+remove the URI there, or delete that registration, and run the script again. The same by hand:
 
 The gate knows three kinds of app roles: `agent-gate-member`, `agent-gate-admin` and `agent-gate-scope-<name>`
 (permission roles). Any other role on the app registration is ignored.
@@ -65,7 +74,7 @@ The gate knows three kinds of app roles: `agent-gate-member`, `agent-gate-admin`
 | App roles | `agent-gate-member` (may sign in), `agent-gate-admin` (may sign in, manages the policy, sees all requests, locks everybody), and one **permission role** `agent-gate-scope-<name>` per group of targets, e.g. `agent-gate-scope-site`. Allowed member types: Users/Groups |
 | Authentication | platform *Mobile and desktop applications* (public client redirect URIs – **not** *Web*), redirect URI `<url>/admin/callback` |
 | Certificates & secrets | none – no client secret, no certificate: the UI sign-in is a public client (authorization code + PKCE) |
-| Token configuration | optional claim **`auth_time`** on the **ID** token – **required**: registering a passkey needs it, and without it registration is refused |
+| Token configuration | optional claim **`auth_time`** on the **ID** token – **required**: registering a passkey needs it, and without it registration is refused. The script does not set it (it prints it as a step by hand); from the CLI: `az ad app update --id <appId> --optional-claims @claims.json` with `{"idToken":[{"name":"auth_time","essential":false}]}` in the file. In the first deployment the claim was set before the first try, so whether Entra sends `auth_time` without it (it should with `max_age=0`) is not known – set it |
 | Expose an API → Authorized client applications | the **Claude client** below, with scope `mcp` |
 | Enterprise applications → the gate → Properties | **Assignment required = Yes – mandatory.** It keeps tenant users without a role from getting a token for the gate at all. Without it any user of the tenant can obtain a token; the gate refuses such a person (`403`) and audits the refusals within the budget for unauthenticated requests, so a flood of them can crowd out other records |
 | Enterprise applications → the gate → Users and groups | assign people (and guests) `agent-gate-member` / `agent-gate-admin` plus their permission roles |
@@ -141,18 +150,24 @@ to the front proxy's address.
 `GET /healthz` returns 200 `ok` without authentication, source restrictions or `X-Forwarded-For`, says nothing else and is not
 audited. The container runs as uid 65532.
 
-### 4.1 Azure App Service (Web App for Containers) – checklist, unverified
+### 4.1 Azure App Service (Web App for Containers) – checklist
+
+Run once on 2026-12-18 (B1 plan, Linux, image in Azure Container Registry pulled by the app's system-assigned identity with
+`AcrPull`): the settings below marked *verified* worked there; the rest is still from documentation.
 
 - **One instance.** No scale-out, no deployment slots swapping under load, no zero-scale plans. **Always On** on, **Web sockets**
   on (the UI's live stream, MCP streaming responses and the runners' connections), HTTPS only on.
-- **Custom domain and certificate** from the first day (§2). `AGENT_GATE_URL` is that name.
+- **Custom domain and certificate** from the first day (§2). `AGENT_GATE_URL` is that name. *Verified* with an App Service managed
+  certificate (notes below).
 - **Storage.** Either `WEBSITES_ENABLE_APP_SERVICE_STORAGE=true` with `AGENT_GATE_STATE_DIR=/home/agent-gate/state` and
-  `AGENT_GATE_AUDIT_DIR=/home/agent-gate/audit`, or an Azure Files share mounted at `/data` with the image defaults. `/home` is network
-  storage: the gate writes by atomic rename, which should work on it, but its latency and file-locking behaviour are unverified.
-- **Port.** The image listens on 8080; set `WEBSITES_PORT=8080`.
-- **Proxy.** `AGENT_GATE_TRUSTED_PROXY_HOPS=1` for App Service's front end alone. Unverified: that `X-Forwarded-For` arrives as
-  `ip:port` (the code accepts both) and that nothing in front of it is counted twice.
-- **Health check.** Path `/healthz`.
+  `AGENT_GATE_AUDIT_DIR=/home/agent-gate/audit` (*verified*: the secret store and the passkeys are written there), or an Azure
+  Files share mounted at `/data` with the image defaults (not tried). `/home` is network storage: the gate writes by atomic rename,
+  which worked; its latency and file-locking behaviour under load are unverified.
+- **Port.** The image listens on 8080; set `WEBSITES_PORT=8080` (*verified*).
+- **Proxy.** `AGENT_GATE_TRUSTED_PROXY_HOPS=1` for App Service's front end alone (*verified*: no `400`s, sign-in works). Not looked
+  at yet: the exact form of `X-Forwarded-For` there (`ip:port`; the code accepts both) – compare the audit log's `source` with your
+  own address.
+- **Health check.** Path `/healthz` (*verified*).
 - **WebSocket lifetime.** Runners keep standing WebSockets with a ping every 30 s. Unverified: App Service's idle and maximum
   lifetime for them.
 - **Reduce who controls the deployment** (the first point of §1): a resource group of its own with the fewest possible owners;
@@ -163,6 +178,22 @@ audited. The container runs as uid 65532.
   account only from the gate's address, use a runner next to the target, or a NAT gateway with an address of its own.
 - **Memory locking.** `mlockall` fails without `CAP_IPC_LOCK`, as on App Service: the gate logs one warning and runs on. Secrets in
   memory may then be swapped or dumped by the host (0006 H10, covered by the first point of §1).
+
+Practical notes from the first deployment (Azure CLI 2.88):
+
+- **Resource providers.** The subscription needs `Microsoft.ContainerRegistry` and `Microsoft.Web` registered
+  (`az provider register --namespace …`); later, for audit forwarding and backup, `Microsoft.Insights`,
+  `Microsoft.OperationalInsights` and `Microsoft.Storage`.
+- **Managed certificate.** `az webapp config ssl create` printed a deserialization traceback although the certificate was created –
+  harmless; the certificate takes a few minutes to appear (`az webapp config ssl list`). `az webapp config ssl bind` then crashed
+  for the managed certificate (`object of type 'NoneType' has no len()`). Bind it in the portal (*Custom domains → Add binding*,
+  SNI SSL), or by a `PUT` of the app's `hostNameBindings/<host name>` resource with `sslState` `SniEnabled` and the certificate's
+  thumbprint (`az rest`).
+- **DNS.** A local resolver may have cached "no such name" for the new host name for the zone's negative TTL; test with another
+  resolver (`nslookup <name> 1.1.1.1`) before suspecting the record.
+- **A restart signs everybody out.** UI sessions are kept in memory, so every restart of the app (a changed setting, a new image,
+  the platform's maintenance) ends them, as well as every activation (§11). An enrolment waiting for a grant must be repeated after
+  a restart before it can be granted (§5).
 
 ### 4.2 Plain Docker behind a reverse proxy
 
@@ -203,7 +234,7 @@ client; the certificate may come from a DNS-01 challenge if the gate is not expo
 ### 4.4 On your own server (Linux or Windows) as a service
 
 The same binary runs the full gate as a service: `agent-gate service install --mode gate`. (`--mode runner` is the runner,
-[runner.md §7](runner.md).) Releases carry ready binaries and `SHA256SUMS` (download and verify as in runner.md §7); put the
+[runner.md §7](runner.md).) Releases carry ready binaries and `SHA256SUMS` (download and verify as in runner.md §7; none is published yet – build with `go build ./cmd/agent-gate` until then); put the
 binary where only administrators can write (`/usr/local/bin`, `C:\Program Files\agent-gate`). Where to host, who can reach it
 and where the certificate comes from is §4.5 – decide that first: the host name is fixed by the first passkey.
 
@@ -272,7 +303,8 @@ channel) and the permissions check are unit-tested; see §16.
 
 ### 4.5 Where to host and how the certificate is obtained – options, not decided
 
-Hosting and visibility are **not decided**; what is built is §4.3, §4.4 and the built-in issuance below. What every option shares: **one certificate for
+The first deployment runs option 1 (App Service, §4.1); the other options stay open. What is built besides the image is §4.3, §4.4
+and the built-in issuance below. What every option shares: **one certificate for
 the one host name that serves `/admin`, `/mcp` and `/runner`**, and it must be **publicly trusted** (or trusted by every browser, MCP
 client and runner that connects). **A self-signed certificate does not work**: WebAuthn refuses a page with a certificate error, so no
 passkey can be registered, and runners and clients would reject it as well. Runners always need the gate's URL **outbound on 443**
@@ -286,7 +318,7 @@ passkey can be registered, and runners and clients would reject it as well. Runn
 | claude.ai / cloud MCP connector | yes | yes | **no** – the connector calls from the internet |
 | Claude Code, other clients on the network | yes | yes | yes |
 | runners | outbound 443 | outbound 443 | outbound 443 to the internal name |
-| built | the image (§4.1, §4.2, unverified) | the service (§4.4, unverified), built-in issuance (unverified against a real CA) or + a client | the service (§4.4, unverified) + a client |
+| built | the image (§4.1 run on App Service; §4.2 not tried) | the service (§4.4, unverified), built-in issuance (unverified against a real CA) or + a client | the service (§4.4, unverified) + a client |
 
 **1. App Service or a container behind the platform's TLS.** §4.1/§4.2: plain HTTP behind the platform, `AGENT_GATE_TLS=off`,
 `trusted_proxy_hops` set; certificates are the platform's business. Reachable from the internet, so every client (cloud connectors
@@ -366,6 +398,8 @@ here against a real ACME client (win-acme, certbot, lego), nor has a renewal bee
 
 ## 5. First run: the first administrator, the passkey, the secret store
 
+The same steps with screenshots, from the first sign-in to the first unlock: [first-setup.md](first-setup.md).
+
 A new gate has an empty policy: no targets, nothing assigned, and **no secret store**. In the log: "the secret store … does not
 exist yet". Sign in at `<url>/admin` as a person with `agent-gate-admin`. People need a passkey that supports the WebAuthn **PRF**
 extension (current Windows Hello, Google Password Manager, iCloud Keychain, most security keys); a passkey without PRF cannot be
@@ -384,9 +418,10 @@ used with the gate at all (0006 H12 – *My passkeys* detects and says so).
    policy needs a live unlock).
 4. **Further people** register a passkey and enrol it on *My passkeys*; an administrator who can unlock grants them the store
    (*Secret store – who can unlock → Grant*, it asks for the administrator's own passkey). Check with the person, outside the gate,
-   that a waiting enrolment is theirs before granting it. A person grants their own second passkey themselves.
-   *Remove* takes the store away from a person and locks them at once; it refuses to remove the **last** holder unless you tick that the
-   recovery key is at hand.
+   that a waiting enrolment is theirs before granting it. A person grants their own second passkey themselves. A grant needs an
+   enrolment made since the gate last started: after a restart the person enrols the waiting passkey again, then it can be granted.
+   *Remove* takes the store away from a person and locks them at once. For the **last** holder, *Remove* (and *Remove all* under
+   *Passkeys of all people*) first asks whether you have the recovery key at hand; without that answer the gate refuses.
 
 Every unlock needs the passkey. There is no password, no typed passphrase and no TOTP fallback (a TOTP yields no key material; a
 passphrase can be guessed offline against a copy of the directory – 0006 §5.1).
@@ -473,8 +508,9 @@ With it an unlock takes the passkey and then a one-time code of the gate's Passb
 ## 11. Restarts, the policy seal and a broken state
 
 **What a restart does.** Every restart (the platform's own maintenance included) ends every activation – secrets live only in
-memory – drops pending write requests (they are not persisted, 0006 §11) and invalidates sign-ins in progress ("sign-in state
-mismatch": start again). People unlock again with their passkey. Runners reconnect and show `waitingForGate` until the first
+memory – drops pending write requests (they are not persisted, 0006 §11), signs everybody out of the UI (sessions are kept in
+memory), invalidates sign-ins in progress ("sign-in state mismatch": start again) and forgets which waiting enrolments it saw (the
+person enrols again before a grant, §5). People sign in and unlock again with their passkey. Runners reconnect and show `waitingForGate` until the first
 unlock. If Entra's discovery document cannot be fetched at start, the gate exits and the platform restarts it. If Entra's signing
 keys cannot be downloaded for 48 h, every MCP sign-in fails (`401`) until a download succeeds – watch the log for "fetching keys".
 
@@ -637,14 +673,29 @@ Passbolt, also remove the gate account's access to its folder.
 
 ## 16. What has not been verified
 
-From 0006 and the code's own limits; check these at the first deployment:
+**Verified by the first deployment (2026-12-18, Azure App Service B1, Linux container, Entra, Chrome with a passkey in Google
+Password Manager):** the image built from the `Dockerfile` (`az acr build`) and pulled from the registry by the app's
+system-assigned identity; the container on App Service with `/home` storage, `WEBSITES_PORT=8080`,
+`AGENT_GATE_TRUSTED_PROXY_HOPS=1` and the `/healthz` health check; a custom domain with a managed certificate; the UI sign-in
+against real Entra; the step-up of *Add a passkey* (`prompt=login`, `max_age=0`, `auth_time`); registering a synced passkey with
+PRF; creating the secret store by the first administrator, with the recovery key shown; **UNLOCK** with that passkey. Two problems
+only a real browser and tenant showed were fixed on the way: the UI's CSP now allows form submissions to redirect to the Entra
+authority (Chromium applies `form-action` to the redirect that answers a form POST; *Add a passkey* did nothing before), and
+the ID token of the code exchange is accepted up to 30 s past its `exp` (with `max_age=0` Entra issues one whose `exp` equals its `iat`;
+design §9).
 
-- The `Dockerfile` has not been built or run here; nothing has run on a real Azure App Service (Always On, WebSockets, the
-  `X-Forwarded-For` form, file locking and latency on `/home`, WebSocket lifetime, how often the platform restarts a single instance).
-- Passkeys: tested end to end with a software authenticator only. Not tried with a real browser and authenticator, nor against real
-  Entra behaviour of `prompt=login`, `max_age=0` and the `auth_time` claim (check: register a passkey, approve a write, and a step-up
-  refusal after more than 5 minutes). PRF is known to work in Chrome with Google Password Manager and Edge with a phone; not tested:
-  Windows Hello, Firefox, Safari, hardware keys.
+Still open – check these before relying on them:
+
+- App Service beyond the first start: WebSockets (the runners' connections and their lifetime, MCP streaming), the exact
+  `X-Forwarded-For` form, file locking and latency on `/home` under load, persistence across restarts under load, how often the
+  platform restarts a single instance.
+- Passkeys: not yet tried – approving a real write, a step-up refusal after more than 5 minutes, whether Entra sends `auth_time`
+  without the optional claim (§2), the PRF of the synced passkey on a second device, Windows Hello, Firefox, Safari, hardware
+  keys. Everything beyond the first unlock (policy and secret changes, grants, removals) is tested with a software authenticator
+  only.
+- An MCP client (claude.ai, Claude Code) connected to a deployed gate.
+- Passbolt as a source behind the passkey.
+- Audit forwarding to a real syslog receiver, and backups of the volume.
 - Runners were tested in-process, not across a real network, a proxy or the platform.
 - `agent-gate service` (§4.4, runner.md §7): the Windows service (install, start, stop, recovery actions, the permissions on a real directory, running under
   the SCM, Event Log) and the systemd unit (`useradd`, `systemctl`, whether the hardening list lets the gate start, `EnvironmentFile` after `Environment`

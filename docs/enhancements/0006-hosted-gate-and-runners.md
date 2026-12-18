@@ -1,7 +1,7 @@
 # 0006 – The gate as a hosted service: no VM, no TPM, everything in the UI, runners for private networks
 
 **Kind:** enhancement – a planned development of the tool, with the choices made along the way
-**Status:** implemented on the branch `feature/0006-hosted-gate-and-runners` (not deployed, not verified on App Service); agreed 2026-12-17 (decisions in §11); what was built is in §12–§14
+**Status:** implemented (branch `feature/0006-hosted-gate`, merged by pull request); first deployed on Azure App Service on 2026-12-18 and verified there up to the first unlock (container, Entra sign-in and step-up, passkey registration with PRF, creating the store, unlocking – [deploy.md §16](../deploy.md#16-what-has-not-been-verified) lists what is still open); agreed 2026-12-17 (decisions in §11); what was built is in §12–§14
 **Builds on:** [design.md](../design.md) §2, §4, §12; [0001](0001-generalization.md) (invariants I1–I4, **amends I4**);
 [0002](0002-targets-in-ui.md) (UI targets, credential binding); [0004](0004-local-secret-store.md) (passkey store, **amends** its key hierarchy)
 **Decided by the owner (2026-12-17):** a runner is a tunnel only; a runner keeps its own list of allowed destinations;
@@ -315,7 +315,7 @@ Steps 1–2 give "runs anywhere" quickly; 3 gives "nothing from a file"; 4 gives
 6. Passbolt (§5.5) – **decided 2026-12-17: built now**, as part of this work, not left for later.
 7. Stream multiplexer for the tunnel (§7.5) – **decided 2026-12-17: none for now.** One WebSocket per TCP stream.
 
-Unverified: WebSocket lifetime and idle timeouts on App Service; atomic rename and file locking on `/home`; how often
+Unverified: WebSocket lifetime and idle timeouts on App Service; file locking and latency on `/home` under load (atomic rename worked in the first deployment); how often
 the platform restarts a single always-on instance; the forwarded-address header's exact form there.
 
 ## 12. As built: policy in the UI (step 3, 2026-12-17)
@@ -538,7 +538,7 @@ most 10 per person, only for the person who prepared it.
   and the CLI's own audit file. The binary keeps `serve`, `check-config` and the offline `recover`.
 - `revoke` (taking the store from a person) exists in the UI already: the passkeys page's "Remove" in the list of
   people who hold the store. It now refuses to remove the **last** person who holds the store unless the
-  administrator ticks that the recovery key is at hand (offline recovery is then the only way back).
+  administrator confirms that the recovery key is at hand (offline recovery is then the only way back); since 2026-12-18 the UI asks this as a question when *Remove* or *Remove all* is clicked for the last holder, not as a checkbox in the row.
 
 ### 13.6 Residuals
 
@@ -719,8 +719,8 @@ registered a passkey but does not hold the store cannot approve.
 | Low | `SameDest` compares host names with Unicode case folding |
 | Low | Lock, lock-all, rejecting a write, dismissing a pending runner, confirming the recovery key and exporting the policy need no gesture (none grants anything) |
 
-To verify by hand: a real browser with a real passkey (PRF on every gesture: approve, policy change, secret change,
-removals), the gate on App Service behind its proxy, and a real runner (approval, an imposter gate, a shared address).
+To verify by hand: a real browser with a real passkey (registration, creating the store and unlocking were done in the first deployment, 2026-12-18; still to do: PRF on every other gesture – approve, policy change, secret change,
+removals), the gate on App Service behind its proxy (it runs there; WebSockets not yet tried), and a real runner (approval, an imposter gate, a shared address).
 
 ## 16. As built: services and releases (2026-12-17)
 
@@ -733,7 +733,7 @@ systemd unit generated from one template (copies in `packaging/systemd/`, kept e
 (`agent-gate version`); `ci.yml` vets, tests and cross-builds. Operator text: [deploy.md §4.4](../deploy.md), [runner.md §7](../runner.md).
 **Not run:** the Windows service and the systemd unit on real machines, and the workflow on GitHub – unit tests and local cross-builds only.
 
-**Hosting: options recorded, decision open.** Where the gate runs and who can reach it is not decided: (1) App Service / a container behind
+**Hosting: options recorded; the first deployment (2026-12-18) uses (1); the others stay open.** (1) App Service / a container behind
 the platform's TLS; (2) an own server reachable on 443 – a certificate from an external ACME client, or issuance built into the gate
 (`tls = "acme"`, `autocert` with TLS-ALPN-01, host of `server.url` only, cache in `state_dir/acme`; **built, never run against a real CA**, cannot do DNS-01); (3) an own server not reachable from the internet – Let's Encrypt
 DNS-01 through an external client (win-acme, certbot, lego) writing `tls_cert`/`tls_key`, or a company CA. A cloud MCP connector needs (1) or (2);
