@@ -7,7 +7,9 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/agent-gate ./cmd/agent-gate
+# The release workflow passes the version (vX.Y.Z); a local build reports "dev".
+ARG VERSION=dev
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/agent-gate ./cmd/agent-gate
 # the volume's mount point, owned by the unprivileged user of the final image
 RUN mkdir -p /out/data
 

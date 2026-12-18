@@ -155,6 +155,11 @@ audited. The container runs as uid 65532.
 Run once on 2026-12-18 (B1 plan, Linux, image in Azure Container Registry pulled by the app's system-assigned identity with
 `AcrPull`): the settings below marked *verified* worked there; the rest is still from documentation.
 
+- **Image.** Each release publishes `ghcr.io/jetsoft-cz/agent-gate` with build provenance ([releasing.md](releasing.md)).
+  Set the container to the digest from the release's `deploy.json` (`DOCKER|ghcr.io/jetsoft-cz/agent-gate@sha256:…`); the
+  package is public, so no registry and no pull identity are needed. A registry of your own (built with `az acr build`, pulled
+  with `AcrPull`) also works – the first deployment ran that way.
+
 - **One instance.** No scale-out, no deployment slots swapping under load, no zero-scale plans. **Always On** on, **Web sockets**
   on (the UI's live stream, MCP streaming responses and the runners' connections), HTTPS only on.
 - **Custom domain and certificate** from the first day (§2). `AGENT_GATE_URL` is that name. *Verified* with an App Service managed
@@ -234,7 +239,7 @@ client; the certificate may come from a DNS-01 challenge if the gate is not expo
 ### 4.4 On your own server (Linux or Windows) as a service
 
 The same binary runs the full gate as a service: `agent-gate service install --mode gate`. (`--mode runner` is the runner,
-[runner.md §7](runner.md).) Releases carry ready binaries and `SHA256SUMS` (download and verify as in runner.md §7; none is published yet – build with `go build ./cmd/agent-gate` until then); put the
+[runner.md §7](runner.md).) Releases carry ready binaries and `SHA256SUMS` (download and verify as in runner.md §7, or `gh attestation verify`, [releasing.md](releasing.md)); put the
 binary where only administrators can write (`/usr/local/bin`, `C:\Program Files\agent-gate`). Where to host, who can reach it
 and where the certificate comes from is §4.5 – decide that first: the host name is fixed by the first passkey.
 
@@ -652,7 +657,7 @@ service it protects; so it is deliberately not offered there.
 If the recovery key is lost while somebody can still unlock: nothing is lost yet, but there is no way back; move `secrets.json` away
 (the next administrator's enrolment creates a new store) and enter the secrets again.
 
-**Upgrading.** Build or pull the new image (pin it by digest), update the app, restart. The restart ends every activation (§11):
+**Upgrading.** Take the new release's image by digest ([releasing.md](releasing.md)), update the app, restart. The restart ends every activation (§11):
 tell the people who are unlocked first. The stored files are read by the new version; a policy that no longer validates under a
 stricter rule is not put into effect and Settings says so. Runners are upgraded separately, by the site's people.
 

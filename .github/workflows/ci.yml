@@ -1,27 +1,49 @@
+# CI for pull requests into main – the required check before a squash merge (docs/releasing.md).
 name: ci
 
 on:
-  push:
+  pull_request:
     branches: [main]
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  ci:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: VERSION is MAJOR.MINOR and does not go down
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          new="$(tr -d '[:space:]' < VERSION)"
+          [[ "$new" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "::error file=VERSION::VERSION must be MAJOR.MINOR, got '$new'"; exit 1; }
+          old="$(git show "$BASE:VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
+          if [ -n "$old" ]; then
+            lowest="$(printf '%s\n%s\n' "$old" "$new" | sort -V | head -n1)"
+            [ "$lowest" = "$old" ] || { echo "::error file=VERSION::VERSION goes down: $old -> $new"; exit 1; }
+          fi
+          echo "VERSION $old -> $new"
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test ./...
+
       - name: cross-build
         env:
           CGO_ENABLED: "0"
         run: |
           set -euo pipefail
-          for target in linux/amd64 windows/amd64; do
+          for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
             GOOS="${target%/*}" GOARCH="${target#*/}" go build -trimpath -o /dev/null ./cmd/agent-gate
           done
+
+      - name: container image builds
+        run: docker build --build-arg VERSION=ci -t agent-gate:ci .
