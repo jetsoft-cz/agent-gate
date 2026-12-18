@@ -48,6 +48,14 @@
           setStatus(btn, "this browser does not support passkeys");
           return;
         }
+        // data-confirm: a question asked before the ceremony; the answer
+        // "yes" goes into the form field named by data-confirm-field.
+        const q = btn.getAttribute("data-confirm");
+        if (q) {
+          if (!window.confirm(q)) { return; }
+          const f = form.elements[btn.getAttribute("data-confirm-field")];
+          if (f) { f.value = "yes"; }
+        }
         btn.disabled = true;
         setStatus(btn, "waiting for your passkey…");
         try {
