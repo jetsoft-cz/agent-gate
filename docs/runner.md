@@ -132,7 +132,7 @@ close handshake. The lifetime of standing WebSockets on App Service is still not
 
 ## 7. Install as a service
 
-Releases carry ready binaries (`agent-gate_<version>_<os>_<arch>[.exe]`, linux and windows, amd64 and arm64) and a `SHA256SUMS`
+Releases carry ready binaries (`agent-gate_<version>_<os>_<arch>[.exe]`, linux and windows, amd64 and arm64, linux also ARMv7 as `linux_armv7`) and a `SHA256SUMS`
 file, built by `.github/workflows/release.yml` ([releasing.md](releasing.md)); `go build ./cmd/agent-gate` (or with `GOOS=windows`) builds
 the same binary from source. The same command installs the gate as a service
 ([deploy.md §4.4](deploy.md)); `--mode runner` makes it a runner. First write the runner's file (§1; its `gate_key` and
