@@ -419,7 +419,7 @@ used with the gate at all (0006 H12 – *My passkeys* detects and says so).
    only way back when every passkey is lost (§15). Whoever holds it **and** a copy of `secrets.json` can read every secret.
    Audited as `vault` / `created` (and `recovery_stored`), never with the key. The confirmation is a step in
    the UI and an audit record; the gate does not wait for it (a closed tab would otherwise lock a gate whose key cannot be shown again).
-3. **Dashboard → UNLOCK** with the passkey (an administrator without targets can unlock on a gate like this one – changing the
+3. **Dashboard → UNLOCK – READ ONLY or READ + WRITE** with the passkey (an administrator without targets can unlock on a gate like this one – changing the
    policy needs a live unlock).
 4. **Further people** register a passkey and enrol it on *My passkeys*; an administrator who can unlock grants them the store
    (*Secret store – who can unlock → Grant*, it asks for the administrator's own passkey). Check with the person, outside the gate,
@@ -467,7 +467,8 @@ and for review; the gate's copy is the one in effect.
 
 Each record names where it may be used – the target's address as its URI, the ssh user, the read-only mark for a trusted read – and
 the gate hands it out nowhere else. Names, kinds and the binding rules: [credentials.md](credentials.md). Adding a record needs no
-unlock; a record is used from the next unlock, open activations keep what they loaded.
+unlock; a record is used from the next unlock, open activations keep what they loaded. An unlock opens only the records its
+person needs (0007): the Secrets page shows for each record when it was last opened – and so its binding verified – in this process.
 
 ## 8. People, roles and assignments
 
@@ -600,10 +601,12 @@ Check: `list_targets` shows your targets; `gate_help` lists the help topics and 
 unauthenticated request gets `401` with a `WWW-Authenticate` header pointing to `/.well-known/oauth-protected-resource/mcp`; a signed-in
 person without `agent-gate-member` gets `403`.
 
-**A person** signs in to `<url>/admin` and **unlocks** with the passkey; each target stays open for its `unlock_ttl` (or the policy's
-`default_ttl`), at most for the time chosen. *Lock mine* ends it; an administrator can *Lock all*. A write: the agent calls
-`rw_request` and gives you the link (`<url>/admin/rw/<id>`); only you can approve your agent's request, while your unlock for the
-target is live, with a passkey gesture bound to that request. An administrator sees all requests and can reject them. A request
+**A person** signs in to `<url>/admin` and **unlocks** with the passkey – **read-only** or **read + write** (0007); each target
+stays open for its `unlock_ttl` (or the policy's `default_ttl`), at most for the time chosen. *Lock mine* ends it, *Back to
+read-only* drops the write keys; an administrator can *Lock all*. A write: the agent calls `rw_request` and gives you the link
+(`<url>/admin/rw/<id>`); only you can approve your agent's request, while your unlock for the target is live and read + write,
+with a passkey gesture bound to that request – which, on a target that requires it, also loads the target's write key for that
+request only (with Passbolt as its source, plus the one-time code). An administrator sees all requests and can reject them. A request
 containing the target's own credential cannot be approved. The agent picks up the result with `rw_status`. Everything is in the audit log
 under your Entra object ID and name.
 

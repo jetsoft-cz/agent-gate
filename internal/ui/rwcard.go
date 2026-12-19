@@ -34,7 +34,7 @@ const rwCard = `{{define "rwtitle"}}{{if eq .Kind "http"}}{{icon "globe"}}{{else
 <div class="rw-head">{{if .Detail}}<h2 id="rw-{{.ID}}-h">{{template "rwtitle" .}}</h2>{{else}}<h3 id="rw-{{.ID}}-h">{{template "rwtitle" .}}</h3>{{end}}
 {{template "badge" (badge "kind" .Kind)}}{{if not .Own}}<span class="requester">{{icon "user"}}<span class="vh">requested by </span>{{.Requester}}</span>{{end}}
 <div class="badges">{{template "badge" (badge "state" .State)}}</div></div>
-{{if .Blocked}}<div class="alert alert-warning alert-line" role="note">{{icon "lock"}}<div class="alert-body"><strong>This request cannot be approved now:</strong> {{.Blocked}}{{if .NeedsPasskey}} <a href="{{path "/passkeys"}}">Add a passkey</a>{{end}}</div></div>{{end}}
+{{if .Blocked}}<div class="alert alert-warning alert-line" role="note">{{icon "lock"}}<div class="alert-body"><strong>This request cannot be approved now:</strong> {{.Blocked}}{{if .NeedsPasskey}} <a href="{{path "/passkeys"}}">Add a passkey</a>{{end}}{{if .ReadOnly}} <a href="{{path "/"}}#access-h">Unlock for writing</a> (UNLOCK – READ + WRITE under Your access), then approve here.{{end}}</div></div>{{end}}
 <div class="agent agent-reason" role="group" aria-label="Reason, written by the agent">
 <div class="agent-label">{{icon "message"}}Reason <span class="note note-wide">– written by the agent, not checked by the gate</span></div>
 <p class="reason">{{.Reason}}</p></div>
@@ -70,6 +70,7 @@ const rwCard = `{{define "rwtitle"}}{{if eq .Kind "http"}}{{icon "globe"}}{{else
 {{if and .CanApprove .HasPut}}<p class="act-note">{{icon "file-text"}}Approving also writes the file shown above – its diff is one click away under “View diff”.</p>{{end}}
 {{if .CanReject}}<form id="rej-{{.ID}}" class="act act-reject" method="post" action="{{path "/rw/"}}{{.ID}}/reject"><input type="hidden" name="csrf" value="{{.CSRF}}">{{if not .Detail}}<input type="hidden" name="back" value="dash">{{end}}<button class="btn-danger-outline btn-act">{{icon "x"}}Reject</button></form>{{end}}
 {{if and .CanApprove .Passkey}}<form id="pk-{{.ID}}" class="act act-approve" method="post" action="{{path "/rw/"}}{{.ID}}/approve"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="hash" value="{{.Hash}}">{{if not .Detail}}<input type="hidden" name="back" value="dash">{{end}}<input type="hidden" name="passkey" value=""><input type="hidden" name="prf" value="">
+{{if .NeedsOTP}}<div class="field"><label for="otp-{{.ID}}">One-time password</label><input id="otp-{{.ID}}" class="otp" name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,8}" maxlength="8" size="8" required aria-describedby="otp-help-{{.ID}}"><p id="otp-help-{{.ID}}" class="help">The write key of this target is loaded from Passbolt for this request only: enter the code from your own Passbolt, then approve with your passkey.</p></div>{{end}}
 <button type="button" class="btn-approve btn-act" data-passkey-approve data-form="pk-{{.ID}}" data-begin="{{path "/rw/"}}{{.ID}}/approve/begin" data-field="passkey">{{icon "key"}}Approve with passkey</button>
 <span class="status-line" data-status role="status" aria-live="polite"></span>
 <noscript><span class="status-line">Approving this request needs your passkey, and a passkey approval needs JavaScript – enable it for this page.</span></noscript></form>

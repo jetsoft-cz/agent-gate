@@ -582,7 +582,7 @@ func TestAccessCardStates(t *testing.T) {
 	card := page[strings.Index(page, `<section class="card access`):]
 	card = card[:strings.Index(card, "</section>")]
 	for _, want := range []string{`class="card access access-off"`, `<div class="unlock-panel">`, `inputmode="numeric" autocomplete="one-time-code"`, `<select id="ttl" name="ttl">`,
-		`<button type="button" class="btn-primary btn-unlock" data-passkey-unlock`, `data-open="all"`, "UNLOCK ALL</button>", `data-open="none"`, ">UNLOCK</button>", `data-otp-step hidden`, `data-unlock-dialog hidden`, `id="otp-help"`, "not active", `<details class="extend"><summary class="disclosure">`, ">api<"} {
+		`<button type="button" class="btn-primary btn-unlock" data-passkey-unlock`, `data-level="ro"`, "UNLOCK – READ ONLY</button>", `data-level="rw"`, "UNLOCK – READ + WRITE</button>", `name="closed"`, `data-otp-step hidden`, `data-unlock-dialog hidden`, `id="otp-help"`, "not active", `<details class="extend"><summary class="disclosure">`, ">api<"} {
 		if !strings.Contains(card, want) {
 			t.Errorf("locked card lacks %q", want)
 		}

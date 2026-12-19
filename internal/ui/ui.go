@@ -91,6 +91,8 @@ type Gate interface {
 	MaxTTL() time.Duration
 	SetTargetOpen(ctx context.Context, p access.Principal, target string, open bool) error
 	Lock(ctx context.Context, p access.Principal) error
+	// Downgrade drops the person's activation to read-only (0007): no gesture.
+	Downgrade(ctx context.Context, p access.Principal) error
 	LockAll(ctx context.Context, p access.Principal) error
 
 	RWList(p access.Principal) []*approval.Request
@@ -100,6 +102,10 @@ type Gate interface {
 	ApproveWithPasskey(ctx context.Context, p access.Principal, id, hash string, proof *gate.PasskeyProof) (<-chan struct{}, error)
 	BeginPasskeyApproval(ctx context.Context, p access.Principal, id string) (options, pending []byte, err error)
 	PasskeyNeeded(p access.Principal, r *approval.Request) (bool, error)
+	// WriteLevel: the person's activation is read + write; ApprovalNeedsOTP:
+	// approving r also takes an OTP of the gate's Passbolt account (0007).
+	WriteLevel(p access.Principal) bool
+	ApprovalNeedsOTP(p access.Principal, r *approval.Request) bool
 	Reject(ctx context.Context, p access.Principal, id, note string) error
 
 	Catalogue(p access.Principal) ([]gate.TargetDef, *gate.Assignments, error)
@@ -130,8 +136,8 @@ type Gate interface {
 	BeginRemovePasskey(ctx context.Context, p access.Principal, credentialID string) (options, pending []byte, err error)
 	// The gate's own secret store, unlocked with a passkey (vault.go).
 	VaultAccess(p access.Principal) gate.VaultAccess
-	BeginVaultUnlock(ctx context.Context, p access.Principal) (options, pending []byte, err error)
-	ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, opening gate.Opening) (int, error)
+	BeginVaultUnlock(ctx context.Context, p access.Principal, level gate.Level) (options, pending []byte, err error)
+	ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, opening gate.Opening, level gate.Level) (int, error)
 	BeginVaultEnroll(ctx context.Context, p access.Principal) (options, pending []byte, err error)
 	FinishVaultEnroll(ctx context.Context, p access.Principal, proof *gate.VaultProof) (gate.VaultEnrolled, error)
 	RecoveryKeyStored(ctx context.Context, p access.Principal)
@@ -308,6 +314,7 @@ func (s *Server) routes() []route {
 		{"GET " + path("/activate/progress"), s.activateProgress},
 		{"POST " + path("/target-access"), s.withSession(s.targetAccess)},
 		{"POST " + path("/lock"), s.withSession(s.lock)},
+		{"POST " + path("/read-only"), s.withSession(s.downgrade)},
 		{"POST " + path("/lock-all"), s.withSession(s.lockAll)},
 		{"POST " + path("/logout"), s.withSession(s.logout)},
 		{"GET " + path("/history"), s.withPage(s.historyPage)},
@@ -631,10 +638,14 @@ var ttlChoices = []time.Duration{30 * time.Minute, time.Hour, 2 * time.Hour, 4 *
 
 // activationForm reads the form of an UNLOCK: the time asked for and what it
 // opens.
-func activationForm(r *http.Request) (ttl time.Duration, opening gate.Opening, err error) {
+// activationForm reads the unlock form: the time, which targets open (the
+// "open" field, or the "closed" checkbox: start with every target closed)
+// and the level ("ro" | "rw" – 0007). The form always sends the level (its
+// buttons set it); a post without one unlocks read-only – the narrower.
+func activationForm(r *http.Request) (ttl time.Duration, opening gate.Opening, level gate.Level, err error) {
 	if v := r.PostFormValue("ttl"); v != "" {
 		if ttl, err = time.ParseDuration(v); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 	}
 	opening = gate.OpenAll
@@ -644,7 +655,35 @@ func activationForm(r *http.Request) (ttl time.Duration, opening gate.Opening, e
 	case "keep":
 		opening = gate.OpenKeep
 	}
-	return ttl, opening, nil
+	if r.PostFormValue("closed") == "1" {
+		opening = gate.OpenNone
+	}
+	if level, err = formLevel(r); err != nil {
+		return 0, 0, 0, err
+	}
+	return ttl, opening, level, nil
+}
+
+// formLevel reads the level of an UNLOCK form ("ro" | "rw" – 0007): a post
+// without one is read-only (the narrower), an unknown value is refused. The
+// begin route and the finish route read it alike; the gate binds the
+// ceremony to the level it was begun for.
+func formLevel(r *http.Request) (gate.Level, error) {
+	switch r.PostFormValue("level") {
+	case "rw":
+		return gate.LevelRW, nil
+	case "", "ro":
+		return gate.LevelRO, nil
+	}
+	return 0, errors.New("choose read-only or read + write")
+}
+
+// levelField is the form value of level.
+func levelField(l gate.Level) string {
+	if l == gate.LevelRW {
+		return "rw"
+	}
+	return "ro"
 }
 
 // runActivation runs activate as p's one activation in flight, with its
@@ -652,7 +691,7 @@ func activationForm(r *http.Request) (ttl time.Duration, opening gate.Opening, e
 // The OTP limits live in the gate; the UI only keeps one activation per
 // person in flight. The marker is cleared by defer, so a panic cannot leave
 // the person "in progress" for good.
-func (s *Server) runActivation(ctx context.Context, ss *session, opening gate.Opening, activate func(context.Context) (int, error)) {
+func (s *Server) runActivation(ctx context.Context, ss *session, opening gate.Opening, level gate.Level, activate func(context.Context) (int, error)) {
 	p := ss.p
 	s.mu.Lock()
 	if s.activating[p.OID] {
@@ -681,9 +720,9 @@ func (s *Server) runActivation(ctx context.Context, ss *session, opening gate.Op
 	case err != nil:
 		s.setFlash(ss, toneDanger, activationMessage(err))
 	case opening == gate.OpenNone:
-		s.setFlash(ss, toneSuccess, "unlocked ("+strconv.Itoa(n)+" credentials loaded) – every target is closed: open the ones the agent may use")
+		s.setFlash(ss, toneSuccess, "unlocked ("+strconv.Itoa(n)+" credentials loaded, "+level.String()+") – every target is closed: open the ones the agent may use")
 	default:
-		s.setFlash(ss, toneSuccess, "activated ("+strconv.Itoa(n)+" credentials loaded)")
+		s.setFlash(ss, toneSuccess, "activated ("+strconv.Itoa(n)+" credentials loaded, "+level.String()+")")
 	}
 }
 
@@ -753,6 +792,17 @@ func (s *Server) lock(w http.ResponseWriter, r *http.Request, ss *session) {
 		s.setFlash(ss, toneDanger, "not locked: "+errMsg(err))
 	} else {
 		s.setFlash(ss, toneSuccess, "your access is locked")
+	}
+	s.back(w, r)
+}
+
+// downgrade drops the person's activation to read-only (0007 §3.1): the
+// write keys go at once; no gesture – dropping needs no secret.
+func (s *Server) downgrade(w http.ResponseWriter, r *http.Request, ss *session) {
+	if err := s.gate.Downgrade(r.Context(), ss.p); err != nil {
+		s.setFlash(ss, toneDanger, "not changed: "+errMsg(err))
+	} else {
+		s.setFlash(ss, toneSuccess, "your access is read-only now – the write keys were dropped")
 	}
 	s.back(w, r)
 }

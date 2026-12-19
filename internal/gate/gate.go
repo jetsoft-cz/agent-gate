@@ -213,6 +213,10 @@ type Gate struct {
 	namesMu sync.Mutex
 	names   map[string]string // oid → display name last seen (administrators' views)
 
+	// hold are the write keys loaded by approval gestures for running
+	// requests (scope.go, 0007 §3.3).
+	hold holders
+
 	// Minted credentials (minted.go): one process-wide token cache, wiped
 	// with the vault.
 	mint       *mint.Cache
@@ -233,11 +237,14 @@ func New(cfg *config.Config, v *vault.Vault, d *access.Decider) *Gate {
 	g.cfg.Store(cfg)
 	g.pk.dir = cfg.Server.StateDir
 	g.minters, _ = buildMinters(cfg, nil) // cfg is validated; a failing access has no minter (target_error)
-	v.OnWipe(func() { g.mintWiped(); g.pol.dropKey() })
+	v.OnWipe(g.mintWiped)
+	v.OnShrink(g.reachShrunk)
 	g.hub = g.newHub(cfg)
 	g.hub.SetRunners(cfg.Runners)
-	// the last activation ended: no open can be signed, every stream closes
-	v.OnEnd(g.hub.Lock)
+	// the last activation ended: no open can be signed, every stream closes,
+	// and the policy seal key goes (it is held while anybody is unlocked; a
+	// partial wipe – somebody else's lock – must not take it, 0007 D6)
+	v.OnEnd(func() { g.hub.Lock(); g.pol.dropKey() })
 	g.unauth = ratelimit.NewBudget[struct{}](unauthBudget, unauthWindow, 1, func() time.Time { return g.now() })
 	d.Store().OnReload(g.assignmentsReloaded)
 	return g
@@ -622,10 +629,14 @@ type lease struct {
 	name   string
 	target config.Target
 	ttl    time.Duration
+	// jit is the running request's holder of write keys loaded by its
+	// approval gesture (scope.go); nil elsewhere.
+	jit *reqHolder
 }
 
 // admit is the only constructor of a lease: sign-in → authorization →
-// activation of this person for this target.
+// activation of this person for this target → for a write, the read + write
+// level of that activation (0007 §3.1).
 func (g *Gate) admit(p access.Principal, target string, need access.Right) (*lease, error) {
 	t, err := g.authorize(p, target, need)
 	if err != nil {
@@ -634,6 +645,9 @@ func (g *Gate) admit(p access.Principal, target string, need access.Right) (*lea
 	ttl := g.conf().TargetTTL(target)
 	if _, live := g.liveFor(p, target); !live {
 		return nil, g.errNotOpen(p, target)
+	}
+	if need == access.RW && g.vault.Level(p.OID) != LevelRW {
+		return nil, g.errWriteLevel(target)
 	}
 	return &lease{g: g, p: p, name: target, target: t, ttl: ttl}, nil
 }
@@ -661,6 +675,11 @@ func (l *lease) secretWithMeta(ctx context.Context, kind vault.Kind, name string
 	switch {
 	case errors.Is(err, vault.ErrLocked):
 		return nil, vault.Meta{}, l.g.errNotOpen(l.p, l.name)
+	case errors.Is(err, vault.ErrNotLoaded):
+		// not in the person's own need set: rights or the policy changed
+		// since the unlock (0007 §3.2) – distinct from a missing record
+		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "credential_not_loaded", Message: err.Error()})
+		return nil, vault.Meta{}, l.g.errNotLoaded(l.name)
 	case err != nil:
 		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "credential_missing", Message: err.Error()})
 		return nil, vault.Meta{}, errNoCredential()
@@ -701,12 +720,22 @@ func (l *lease) get(kind vault.Kind, name string) ([]byte, error) {
 	return b, err
 }
 
-// getWithMeta is the one place that calls the vault for a credential.
+// getWithMeta is the one place that calls the vault for a credential. A
+// write key that the request's approval gesture loaded (jit) comes from the
+// request's holder instead – with the same checks: the target open, the
+// person's activation live for it, at read + write.
 func (l *lease) getWithMeta(kind vault.Kind, name string) ([]byte, vault.Meta, error) {
 	if !l.g.sel.open(l.p.OID, l.name) { // closed by the person since admit
 		return nil, vault.Meta{}, vault.ErrLocked
 	}
-	return l.g.vault.GetWithMeta(l.p.OID, l.ttl, kind, name)
+	if l.jit.has(l.name, fullName(kind, name)) {
+		if _, live := l.g.vault.Until(l.p.OID, l.ttl); !live || l.g.vault.Level(l.p.OID) != LevelRW {
+			return nil, vault.Meta{}, vault.ErrLocked
+		}
+		b, meta, _, err := l.jit.get(l.name, fullName(kind, name))
+		return b, meta, err
+	}
+	return l.g.vault.GetWithMeta(l.p.OID, l.name, l.ttl, kind, name)
 }
 
 // ownSecretIn reports whether any of texts contains a credential of the
@@ -750,7 +779,11 @@ func (l *lease) ownSecretIn(texts ...string) bool {
 		vault.Wipe(b)
 	}
 	if len(values) > 0 { // tokens only while the person's activation is live (values came from the vault)
-		for _, b := range l.g.mint.Values(l.g.mintedKeys(l.name)...) {
+		toks := l.g.mint.Values(l.g.mintedKeys(l.name)...)
+		if l.jit != nil {
+			toks = append(toks, l.jit.values()...)
+		}
+		for _, b := range toks {
 			values = append(values, string(b))
 			vault.Wipe(b)
 		}
@@ -807,7 +840,10 @@ const (
 )
 
 type Status struct {
-	Active  bool         `json:"active"`          // the person has a live activation
+	Active bool `json:"active"` // the person has a live activation
+	// Level of the live activation: "read-only" (reads only; no write can be
+	// approved) or "read + write" (0007); "" without one.
+	Level   string       `json:"level,omitempty"`
 	Until   *time.Time   `json:"until,omitempty"` // when it ends (targets may close earlier)
 	Targets []TargetInfo `json:"targets"`
 }
@@ -819,7 +855,7 @@ func (g *Gate) Status(p access.Principal) (*Status, error) {
 	}
 	st := &Status{Targets: []TargetInfo{}}
 	if ok, _, until := g.vault.Status(p.OID); ok {
-		st.Active, st.Until = true, &until
+		st.Active, st.Until, st.Level = true, &until, g.vault.Level(p.OID).String()
 	}
 	for _, name := range g.access.VisibleTargets(p) {
 		t, ok := g.conf().Targets[name]
@@ -854,7 +890,9 @@ func (g *Gate) MaxTTL() time.Duration { return g.conf().Unlock.MaxTTL.Duration }
 // unlock with ActivateWithPasskey (0006 §5.5). ttl 0 means "every target for
 // its own time"; otherwise it must be between 1m and max_ttl. The activation
 // is never longer than the longest target time among p's visible targets, so
-// secrets do not stay in memory longer than anybody can use them.
+// secrets do not stay in memory longer than anybody can use them. The
+// level is read + write (ActivateLevel names it), and only p's need set is
+// loaded, as with a passkey (0007).
 func (g *Gate) Activate(ctx context.Context, p access.Principal, otp string, ttl time.Duration) (int, error) {
 	return g.ActivateWith(ctx, p, otp, ttl, OpenAll)
 }
@@ -862,6 +900,11 @@ func (g *Gate) Activate(ctx context.Context, p access.Principal, otp string, ttl
 // ActivateWith is Activate that says which targets the activation opens
 // (Opening). The choice changes only when the activation succeeds.
 func (g *Gate) ActivateWith(ctx context.Context, p access.Principal, otp string, ttl time.Duration, opening Opening) (int, error) {
+	return g.ActivateLevel(ctx, p, otp, ttl, opening, LevelRW)
+}
+
+// ActivateLevel is ActivateWith at level (a test seam, as Activate).
+func (g *Gate) ActivateLevel(ctx context.Context, p access.Principal, otp string, ttl time.Duration, opening Opening, level Level) (int, error) {
 	if g.lv != nil {
 		return 0, errf(CodeBadRequest, "this gate is unlocked with a passkey")
 	}
@@ -877,8 +920,8 @@ func (g *Gate) ActivateWith(ctx context.Context, p access.Principal, otp string,
 	defer func() { done(fetchErr) }()
 	wasActive, _, _ := g.vault.Status(p.OID)
 	start := time.Now()
-	n, fetchErr := g.vault.Activate(ctx, p.OID, otp, ttl)
-	g.activated(ctx, p, opening, wasActive, n, ttl, time.Since(start), fetchErr, "")
+	n, fetchErr := g.vault.Activate(ctx, p.OID, otp, ttl, level, g.needSet(p, level))
+	g.activated(ctx, p, opening, level, wasActive, n, ttl, time.Since(start), fetchErr, "")
 	if fetchErr != nil {
 		return 0, otpError(fetchErr)
 	}
@@ -964,13 +1007,15 @@ func (g *Gate) activationTTL(p access.Principal, ttl time.Duration) (time.Durati
 // obtained: on success the person's choice of open targets is set as opening
 // says, and the attempt is audited (detail is appended to a success record,
 // e.g. which passkey was used).
-func (g *Gate) activated(ctx context.Context, p access.Principal, opening Opening, wasActive bool, n int, ttl, took time.Duration, err error, detail string) {
+func (g *Gate) activated(ctx context.Context, p access.Principal, opening Opening, level Level, wasActive bool, n int, ttl, took time.Duration, err error, detail string) {
 	e := audit.Event{Type: audit.TypeActivate, DurationMS: took.Milliseconds(),
-		Message: fmt.Sprintf("ttl %s, %d credentials, took %.1fs", ttl, n, took.Seconds())}
+		Message: fmt.Sprintf("%s, ttl %s, %d credentials, took %.1fs", level, ttl, n, took.Seconds())}
 	if err == nil {
 		switch {
 		case opening == OpenNone:
 			g.sel.reset(p.OID, true)
+			// every target closed: so are the running requests' write keys
+			g.wipeHolders(func(h *reqHolder) bool { return h.oid == p.OID })
 			e.Message += ", every target closed"
 		case opening == OpenKeep && wasActive:
 			// the person's choice of open targets stays
@@ -993,6 +1038,7 @@ func (g *Gate) Lock(ctx context.Context, p access.Principal) error {
 	}
 	g.vault.Lock(p.OID)
 	g.sel.clear(p.OID)
+	g.wipeHolders(func(h *reqHolder) bool { return h.oid == p.OID })
 	g.record(ctx, p, audit.Event{Type: audit.TypeLock})
 	return nil
 }
@@ -1005,6 +1051,7 @@ func (g *Gate) LockAll(ctx context.Context, p access.Principal) error {
 	}
 	g.vault.LockAll()
 	g.sel.clearAll()
+	g.wipeHolders(func(*reqHolder) bool { return true })
 	g.record(ctx, p, audit.Event{Type: audit.TypeLock, Message: "all activations"})
 	return nil
 }
@@ -1013,6 +1060,7 @@ func (g *Gate) LockAll(ctx context.Context, p access.Principal) error {
 // ends the mints in flight (waiting for their goroutines).
 func (g *Gate) Shutdown() {
 	g.vault.LockAll()
+	g.wipeHolders(func(*reqHolder) bool { return true })
 	g.mint.Close()
 	g.hub.Close()
 }
@@ -1282,6 +1330,7 @@ func (m outMask) mask(s string, extra ...[]byte) string {
 // longer value does not break it up).
 func (g *Gate) secretNeedles(extra ...[]byte) []string {
 	values := g.vault.Values()
+	values = append(values, g.holderValues()...) // the write keys of running requests (0007 §3.3)
 	g.mintMu.Lock()
 	keys := make([]string, 0, len(g.minters))
 	for _, m := range g.minters {

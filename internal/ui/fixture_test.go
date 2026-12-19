@@ -43,6 +43,8 @@ type fixtureState struct {
 	PasskeysBroken bool   // the passkey store is unusable
 	NoPasskeys     bool
 	Locked         bool // the person's activation is not live
+	ReadOnly       bool // the activation is read-only (0007): no write can be approved
+	ApprovalOTP    bool // approving the passkey request also takes a Passbolt OTP (0007)
 	Empty          bool // no requests, no events, no targets
 	NoPending      bool // none of the fixture requests is pending (requests added later are shown)
 	// Vault: the gate's own secret store ("" = a granted passkey and Passbolt
@@ -79,13 +81,13 @@ var errPreviewVault = &gate.Error{Code: gate.CodeForbidden, Msg: "preview: no pa
 // BeginVaultUnlock hands out a ceremony nothing checks; ActivateWithPasskey
 // takes it with any response: the OTP "000000" is rejected, any other one
 // unlocks.
-func (f *fakeGate) BeginVaultUnlock(_ context.Context, p access.Principal) ([]byte, []byte, error) {
+func (f *fakeGate) BeginVaultUnlock(_ context.Context, p access.Principal, _ gate.Level) ([]byte, []byte, error) {
 	if !f.VaultAccess(p).CanUnlock {
 		return nil, nil, errPreviewVault
 	}
 	return []byte(`{"publicKey":{}}`), []byte("preview"), nil
 }
-func (f *fakeGate) ActivateWithPasskey(_ context.Context, _ access.Principal, _ *gate.VaultProof, otp string, _ time.Duration, _ gate.Opening) (int, error) {
+func (f *fakeGate) ActivateWithPasskey(_ context.Context, _ access.Principal, _ *gate.VaultProof, otp string, _ time.Duration, _ gate.Opening, _ gate.Level) (int, error) {
 	if otp == "000000" {
 		return 0, &gate.Error{Code: gate.CodeOTPRejected, Msg: "rejected"}
 	}
@@ -328,7 +330,10 @@ func (f *fakeGate) Status(p access.Principal) (*gate.Status, error) {
 	}
 	until := f.now.Add(2 * time.Hour)
 	if !st.Locked {
-		s.Active, s.Until = true, &until
+		s.Active, s.Until, s.Level = true, &until, gate.LevelRW.String()
+		if st.ReadOnly {
+			s.Level = gate.LevelRO.String()
+		}
 	}
 	short := f.now.Add(25 * time.Minute)
 	s.Targets = []gate.TargetInfo{
@@ -345,8 +350,16 @@ func (f *fakeGate) MaxTTL() time.Duration { return 12 * time.Hour }
 func (f *fakeGate) SetTargetOpen(ctx context.Context, p access.Principal, target string, open bool) error {
 	return nil
 }
-func (f *fakeGate) Lock(ctx context.Context, p access.Principal) error    { return nil }
-func (f *fakeGate) LockAll(ctx context.Context, p access.Principal) error { return nil }
+func (f *fakeGate) Lock(ctx context.Context, p access.Principal) error      { return nil }
+func (f *fakeGate) LockAll(ctx context.Context, p access.Principal) error   { return nil }
+func (f *fakeGate) Downgrade(ctx context.Context, p access.Principal) error { return nil }
+func (f *fakeGate) WriteLevel(p access.Principal) bool {
+	st := f.state()
+	return !st.Locked && !st.ReadOnly
+}
+func (f *fakeGate) ApprovalNeedsOTP(p access.Principal, r *approval.Request) bool {
+	return f.state().ApprovalOTP && r.ID == idPasskey
+}
 
 func (f *fakeGate) RWList(p access.Principal) []*approval.Request {
 	if f.state().Empty {
@@ -392,6 +405,9 @@ func (f *fakeGate) MayApprove(p access.Principal, r *approval.Request) error {
 		return &gate.Error{Code: gate.CodeDenied, Msg: "this request contains a value matching the target's stored credential and cannot be approved – reject it"}
 	case idFilter:
 		return &gate.Error{Code: gate.CodeRWFilter, Msg: "the request no longer fits the rw filters of your roles on api (lights: light services only) – it has to be submitted again"}
+	}
+	if st := f.state(); st.ReadOnly && !st.Locked {
+		return gate.ReadOnlyError()
 	}
 	return nil
 }

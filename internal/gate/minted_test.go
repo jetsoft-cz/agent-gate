@@ -184,9 +184,13 @@ func TestMintedAuthorization(t *testing.T) {
 	if _, err := ro(t, e, mAlice, "arm-short", "/x"); errCode(err) != gate.CodeLocked {
 		t.Fatalf("expired target: %v", err)
 	}
+	// arm-short's key was wiped when its time passed (0007 §3.2), and with
+	// it every cached token (0007 D5): arm mints once more, then is served
+	// from the cache again; arm-short's token is never asked for again.
 	mustRO(t, e, mAlice, "arm", "/y")
-	if e.Entra.Requests() != before {
-		t.Fatalf("token requested after the target's time had passed (or arm re-minted): %d → %d", before, e.Entra.Requests())
+	mustRO(t, e, mAlice, "arm", "/z")
+	if e.Entra.Requests() != before+1 {
+		t.Fatalf("token requests after the target's time had passed: %d → %d, want one re-mint of arm", before, e.Entra.Requests())
 	}
 	// read-only person cannot submit writes on a minted target
 	if _, err := e.Gate.RWRequest(context.Background(), mBob, "arm", []approval.Step{{HTTP: &httpexec.Request{Method: "PUT", Path: "/x"}}}, "r"); errCode(err) != gate.CodeForbidden {
@@ -286,12 +290,17 @@ func TestMintedWipe(t *testing.T) {
 	mustRO(t, e, mAlice, "arm", "/x")
 	mints(3, "after a reload")
 
-	// one of two locks: nothing is wiped
+	// one of two locks: the key stays loaded for the other, but the tokens
+	// go (0007 D5: a token minted from a key shared by ro and rw must not
+	// outlive the reach it was minted for – the cache is not tracked per
+	// person, it is wiped whole)
 	if err := e.Gate.Lock(ctx, mCarol); err != nil {
 		t.Fatal(err)
 	}
 	mustRO(t, e, mAlice, "arm", "/x")
-	mints(3, "after Lock of one of two")
+	mints(4, "after Lock of one of two")
+	mustRO(t, e, mAlice, "arm", "/x")
+	mints(4, "cached again")
 
 	// LockAll
 	admin := access.Principal{OID: "oid-admin", Name: "Admin", Roles: []string{access.RoleAdmin}}
@@ -303,7 +312,7 @@ func TestMintedWipe(t *testing.T) {
 	}
 	e.Activate(t, mAlice)
 	mustRO(t, e, mAlice, "arm", "/x")
-	mints(4, "after LockAll")
+	mints(5, "after LockAll")
 
 	// expiry of the last activation
 	e.Clock.Add(2 * time.Hour)
@@ -312,7 +321,7 @@ func TestMintedWipe(t *testing.T) {
 	}
 	e.Activate(t, mAlice)
 	mustRO(t, e, mAlice, "arm", "/x")
-	mints(5, "after expiry")
+	mints(6, "after expiry")
 	// the masker no longer knows wiped tokens (nothing stale is kept)
 	old := e.Entra.Issued()[0]
 	if got := e.Gate.Mask("x" + old + "x"); got != "x"+old+"x" {
@@ -605,5 +614,154 @@ func TestMintedShutdownEndsMintInFlight(t *testing.T) {
 	}
 	if err := <-done; errCode(err) != gate.CodeLocked {
 		t.Fatalf("in-flight call after shutdown: %v", err)
+	}
+}
+
+// A key: record that mints both sides of a target (the GitHub App with
+// contents:read and contents:write) stays loaded while anybody reads with
+// it; the write-scoped token minted from it must not stay cached once its
+// person cannot write any more – after Back to read-only, and after a Lock
+// while a colleague still holds the key at read-only (0007 D5).
+func TestMintedSharedKeyWriteTokenGoes(t *testing.T) {
+	e := gatetest.NewMinted(t, nil)
+	ctx := context.Background()
+	// only gh: no other key of theirs is wiped (which would empty the cache
+	// for another reason)
+	dan := access.Principal{OID: "oid-dan", Name: "Dan", Roles: []string{access.RoleMember, "agent-gate-scope-ghw"}}
+	erin := access.Principal{OID: "oid-erin", Name: "Erin", Roles: []string{access.RoleMember, "agent-gate-scope-ghw"}}
+	if _, err := e.Store.Set(e.Config.AccessTargets(), "agent-gate-scope-ghw", "gh", access.RW); err != nil {
+		t.Fatal(err)
+	}
+	write := func() string {
+		t.Helper()
+		r, err := e.Gate.RWRequest(ctx, dan, "gh", []approval.Step{{HTTP: &httpexec.Request{Method: "PUT", Path: "/w", Body: `{"x":1}`}}}, "write")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done, err := gatetest.Approve(t, e.Gate, ctx, dan, r.ID, r.Hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if st, err := e.Gate.RWStatus(ctx, dan, r.ID, 0); err != nil || st.State != approval.Done {
+			t.Fatalf("write: %+v %v", st, err)
+		}
+		req := e.GitHub.Requested()
+		if req[len(req)-1]["contents"] != "write" {
+			t.Fatalf("last mint %v", req[len(req)-1])
+		}
+		issued := e.GitHub.Issued()
+		return issued[len(issued)-1]
+	}
+	cached := func(tok string) bool { return e.Gate.Mask("x"+tok+"x") != "x"+tok+"x" }
+
+	// Back to read-only: the key stays (dan reads with it), the token goes
+	e.Activate(t, dan)
+	tok := write()
+	if !cached(tok) {
+		t.Fatal("the write token is not cached after the write (the test proves nothing)")
+	}
+	if err := e.Gate.Downgrade(ctx, dan); err != nil {
+		t.Fatal(err)
+	}
+	mustRO(t, e, dan, "gh", "/r") // the shared key is still served for reading
+	if cached(tok) {
+		t.Fatal("the write token outlived Back to read-only")
+	}
+
+	// Lock while erin holds the same key at read-only
+	e.Activate(t, dan)
+	if _, err := e.Gate.ActivateLevel(ctx, erin, gatetest.OTP, 0, gate.OpenAll, gate.LevelRO); err != nil {
+		t.Fatal(err)
+	}
+	tok = write()
+	if !cached(tok) {
+		t.Fatal("the write token is not cached after the write")
+	}
+	if err := e.Gate.Lock(ctx, dan); err != nil {
+		t.Fatal(err)
+	}
+	mustRO(t, e, erin, "gh", "/r")
+	if cached(tok) {
+		t.Fatal("the write token outlived its person's Lock")
+	}
+}
+
+// What needs no gesture must not empty the token cache for everybody (0007
+// review, round two): a Downgrade that narrows nothing and closing a closed
+// target wipe nothing, and closing a target wipes only that target's tokens.
+func TestMintedNoOpNarrowingWipesNothing(t *testing.T) {
+	e := gatetest.NewMinted(t, nil)
+	ctx := context.Background()
+	e.Activate(t, mAlice)
+	if _, err := e.Gate.ActivateLevel(ctx, mBob, gatetest.OTP, 0, gate.OpenAll, gate.LevelRO); err != nil {
+		t.Fatal(err)
+	}
+	mustRO(t, e, mAlice, "arm", "/x")
+	mustRO(t, e, mAlice, "gh", "/r")
+	mints := func() [2]int { return [2]int{e.Entra.Mints(), e.GitHub.Mints()} }
+	if got := mints(); got != [2]int{1, 1} {
+		t.Fatalf("mints before: %v", got)
+	}
+	for range 3 { // bob is read-only already
+		if err := e.Gate.Downgrade(ctx, mBob); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustRO(t, e, mAlice, "arm", "/x")
+	mustRO(t, e, mAlice, "gh", "/r")
+	if got := mints(); got != [2]int{1, 1} {
+		t.Fatalf("a downgrade that narrows nothing wiped the cache: mints %v", got)
+	}
+	// closing an open target: that target's tokens only
+	if err := e.Gate.SetTargetOpen(ctx, mBob, "arm", false); err != nil {
+		t.Fatal(err)
+	}
+	mustRO(t, e, mAlice, "gh", "/r")
+	mustRO(t, e, mAlice, "arm", "/x")
+	if got := mints(); got != [2]int{2, 1} {
+		t.Fatalf("after closing arm: mints %v, want arm minted again and gh kept", got)
+	}
+	// closing it again changes nothing
+	for range 3 {
+		if err := e.Gate.SetTargetOpen(ctx, mBob, "arm", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustRO(t, e, mAlice, "arm", "/x")
+	if got := mints(); got != [2]int{2, 1} {
+		t.Fatalf("closing a closed target wiped tokens: mints %v", got)
+	}
+}
+
+// A colleague's lock during a mint does not look like the caller being
+// locked: the call reads its key again and mints again.
+func TestMintedColleagueLockDuringMint(t *testing.T) {
+	e := gatetest.NewMinted(t, nil)
+	ctx := context.Background()
+	e.Activate(t, mAlice)
+	if _, err := e.Gate.ActivateLevel(ctx, mBob, gatetest.OTP, 0, gate.OpenAll, gate.LevelRO); err != nil {
+		t.Fatal(err)
+	}
+	e.Entra.Hold()
+	done := make(chan error, 1)
+	go func() {
+		_, err := ro(t, e, mAlice, "arm", "/x")
+		done <- err
+	}()
+	<-e.Entra.Started()
+	if err := e.Gate.Lock(ctx, mBob); err != nil {
+		t.Fatal(err)
+	}
+	e.Entra.Release()
+	if err := <-done; err != nil {
+		t.Fatalf("alice's call across bob's lock: %v", err)
+	}
+	issued, hits := e.Entra.Issued(), e.Target.Hits()
+	if len(issued) != 2 || len(hits) != 1 || hits[0].Auth != "Bearer "+issued[1] {
+		t.Fatalf("issued %d, hits %+v: want the call served with a token minted after the wipe", len(issued), hits)
+	}
+	if got := e.Gate.Mask(issued[0]); got != issued[0] {
+		t.Fatal("the token minted across the wipe is cached")
 	}
 }

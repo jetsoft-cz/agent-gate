@@ -179,11 +179,11 @@ type panicGate struct {
 	armed bool
 }
 
-func (p *panicGate) ActivateWithPasskey(ctx context.Context, pr access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, o gate.Opening) (int, error) {
+func (p *panicGate) ActivateWithPasskey(ctx context.Context, pr access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, o gate.Opening, l gate.Level) (int, error) {
 	if p.armed {
 		panic("activation exploded")
 	}
-	return p.Gate.ActivateWithPasskey(ctx, pr, proof, otp, ttl, o)
+	return p.Gate.ActivateWithPasskey(ctx, pr, proof, otp, ttl, o, l)
 }
 
 // A panic during activation does not leave the person "in progress".

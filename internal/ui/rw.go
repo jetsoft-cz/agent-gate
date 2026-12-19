@@ -65,6 +65,8 @@ type rwView struct {
 	Blocked                                                   string // why the requester cannot approve now
 	NeedsPasskey                                              bool   // Blocked because the person has no passkey (link to register)
 	Passkey                                                   bool   // approving needs a passkey (the passkey form instead of the plain one)
+	ReadOnly                                                  bool   // Blocked because the requester is unlocked read-only (offer the unlock for writing)
+	NeedsOTP                                                  bool   // approving also takes an OTP of the gate's Passbolt account (0007)
 	Filters                                                   []string
 	Steps                                                     []stepView
 	ResultCount                                               int // steps with a result (live updates)
@@ -106,12 +108,14 @@ func (s *Server) view(ss *session, r *approval.Request) rwView {
 		if v.Own {
 			if err := s.gate.MayApprove(ss.p, r); err != nil {
 				v.Blocked = errMsg(err)
+				v.ReadOnly = errors.Is(err, gate.ErrReadOnly)
 			} else if need, err := s.gate.PasskeyNeeded(ss.p, r); err != nil {
 				v.Blocked = errMsg(err)
 				var ge *gate.Error
 				v.NeedsPasskey = errors.As(err, &ge) && ge.Code == gate.CodePasskeyRequired
 			} else {
 				v.CanApprove, v.Passkey = true, need
+				v.NeedsOTP = need && s.gate.ApprovalNeedsOTP(ss.p, r)
 			}
 		}
 	}
@@ -226,7 +230,7 @@ func (s *Server) rwApprove(w http.ResponseWriter, r *http.Request, ss *session) 
 	// enough
 	var proof *gate.PasskeyProof
 	if resp := r.PostFormValue("passkey"); resp != "" {
-		proof = &gate.PasskeyProof{Response: []byte(resp), PRF: r.PostFormValue("prf")}
+		proof = &gate.PasskeyProof{Response: []byte(resp), PRF: r.PostFormValue("prf"), OTP: strings.TrimSpace(r.PostFormValue("otp"))}
 		if c != nil {
 			proof.Pending = c.pending // the gate checks it is bound to this request
 		}

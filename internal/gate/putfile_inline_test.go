@@ -3,6 +3,7 @@ package gate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -190,5 +191,25 @@ func TestPutInlineSheet(t *testing.T) {
 	}
 	if s := sh.WriteSummary(); !strings.Contains(s, "put_file with inline content into /config") {
 		t.Errorf("summary %q", s)
+	}
+}
+
+// At read-only a put_file is refused at submission (0007 D4): reading the
+// destination takes the write key, which a read-only unlock does not load.
+// The agent is told to have its human unlock for writing.
+func TestPutAtReadOnly(t *testing.T) {
+	e := newPutEnv(t)
+	enableInline(e)
+	e.fs.root = true
+	e.fs.put("/config/automations.yaml", oldAutomations, 0o640, 0, 0)
+	if _, err := e.g.ActivateLevel(context.Background(), deployer, goodOTP, 0, OpenAll, LevelRO); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.submit(t, deployer, "ha", inlineStep("x\n", "/config/automations.yaml"))
+	if !errors.Is(err, ErrReadOnly) || code(err) != CodeLocked || !strings.Contains(err.Error(), "READ + WRITE") {
+		t.Fatalf("put_file at read-only: %v", err)
+	}
+	if len(e.g.Queue.ListAll()) != 0 {
+		t.Fatal("queued")
 	}
 }

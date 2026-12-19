@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 
@@ -41,6 +42,13 @@ type Server struct {
 	logins    int // completed GPGAuth logins
 	verifies  int // TOTP verifications asked for
 	logouts   int
+	// secretsSent counts the encrypted secrets sent; secretNames the names
+	// of those sent one by one (GET /secrets/resource/<id>.json).
+	secretsSent int
+	secretNames []string
+	// beforeSecret, if set, runs before a secret is sent one by one (tests
+	// hold the fetch there, SetBeforeSecret).
+	beforeSecret func()
 }
 
 // New starts a fake Passbolt server with a fresh account key.
@@ -160,7 +168,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "/resources.json":
 		if authorized() {
-			s.answer(w, http.StatusOK, r.URL.Path, "", s.listing(r.URL.Query().Get("filter[has-parent][]")))
+			q := r.URL.Query()
+			s.answer(w, http.StatusOK, r.URL.Path, "", s.listing(q.Get("filter[has-parent][]"), q.Get("contain[secret]") != ""))
 		}
 	case "/resource-types/" + resourceType + ".json":
 		if authorized() {
@@ -172,15 +181,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		s.answer(w, http.StatusOK, r.URL.Path, "", nil)
 	default:
+		if id, ok := strings.CutPrefix(r.URL.Path, "/secrets/resource/"); ok && strings.HasSuffix(id, ".json") {
+			if authorized() {
+				s.secret(w, r.URL.Path, strings.TrimSuffix(id, ".json"))
+			}
+			return
+		}
 		s.answer(w, http.StatusNotFound, r.URL.Path, "not found", nil)
 	}
 }
 
+func resourceID(i int) string { return "00000000-0000-4000-8000-1" + leftPad(i) }
+
 // listing is the folder's resources as Passbolt lists them (v4 fields in
-// clear, each secret encrypted to the account's key).
-func (s *Server) listing(folder string) []map[string]any {
+// clear), with each secret encrypted to the account's key only when asked
+// for (contain[secret]).
+func (s *Server) listing(folder string, withSecrets bool) []map[string]any {
 	s.mu.Lock()
 	rs := append([]Resource(nil), s.resources...)
+	if withSecrets && folder == FolderID {
+		s.secretsSent += len(rs)
+	}
 	s.mu.Unlock()
 	out := []map[string]any{}
 	if folder != FolderID {
@@ -188,16 +209,65 @@ func (s *Server) listing(folder string) []map[string]any {
 	}
 	enc, _ := crypto.PGP().Encryption().Recipient(s.key).New()
 	for i, r := range rs {
-		msg, _ := enc.Encrypt([]byte(r.Secret))
-		armored, _ := msg.Armor()
-		id := "00000000-0000-4000-8000-1" + leftPad(i)
-		out = append(out, map[string]any{
+		id := resourceID(i)
+		res := map[string]any{
 			"id": id, "name": r.Name, "username": r.Username, "uri": r.URI, "description": r.Description,
 			"folder_parent_id": FolderID, "resource_type_id": resourceType,
-			"secrets": []map[string]any{{"resource_id": id, "data": armored}},
-		})
+		}
+		if withSecrets {
+			msg, _ := enc.Encrypt([]byte(r.Secret))
+			armored, _ := msg.Armor()
+			res["secrets"] = []map[string]any{{"resource_id": id, "data": armored}}
+		}
+		out = append(out, res)
 	}
 	return out
+}
+
+// secret answers GET /secrets/resource/<id>.json: the resource's secret
+// encrypted to the account's key.
+func (s *Server) secret(w http.ResponseWriter, path, id string) {
+	s.mu.Lock()
+	hook := s.beforeSecret
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	s.mu.Lock()
+	var found *Resource
+	for i := range s.resources {
+		if resourceID(i) == id {
+			r := s.resources[i]
+			found = &r
+			s.secretsSent++
+			s.secretNames = append(s.secretNames, r.Name)
+		}
+	}
+	s.mu.Unlock()
+	if found == nil {
+		s.answer(w, http.StatusNotFound, path, "not found", nil)
+		return
+	}
+	enc, _ := crypto.PGP().Encryption().Recipient(s.key).New()
+	msg, _ := enc.Encrypt([]byte(found.Secret))
+	armored, _ := msg.Armor()
+	s.answer(w, http.StatusOK, path, "", map[string]any{"resource_id": id, "data": armored})
+}
+
+// SetBeforeSecret makes f run before each secret sent one by one (nil: none),
+// outside the server's lock: a test can hold a fetch in flight there.
+func (s *Server) SetBeforeSecret(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.beforeSecret = f
+}
+
+// SecretsSent returns how many encrypted secrets the server has sent (in
+// listings and one by one) and the names of those sent one by one, in order.
+func (s *Server) SecretsSent() (int, []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.secretsSent, append([]string(nil), s.secretNames...)
 }
 
 func leftPad(i int) string {

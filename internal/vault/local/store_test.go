@@ -643,3 +643,89 @@ func TestLimits(t *testing.T) {
 		t.Fatalf("one passkey too many: %v", err)
 	}
 }
+
+// An unlock opens only the records the caller wants (0007 §3.2): choose
+// gets the seal key before any record is decrypted, an unwanted record is
+// not touched – a damaged one is not even noticed – and an error of choose
+// opens nothing.
+func TestUnlockScoped(t *testing.T) {
+	f := newFixture(t)
+	f.put(Entry{Name: "ssh:box", URI: "ssh://10.0.0.2", Secret: []byte("BOX-KEY")},
+		Entry{Name: "ssh:broken", URI: "ssh://10.0.0.3", Secret: []byte("BROKEN-KEY")})
+	pk := f.granted(alice)
+	f.s.mutate(func(d *fileDoc) error {
+		r := d.Records["ssh:broken"]
+		r.Username = "changed in the file"
+		d.Records["ssh:broken"] = r
+		return nil
+	})
+	ctx := context.Background()
+	var seen []byte
+	got, key, broken, err := f.s.UnlockScoped(ctx, alice, pk.id, pk.prf, func(sealKey []byte) (func(string) bool, error) {
+		seen = bytes.Clone(sealKey)
+		return func(name string) bool { return name == "ssh:box" }, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wipe(key)
+	if !bytes.Equal(seen, key) || len(key) != KeySize {
+		t.Fatal("choose did not get the seal key that is returned")
+	}
+	if len(got) != 1 || string(got["ssh:box"].Value) != "BOX-KEY" {
+		t.Fatalf("records %v", got)
+	}
+	if len(broken) != 0 {
+		t.Fatalf("an unwanted record was opened: %+v", broken)
+	}
+	// wanting the damaged one reports it
+	_, key2, broken, err := f.s.UnlockScoped(ctx, alice, pk.id, pk.prf, func([]byte) (func(string) bool, error) {
+		return func(name string) bool { return name == "ssh:broken" }, nil
+	})
+	wipe(key2)
+	if err != nil || len(broken) != 1 || broken[0].Name != "ssh:broken" {
+		t.Fatalf("wanted damaged record: %+v %v", broken, err)
+	}
+	// choose refuses (a policy mismatch): nothing is opened or returned
+	boom := errors.New("policy mismatch")
+	got, key3, _, err := f.s.UnlockScoped(ctx, alice, pk.id, pk.prf, func([]byte) (func(string) bool, error) { return nil, boom })
+	if !errors.Is(err, boom) || got != nil || key3 != nil {
+		t.Fatalf("refused choice: %v %v %v", got, key3, err)
+	}
+	// a nil want opens nothing
+	got, key4, _, err := f.s.UnlockScoped(ctx, alice, pk.id, pk.prf, func([]byte) (func(string) bool, error) { return nil, nil })
+	wipe(key4)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("nil want: %v %v", got, err)
+	}
+	// a wrong PRF output opens nothing and never asks choose
+	asked := false
+	if _, _, _, err := f.s.UnlockScoped(ctx, alice, pk.id, random(KeySize), func([]byte) (func(string) bool, error) { asked = true; return nil, nil }); !errors.Is(err, ErrWrongKey) || asked {
+		t.Fatalf("wrong key: %v, asked %v", err, asked)
+	}
+}
+
+// HolderOpen is the gesture of an approval that also opens the request's
+// write key: only the wanted records, after choose accepted the seal key.
+func TestHolderOpen(t *testing.T) {
+	f := newFixture(t)
+	f.put(Entry{Name: "ssh:rw", URI: "ssh://10.0.0.2", Secret: []byte("RW-KEY")})
+	pk := f.granted(alice)
+	ctx := context.Background()
+	pub, seal, recs, broken, err := f.s.HolderOpen(ctx, alice, pk.id, pk.prf, func([]byte) (func(string) bool, error) {
+		return func(name string) bool { return name == "ssh:rw" }, nil
+	})
+	defer wipe(seal)
+	if err != nil || pub == "" || len(broken) != 0 || len(recs) != 1 || string(recs["ssh:rw"].Value) != "RW-KEY" {
+		t.Fatalf("HolderOpen: %q %v %v %v", pub, recs, broken, err)
+	}
+	_, hseal, err := f.s.Holder(alice, pk.id, pk.prf)
+	defer wipe(hseal)
+	if err != nil || !bytes.Equal(hseal, seal) {
+		t.Fatalf("Holder and HolderOpen disagree on the seal key: %v", err)
+	}
+	refused := errors.New("not the store in effect")
+	if _, seal, recs, _, err := f.s.HolderOpen(ctx, alice, pk.id, pk.prf, func([]byte) (func(string) bool, error) { return nil, refused }); !errors.Is(err, refused) || recs != nil || seal != nil {
+		t.Fatalf("refused HolderOpen: %v %v", recs, err)
+	}
+}

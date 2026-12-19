@@ -19,13 +19,13 @@ func TestPassboltLoginNeedsMFAChallenge(t *testing.T) {
 
 	f := passbolttest.New(t, true)
 	p := &vault.Passbolt{URL: f.URL, FolderID: passbolttest.FolderID}
-	if _, err := p.FetchResources(ctx, f.AccountKey(t), passbolttest.TOTP); err != nil {
+	if _, _, err := p.FetchResources(ctx, f.AccountKey(t), passbolttest.TOTP, wantAll); err != nil {
 		t.Fatalf("with MFA, right OTP: %v", err)
 	}
-	if _, err := p.FetchResources(ctx, f.AccountKey(t), "654321"); !errors.Is(err, vault.ErrOTP) {
+	if _, _, err := p.FetchResources(ctx, f.AccountKey(t), "654321", wantAll); !errors.Is(err, vault.ErrOTP) {
 		t.Fatalf("with MFA, wrong OTP: %v", err)
 	}
-	if _, err := p.FetchResources(ctx, f.AccountKey(t), "12"); !errors.Is(err, vault.ErrOTPFormat) {
+	if _, _, err := p.FetchResources(ctx, f.AccountKey(t), "12", wantAll); !errors.Is(err, vault.ErrOTPFormat) {
 		t.Fatalf("malformed OTP: %v", err)
 	}
 	if _, _, logouts := f.Counts(); logouts != 1 {
@@ -34,7 +34,7 @@ func TestPassboltLoginNeedsMFAChallenge(t *testing.T) {
 
 	f = passbolttest.New(t, false)
 	p = &vault.Passbolt{URL: f.URL, FolderID: passbolttest.FolderID}
-	v, err := p.FetchResources(ctx, f.AccountKey(t), "654321")
+	v, _, err := p.FetchResources(ctx, f.AccountKey(t), "654321", wantAll)
 	if !errors.Is(err, vault.ErrUnavailable) || errors.Is(err, vault.ErrOTP) || !strings.Contains(err.Error(), "no MFA challenge") || v != nil {
 		t.Fatalf("without MFA: %v %v", v, err)
 	}
@@ -46,7 +46,7 @@ func TestPassboltLoginNeedsMFAChallenge(t *testing.T) {
 	// and not the OTP's.
 	bad := f.AccountKey(t)
 	bad.PrivateKey = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nnot a key\n-----END PGP PRIVATE KEY BLOCK-----"
-	if _, err := p.FetchResources(ctx, bad, passbolttest.TOTP); !errors.Is(err, vault.ErrAccountKey) || errors.Is(err, vault.ErrOTP) {
+	if _, _, err := p.FetchResources(ctx, bad, passbolttest.TOTP, wantAll); !errors.Is(err, vault.ErrAccountKey) || errors.Is(err, vault.ErrOTP) {
 		t.Fatalf("unusable key: %v", err)
 	}
 }
@@ -88,7 +88,7 @@ func TestPassboltMerge(t *testing.T) {
 	p := &vault.Passbolt{URL: f.URL, FolderID: passbolttest.FolderID}
 	recs, vals := storeRecords(t, f, "token:api")
 	key := vals[len(vals)-1]
-	out, err := p.Merge(ctx, recs, passbolttest.TOTP)
+	out, _, err := p.Merge(ctx, recs, nil, passbolttest.TOTP, wantAll)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestPassboltMergeFailures(t *testing.T) {
 
 	// a name in both sources: refused, naming it
 	recs, vals := storeRecords(t, f, "token:api", "token:other")
-	out, err := p.Merge(ctx, recs, passbolttest.TOTP)
+	out, _, err := p.Merge(ctx, recs, nil, passbolttest.TOTP, wantAll)
 	if !errors.Is(err, vault.ErrClash) || !strings.Contains(err.Error(), "token:api") || strings.Contains(err.Error(), "token:other") || out != nil || !wiped(vals) {
 		t.Fatalf("clash: %v %v", out, err)
 	}
@@ -127,7 +127,7 @@ func TestPassboltMergeFailures(t *testing.T) {
 	// a wrong OTP
 	f.SetResources(passbolttest.Resource{Name: "ssh:box", Secret: "PB"})
 	recs, vals = storeRecords(t, f, "token:api")
-	if out, err := p.Merge(ctx, recs, "654321"); !errors.Is(err, vault.ErrOTP) || out != nil || !wiped(vals) {
+	if out, _, err := p.Merge(ctx, recs, nil, "654321", wantAll); !errors.Is(err, vault.ErrOTP) || out != nil || !wiped(vals) {
 		t.Fatalf("wrong OTP: %v %v", out, err)
 	}
 
@@ -135,13 +135,13 @@ func TestPassboltMergeFailures(t *testing.T) {
 	logins, verifies, _ := f.Counts()
 	recs, vals = storeRecords(t, f, "token:api")
 	delete(recs, vault.PassboltRecord)
-	if out, err := p.Merge(ctx, recs, passbolttest.TOTP); !errors.Is(err, vault.ErrAccountKey) || out != nil || !wiped(vals[:1]) {
+	if out, _, err := p.Merge(ctx, recs, nil, passbolttest.TOTP, wantAll); !errors.Is(err, vault.ErrAccountKey) || out != nil || !wiped(vals[:1]) {
 		t.Fatalf("no account key: %v %v", out, err)
 	}
 	// a malformed account key
 	recs, vals = storeRecords(t, f, "token:api")
 	recs[vault.PassboltRecord] = vault.Resource{Value: []byte(`{"private_key":"x"}`)}
-	if out, err := p.Merge(ctx, recs, passbolttest.TOTP); !errors.Is(err, vault.ErrAccountKey) || out != nil || !wiped(vals[:1]) {
+	if out, _, err := p.Merge(ctx, recs, nil, passbolttest.TOTP, wantAll); !errors.Is(err, vault.ErrAccountKey) || out != nil || !wiped(vals[:1]) {
 		t.Fatalf("malformed account key: %v %v", out, err)
 	}
 	if l, v, _ := f.Counts(); l != logins || v != verifies {
@@ -155,5 +155,67 @@ func TestDropAccountKey(t *testing.T) {
 	vault.DropAccountKey(recs)
 	if _, ok := recs[vault.PassboltRecord]; ok || !wiped(vals[1:]) || len(recs) != 1 {
 		t.Fatalf("%v", recs)
+	}
+}
+
+func wantAll(string) bool { return true }
+
+// Only the wanted secrets are downloaded and decrypted (0007 §3.2): the
+// folder is listed without secrets, each wanted secret is fetched on its
+// own, and the listing still names every resource.
+func TestPassboltFetchesOnlyWanted(t *testing.T) {
+	ctx := context.Background()
+	f := passbolttest.New(t, true)
+	f.SetResources(
+		passbolttest.Resource{Name: "token:a", Secret: "A", URI: "https://a.example"},
+		passbolttest.Resource{Name: "token:b", Secret: "B"},
+		passbolttest.Resource{Name: "ssh:c", Secret: "C"},
+	)
+	p := &vault.Passbolt{URL: f.URL, FolderID: passbolttest.FolderID}
+	recs, _ := storeRecords(t, f, "token:local")
+	out, listed, err := p.Merge(ctx, recs, []string{"token:local", "ssh:unopened"}, passbolttest.TOTP,
+		func(name string) bool { return name == "token:a" || name == "token:local" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 2 || string(out["token:a"].Value) != "A" || string(out["token:local"].Value) != "LOCAL-token:local" {
+		t.Fatalf("records %v", out)
+	}
+	if _, ok := out["token:b"]; ok {
+		t.Fatal("an unwanted resource was loaded")
+	}
+	sent, names := f.SecretsSent()
+	if sent != 1 || len(names) != 1 || names[0] != "token:a" {
+		t.Fatalf("secrets sent %d %v, want only token:a", sent, names)
+	}
+	var got []string
+	for _, l := range listed {
+		got = append(got, l.Name)
+	}
+	if strings.Join(got, ",") != "token:a,token:b,ssh:c" || listed[0].URI != "https://a.example" {
+		t.Fatalf("listing %+v", listed)
+	}
+}
+
+// A clash with a store record is found on names, also when neither side
+// was going to be loaded – and no secret is downloaded for it.
+func TestPassboltClashOnNames(t *testing.T) {
+	ctx := context.Background()
+	f := passbolttest.New(t, true)
+	f.SetResources(passbolttest.Resource{Name: "ssh:box", Secret: "PB"})
+	p := &vault.Passbolt{URL: f.URL, FolderID: passbolttest.FolderID}
+	recs, vals := storeRecords(t, f)
+	out, _, err := p.Merge(ctx, recs, []string{"ssh:box"}, passbolttest.TOTP, func(string) bool { return false })
+	if !errors.Is(err, vault.ErrClash) || !strings.Contains(err.Error(), "ssh:box") || out != nil || !wiped(vals) {
+		t.Fatalf("clash: %v %v", out, err)
+	}
+	if sent, _ := f.SecretsSent(); sent != 0 {
+		t.Fatalf("%d secrets downloaded for a clash", sent)
+	}
+	// duplicate names in the folder are refused on names too
+	f.SetResources(passbolttest.Resource{Name: "token:x", Secret: "1"}, passbolttest.Resource{Name: "token:x", Secret: "2"})
+	recs, _ = storeRecords(t, f)
+	if _, _, err := p.Merge(ctx, recs, nil, passbolttest.TOTP, func(string) bool { return false }); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("duplicate: %v", err)
 	}
 }

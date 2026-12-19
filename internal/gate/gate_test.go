@@ -461,7 +461,7 @@ func (g *Gate) execute(ctx context.Context, p access.Principal, r *approval.Requ
 	g.defMu.RLock()
 	revs := g.revisionsLocked(r.Targets())
 	g.defMu.RUnlock()
-	g.executeAt(ctx, p, r, revs)
+	g.executeAt(ctx, p, r, revs, nil)
 }
 
 // recordsFor is the metadata of records that allow every credential of cfg

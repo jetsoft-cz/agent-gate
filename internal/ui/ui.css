@@ -513,6 +513,8 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn-unlock .icon { width: 22px; height: 22px; }
 .unlock-buttons { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
 .btn-unlock-sel { background: var(--surface); }
+.unlock-closed { flex: 1 1 100%; display: flex; align-items: center; gap: 6px; font-size: var(--fs-sm); }
+.access-line .level { font-weight: 600; }
 
 /* targets: each with its own Lock / Unlock within the activation */
 .access-on .targets-open { margin: var(--sp-3) 0 0; }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -449,6 +451,9 @@ func (g *Gate) MayApprove(p access.Principal, r *approval.Request) error {
 		l, err := g.admit(p, t, access.RW)
 		if err != nil {
 			var ge *Error
+			if errors.Is(err, ErrReadOnly) {
+				return ReadOnlyError() // unlocked, but read-only (0007 §3.1)
+			}
 			if errors.As(err, &ge) && ge.Code == CodeLocked {
 				return errf(CodeLocked, "your access to target %q is not active – activate it first, then approve", t)
 			}
@@ -545,20 +550,71 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 	// approval is recorded and note their revisions for executeAt
 	g.defMu.RLock()
 	unlock := sync.OnceFunc(g.defMu.RUnlock)
-	defer unlock()
+	defer func() { unlock() }() // unlock is replaced when the lock is taken again below
 	revs := g.revisionsLocked(r.Targets())
-	if err := g.MayApprove(p, r); err != nil {
+	// everything that can refuse without a key, before any key is loaded
+	if err := g.approvable(p, r, hash); err != nil {
 		return nil, r.Target, err
-	}
-	if r.State != approval.Pending {
-		return nil, r.Target, errf(CodeNotPending, "request %s is no longer pending", Clip(id))
 	}
 	// the targets' approval_passkey as in effect now (defMu is held)
 	withPasskey := g.passkeyAtApproval(r) || (proof != nil && len(proof.Response) > 0)
 	var use passkey.CredentialUse
-	if withPasskey {
+	// The write keys of passkey targets come with the gesture, for this
+	// request only (0007 §3.3): loaded after every other check, wiped on
+	// every way out below that does not hand them to the execution.
+	var h *reqHolder
+	keep := false
+	defer func() {
+		if h != nil && !keep {
+			h.wipe()
+		}
+	}()
+	from := ""
+	if jit := g.jitNeeds(p, r); len(jit) > 0 {
+		// The gesture and the loading (with Passbolt: a login, a list and a
+		// fetch over the network) run without defMu, so that unlocks and
+		// policy changes do not wait for them. Afterwards everything is
+		// checked again under the lock; if anything changed meanwhile –
+		// a definition, the rights, the request, what the approval would
+		// load – what was loaded is wiped and the approval refused.
+		unlock()
+		h, from, use, err = g.approveJIT(ctx, p, r, proof, jit)
+		g.defMu.RLock()
+		unlock = sync.OnceFunc(g.defMu.RUnlock)
+		if err != nil {
+			return nil, r.Target, err
+		}
+		if err := g.stillApprovable(p, id, hash, revs, jit); err != nil {
+			return nil, r.Target, err
+		}
+	} else if withPasskey {
 		if use, err = g.verifyPasskey(ctx, p, r, proof); err != nil {
 			return nil, r.Target, err
+		}
+	}
+	if h == nil && g.lv != nil && slices.ContainsFunc(r.Targets(), func(name string) bool {
+		t, ok := g.conf().Targets[name]
+		return ok && jitWrite(t)
+	}) {
+		// a passkey target whose write key the activation already serves
+		// (its ro side shares it – 0007 D3): the request still gets its own
+		// holder, so that a token minted for the rw side goes into the
+		// request's cache and is wiped with it, never into the gate's
+		h = newHolder(p, r, r.ID)
+	}
+	if from != "" {
+		// the secret-in-request check for a key that was not loaded when the
+		// page was viewed (MayApprove could not compare it)
+		for _, t := range r.Targets() {
+			l, err := g.admit(p, t, access.RW)
+			if err != nil {
+				return nil, r.Target, err
+			}
+			l.jit = h
+			if l.ownSecretIn(requestTexts(r.Steps, r.Reason)...) {
+				g.flagSecret(p, r)
+				return nil, r.Target, errSecretInRequest
+			}
 		}
 	}
 	r, err = g.Queue.Approve(id, hash, approval.Person{OID: p.OID, Name: p.Name})
@@ -570,6 +626,12 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 	case err != nil:
 		return nil, "", errNoRequest(id)
 	}
+	if h != nil {
+		h.request = r.ID
+		g.addHolder(h) // before the execution starts: a lock from now on wipes it
+		keep = true
+		g.armHolder(h, p)
+	}
 	unlock()
 	e := audit.Event{Type: audit.TypeRWDecision, Target: r.Target, Request: r.ID, Code: "approved"}
 	if withPasskey {
@@ -577,14 +639,201 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 	} else {
 		e.Message = "with a click, without a passkey (not required by the target)"
 	}
+	if from != "" {
+		e.Message += "; the write key was loaded for this request only, " + from
+	}
 	g.record(ctx, p, e)
 
 	ch := make(chan struct{})
 	go func() {
 		defer close(ch)
-		g.executeAt(WithCaller(context.Background(), Caller{Session: r.Session}), p, r, revs)
+		if h != nil {
+			defer g.dropHolder(r.ID) // finished, failed or panicked: the key goes
+		}
+		g.executeAt(WithCaller(context.Background(), Caller{Session: r.Session}), p, r, revs, h)
 	}()
 	return ch, r.Target, nil
+}
+
+// armHolder makes h end with p's access to the first of its request's
+// targets to end – also when nobody ends the activation (a target's TTL
+// shorter than the activation's): h is wiped then (scope.go, expireAt). Call
+// it after addHolder.
+func (g *Gate) armHolder(h *reqHolder, p access.Principal) {
+	var until time.Time
+	for _, t := range h.targets {
+		u, live := g.vault.Until(p.OID, g.conf().TargetTTL(t))
+		if !live {
+			u = g.now()
+		}
+		if until.IsZero() || u.Before(until) {
+			until = u
+		}
+	}
+	if until.IsZero() || g.vault.Level(p.OID) != LevelRW {
+		// a lock or Back to read-only between the approval's checks and
+		// addHolder found no holder to wipe: it ends here instead
+		until = g.now()
+	}
+	h.expireAt(until, g.now)
+}
+
+// approvable is everything that can refuse approving r as p without a key
+// (0007 §3.3: nothing is loaded for an approval that is refused anyway):
+// MayApprove, the request's state and the hash of what p saw. Hold defMu
+// for reading.
+func (g *Gate) approvable(p access.Principal, r *approval.Request, hash string) error {
+	if err := g.MayApprove(p, r); err != nil {
+		return err
+	}
+	if r.State != approval.Pending {
+		return errf(CodeNotPending, "request %s is no longer pending", Clip(r.ID))
+	}
+	if hash != r.Hash {
+		return errHashMismatch
+	}
+	return nil
+}
+
+// stillApprovable checks again, with defMu re-taken after the write keys
+// were loaded outside it, that the approval is the one that was checked:
+// the policy is usable, the targets' definitions are those of revs, the
+// request (fetched again) is approvable by p with hash, and the approval
+// would load the same keys. Hold defMu for reading.
+func (g *Gate) stillApprovable(p access.Principal, id, hash string, revs map[string]uint64, jit []jitKey) error {
+	if err := g.policyRefusal(); err != nil {
+		return err
+	}
+	if err := g.sameRevisionsLocked(revs); err != nil {
+		return errf(CodeConflict, "a target of the request was changed while it was being approved – review it again")
+	}
+	r, _, err := g.ownRequest(p, id)
+	if err != nil {
+		return err
+	}
+	if err := g.approvable(p, r, hash); err != nil {
+		return err
+	}
+	if !slices.Equal(g.jitNeeds(p, r), jit) {
+		return errf(CodeConflict, "the access changed while the request was being approved – review it again")
+	}
+	return nil
+}
+
+// approveJIT verifies the approval gesture of r and loads with it the write
+// keys jit names (0007 §3.3): the gesture opens the store key; only these
+// records are decrypted. A key that is not a record of the store but
+// Passbolt is configured comes from Passbolt: the same gesture opens the
+// Passbolt account key, proof.OTP (under the OTP limits) logs in once, only
+// these resources are read, and the session is logged out. On any error
+// nothing stays loaded. from says where the keys came from, for the audit.
+func (g *Gate) approveJIT(ctx context.Context, p access.Principal, r *approval.Request, proof *PasskeyProof, jit []jitKey) (h *reqHolder, from string, use passkey.CredentialUse, err error) {
+	if g.lv == nil {
+		return nil, "", use, errf(CodeUnavailable, "the write key of this target is loaded by the approval from the gate's secret store, which this gate does not have")
+	}
+	info, err := g.lv.store.Info()
+	if err != nil {
+		return nil, "", use, g.vaultError(err)
+	}
+	var inStore []string
+	for _, rec := range info.Records {
+		inStore = append(inStore, rec.Name)
+	}
+	names := map[string]bool{}
+	viaPB := false
+	for _, k := range jit {
+		names[k.name] = true
+		if !slices.Contains(inStore, k.name) {
+			viaPB = true
+		}
+	}
+	pb := g.lv.pb()
+	if viaPB && pb == nil {
+		g.record(ctx, p, audit.Event{Type: audit.TypeError, Target: r.Target, Request: r.ID, Code: "credential_missing",
+			Message: "the write key of the request's target is not a record of the secret store"})
+		return nil, "", use, errf(CodeTarget, "the write key of this target is not in the gate's secret store – tell the operator")
+	}
+	var fetchErr error
+	if viaPB {
+		done, err := g.otpAttempt(ctx, p, proofOTP(proof))
+		if err != nil {
+			return nil, "", use, err
+		}
+		defer func() { done(fetchErr) }()
+	}
+	use, recs, broken, err := g.verifyHolderOpen(ctx, p, passkey.Binding{RequestID: r.ID, ContentHash: r.Hash}, r.Target, r.ID, proof,
+		func(name string) bool { return names[name] || (viaPB && name == vault.PassboltRecord) })
+	if err != nil {
+		return nil, "", use, err
+	}
+	opened := slices.Sorted(maps.Keys(recs))
+	from = "from the secret store"
+	if viaPB {
+		from = "from the secret store and Passbolt (with an OTP of the gate's Passbolt account)"
+		recs, _, fetchErr = pb.Merge(ctx, recs, inStore, proofOTP(proof), func(name string) bool { return names[name] })
+		if fetchErr != nil {
+			return nil, "", use, g.vaultError(fetchErr)
+		}
+		for name := range recs {
+			if !slices.Contains(opened, name) {
+				opened = append(opened, name)
+			}
+		}
+	}
+	vault.DropAccountKey(recs)
+	g.lv.opened(broken, opened, nil, g.now())
+	g.auditBroken(ctx, p, broken)
+	h = newHolder(p, r, r.ID)
+	for _, k := range jit {
+		rec, ok := recs[k.name]
+		if !ok || len(rec.Value) == 0 {
+			h.wipe()
+			for _, rr := range recs {
+				vault.Wipe(rr.Value)
+			}
+			g.record(ctx, p, audit.Event{Type: audit.TypeError, Target: k.target, Request: r.ID, Code: "credential_missing",
+				Message: fmt.Sprintf("resource %q of the secret store did not open for the approval", k.name)})
+			return nil, "", use, errf(CodeTarget, "the write key of target %q is not available – tell the operator; the request is still pending", k.target)
+		}
+		h.secrets[k.name], h.meta[k.name], h.target[k.name] = rec.Value, vault.MetaOf(rec), k.target
+		delete(recs, k.name)
+	}
+	for _, rr := range recs { // nothing else was wanted; defence in depth
+		vault.Wipe(rr.Value)
+	}
+	return h, from, use, nil
+}
+
+func proofOTP(proof *PasskeyProof) string {
+	if proof == nil {
+		return ""
+	}
+	return proof.OTP
+}
+
+// ApprovalNeedsOTP reports, for display, whether approving r takes an OTP of
+// the gate's Passbolt account as well: a write key that the approval loads
+// (0007 §3.3) is a Passbolt resource, not a record of the store. Record
+// names are not secret, so this is known before the gesture.
+// ApproveWithPasskey decides again by itself.
+func (g *Gate) ApprovalNeedsOTP(p access.Principal, r *approval.Request) bool {
+	if g.lv == nil || g.lv.pb() == nil {
+		return false
+	}
+	jit := g.jitNeeds(p, r)
+	if len(jit) == 0 {
+		return false
+	}
+	info, err := g.lv.store.Info()
+	if err != nil {
+		return false
+	}
+	for _, k := range jit {
+		if !hasRecord(info, k.name) {
+			return true
+		}
+	}
+	return false
 }
 
 // Reject closes a pending request: p's own, or any for an administrator.
@@ -622,8 +871,10 @@ func (g *Gate) rwTimeout() time.Duration {
 // target definitions must still be those of revisions revs (taken at
 // approval): a step that finds one changed is not run. The check and admit
 // hold defMu for reading; the step then runs on the lease it got, without
-// the lock (a target change never waits for a write's network I/O).
-func (g *Gate) executeAt(ctx context.Context, p access.Principal, r *approval.Request, revs map[string]uint64) {
+// the lock (a target change never waits for a write's network I/O). h, if
+// not nil, holds the write keys the approval gesture loaded for this request;
+// the caller wipes it when the execution ends.
+func (g *Gate) executeAt(ctx context.Context, p access.Principal, r *approval.Request, revs map[string]uint64, h *reqHolder) {
 	var results []approval.StepResult
 	for i, s := range r.Steps {
 		start := time.Now()
@@ -634,6 +885,9 @@ func (g *Gate) executeAt(ctx context.Context, p access.Principal, r *approval.Re
 		err := g.sameRevisionsLocked(revs)
 		if err == nil {
 			l, err = g.admit(p, r.Target, access.RW)
+		}
+		if err == nil {
+			l.jit = h // the write key the approval loaded, if any (0007 §3.3)
 		}
 		if err == nil {
 			// the rw filters as they are now, for this step
