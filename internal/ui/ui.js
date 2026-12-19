@@ -94,8 +94,10 @@
   // returns the passkey's PRF output, which goes into the form's own "prf"
   // field next to the response; data-open is the button's choice of what the
   // activation opens, data-level how far it reaches (read-only or read +
-  // write, 0007). The listener is delegated: the dashboard's access card
-  // is replaced by the live updates, and its new buttons must work too.
+  // write, 0007) – set before the begin, which binds the ceremony to it
+  // (the finish must carry the same level). The listener is delegated:
+  // the dashboard's access card is replaced by the live updates, and its
+  // new buttons must work too.
   //
   // Where the gate also uses Passbolt, the form has a second step
   // ([data-otp-step], hidden): after the passkey the buttons give way to the
@@ -114,6 +116,9 @@
       const buttons = form.querySelectorAll("button[data-passkey-unlock]");
       buttons.forEach(function (b) { b.disabled = true; });
       setStatus(btn, "waiting for your passkey…");
+      // the level goes with the begin: the gate binds the ceremony to it,
+      // and the finish must carry the same one
+      if (btn.hasAttribute("data-level") && form.elements.level) { form.elements.level.value = btn.getAttribute("data-level"); }
       try {
         const options = await begin(btn.getAttribute("data-begin"), form);
         const out = await window.agentGatePasskey.unlock(options);
@@ -123,7 +128,7 @@
         f.elements.response.value = out.response;
         f.elements.prf.value = out.prf;
         if (btn.hasAttribute("data-open") && f.elements.open) { f.elements.open.value = btn.getAttribute("data-open"); }
-        if (btn.hasAttribute("data-level") && f.elements.level) { f.elements.level.value = btn.getAttribute("data-level"); }
+        if (form.elements.level && f.elements.level) { f.elements.level.value = form.elements.level.value; }
         if (f !== form && form.elements.closed && f.elements.closed) { f.elements.closed.checked = form.elements.closed.checked; }
         const step = f.querySelectorAll("[data-otp-step]");
         if (step.length && f.elements.otp) {

@@ -43,7 +43,7 @@ func (e *pbEnv) putAccountKey(t *testing.T) {
 func (e *pbEnv) unlockOTP(t *testing.T, otp string) (int, error) {
 	t.Helper()
 	ctx := context.Background()
-	proof := vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root) })
+	proof := vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root, LevelRW) })
 	return e.g.ActivateWithPasskey(ctx, root, proof, otp, 0, OpenAll, LevelRW)
 }
 
@@ -175,7 +175,7 @@ func TestPassboltKeyMissing(t *testing.T) {
 	if va := e.g.VaultAccess(root); !va.PassboltKeyMissing {
 		t.Fatalf("vault access %+v", va)
 	}
-	_, _, err := e.g.BeginVaultUnlock(context.Background(), root)
+	_, _, err := e.g.BeginVaultUnlock(context.Background(), root, LevelRW)
 	if code(err) != CodeUnavailable || !strings.Contains(err.Error(), "Settings → Secrets") {
 		t.Fatalf("begin without the account key: %v", err)
 	}
@@ -183,7 +183,7 @@ func TestPassboltKeyMissing(t *testing.T) {
 	// way and Passbolt is never asked.
 	e.putAccountKey(t)
 	ctx := context.Background()
-	proof := vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root) })
+	proof := vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root, LevelRW) })
 	if err := e.store.RemoveRecord(vault.PassboltRecord, ""); err != nil {
 		t.Fatal(err)
 	}

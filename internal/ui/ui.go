@@ -136,7 +136,7 @@ type Gate interface {
 	BeginRemovePasskey(ctx context.Context, p access.Principal, credentialID string) (options, pending []byte, err error)
 	// The gate's own secret store, unlocked with a passkey (vault.go).
 	VaultAccess(p access.Principal) gate.VaultAccess
-	BeginVaultUnlock(ctx context.Context, p access.Principal) (options, pending []byte, err error)
+	BeginVaultUnlock(ctx context.Context, p access.Principal, level gate.Level) (options, pending []byte, err error)
 	ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, opening gate.Opening, level gate.Level) (int, error)
 	BeginVaultEnroll(ctx context.Context, p access.Principal) (options, pending []byte, err error)
 	FinishVaultEnroll(ctx context.Context, p access.Principal, proof *gate.VaultProof) (gate.VaultEnrolled, error)
@@ -658,15 +658,32 @@ func activationForm(r *http.Request) (ttl time.Duration, opening gate.Opening, l
 	if r.PostFormValue("closed") == "1" {
 		opening = gate.OpenNone
 	}
-	switch r.PostFormValue("level") {
-	case "rw":
-		level = gate.LevelRW
-	case "", "ro":
-		level = gate.LevelRO
-	default:
-		return 0, 0, 0, errors.New("choose read-only or read + write")
+	if level, err = formLevel(r); err != nil {
+		return 0, 0, 0, err
 	}
 	return ttl, opening, level, nil
+}
+
+// formLevel reads the level of an UNLOCK form ("ro" | "rw" – 0007): a post
+// without one is read-only (the narrower), an unknown value is refused. The
+// begin route and the finish route read it alike; the gate binds the
+// ceremony to the level it was begun for.
+func formLevel(r *http.Request) (gate.Level, error) {
+	switch r.PostFormValue("level") {
+	case "rw":
+		return gate.LevelRW, nil
+	case "", "ro":
+		return gate.LevelRO, nil
+	}
+	return 0, errors.New("choose read-only or read + write")
+}
+
+// levelField is the form value of level.
+func levelField(l gate.Level) string {
+	if l == gate.LevelRW {
+		return "rw"
+	}
+	return "ro"
 }
 
 // runActivation runs activate as p's one activation in flight, with its

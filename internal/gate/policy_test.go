@@ -586,7 +586,7 @@ func TestPolicyRollbackResidual(t *testing.T) {
 	if err := g2.LoadPolicy(e.sdir); err != nil {
 		t.Fatal(err)
 	}
-	opts, pend, err := g2.BeginVaultUnlock(ctx, root)
+	opts, pend, err := g2.BeginVaultUnlock(ctx, root, LevelRW)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -90,7 +90,7 @@ rw = { credential = "wr-write", auth = "bearer" }
 func (e *lvEnv) unlockAt(t *testing.T, p access.Principal, a *passkeytest.Authenticator, otp string, level Level) {
 	t.Helper()
 	ctx := context.Background()
-	proof := vaultProof(t, p, a, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, p) })
+	proof := vaultProof(t, p, a, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, p, level) })
 	if _, err := e.g.ActivateWithPasskey(ctx, p, proof, otp, 0, OpenAll, level); err != nil {
 		t.Fatalf("unlock %s: %v", level, err)
 	}

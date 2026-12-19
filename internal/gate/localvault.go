@@ -196,6 +196,19 @@ const (
 	vaultGrant  = "vault-grant"
 )
 
+// unlockBinding is the binding of an unlock ceremony at level: the level is
+// its subject ("ro" | "rw"), so a ceremony begun for read-only cannot finish
+// as read + write (0007 §3.1).
+func unlockBinding(level Level) (passkey.Binding, error) {
+	switch level {
+	case LevelRO:
+		return vaultBinding(vaultUnlock, "ro"), nil
+	case LevelRW:
+		return vaultBinding(vaultUnlock, "rw"), nil
+	}
+	return passkey.Binding{}, errf(CodeBadRequest, "unlock read-only or read + write")
+}
+
 func vaultBinding(purpose, subject string) passkey.Binding {
 	if subject == "" {
 		subject = "-"
@@ -336,21 +349,28 @@ func (g *Gate) verifyVault(ctx context.Context, p access.Principal, b passkey.Bi
 
 // ── unlocking ───────────────────────────────────────────────────────────────
 
-// BeginVaultUnlock starts p's activation with a passkey: the WebAuthn options
-// for the browser and the pending blob the caller keeps server-side and
-// passes to ActivateWithPasskey. Only passkeys that can open the store are
-// offered.
-func (g *Gate) BeginVaultUnlock(ctx context.Context, p access.Principal) (options, pending []byte, err error) {
-	options, pending, err = g.beginVaultUnlock(p)
+// BeginVaultUnlock starts p's activation with a passkey at level: the
+// WebAuthn options for the browser and the pending blob the caller keeps
+// server-side and passes to ActivateWithPasskey. Only passkeys that can open
+// the store are offered. The level is part of the ceremony's binding
+// (unlockBinding): the ceremony finishes only for the level it was begun
+// for, so a level changed after the person's gesture (an agent driving the
+// signed-in browser) is refused, not raised.
+func (g *Gate) BeginVaultUnlock(ctx context.Context, p access.Principal, level Level) (options, pending []byte, err error) {
+	options, pending, err = g.beginVaultUnlock(p, level)
 	if err != nil {
 		g.vaultDenied(ctx, p, "unlock_begin", err)
 	}
 	return options, pending, err
 }
 
-func (g *Gate) beginVaultUnlock(p access.Principal) (options, pending []byte, err error) {
+func (g *Gate) beginVaultUnlock(p access.Principal, level Level) (options, pending []byte, err error) {
 	if g.lv == nil {
 		return nil, nil, errNotLocal()
+	}
+	b, err := unlockBinding(level)
+	if err != nil {
+		return nil, nil, err
 	}
 	if !access.MaySignIn(p) {
 		return nil, nil, errSignIn()
@@ -375,7 +395,7 @@ func (g *Gate) beginVaultUnlock(p access.Principal) (options, pending []byte, er
 		// Said before the gesture, not after it and an OTP.
 		return nil, nil, errPassboltKey(fmt.Errorf("%w: there is no record %s", vault.ErrAccountKey, vault.PassboltRecord))
 	}
-	return g.beginVault(p, vaultBinding(vaultUnlock, ""), info.PRFSalt, only)
+	return g.beginVault(p, b, info.PRFSalt, only)
 }
 
 func hasRecord(info *local.Info, name string) bool {
@@ -397,14 +417,18 @@ func hasRecord(info *local.Info, name string) bool {
 // computed from the verified policy, and only then are the wanted records
 // decrypted – in the store and in Passbolt. A policy that does not verify
 // loads no credential (and Passbolt is not contacted).
+//
+// level must be the one the ceremony was begun for (BeginVaultUnlock):
+// otherwise the assertion does not verify and nothing is opened.
 func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proof *VaultProof, otp string, ttl time.Duration, opening Opening, level Level) (int, error) {
 	if g.lv == nil {
 		return 0, errNotLocal()
 	}
-	if level != LevelRO && level != LevelRW {
-		return 0, errf(CodeBadRequest, "unlock read-only or read + write")
+	binding, err := unlockBinding(level)
+	if err != nil {
+		return 0, err
 	}
-	ttl, err := g.activationTTL(p, ttl)
+	ttl, err = g.activationTTL(p, ttl)
 	if err != nil {
 		return 0, err
 	}
@@ -420,7 +444,7 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 		}
 		defer func() { done(fetchErr) }()
 	}
-	use, credentialID, prf, err := g.verifyVault(ctx, p, vaultBinding(vaultUnlock, ""), proof)
+	use, credentialID, prf, err := g.verifyVault(ctx, p, binding, proof) // the level it was begun for, or nothing
 	if err != nil {
 		g.vaultDenied(ctx, p, "unlock", err)
 		return 0, err

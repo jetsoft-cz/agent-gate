@@ -31,6 +31,11 @@ import (
 // PRF output and OTP in one request. The server keeps nothing between the
 // two steps but the ceremony's pending blob.
 //
+// The level of an UNLOCK (field "level": "ro" | "rw", missing = read-only)
+// is chosen at the begin route and binds the ceremony (0007 §3.1): the
+// finish must post the same level, otherwise nothing is unlocked – a level
+// swapped in the form after the person pressed READ ONLY is never raised.
+//
 //	UNLOCK        POST /activate/begin                → POST /activate/passkey     (+ field otp with Passbolt)
 //	enrol         POST /passkeys/vault/enroll/begin   → POST /passkeys/vault/enroll    (the first administrator creates the store with it:
 //	                                                                                 the response shows the recovery key once)
@@ -43,7 +48,7 @@ import (
 // pending blob.
 type vaultCeremony struct {
 	purpose string // "unlock" | "enroll" | "grant"
-	subject string // grant: the oid the store is granted to
+	subject string // grant: the oid the store is granted to; unlock: the level ("ro" | "rw")
 	pending []byte
 }
 
@@ -89,18 +94,29 @@ func (s *Server) takeVault(r *http.Request, ss *session, purpose, subject string
 // ── UNLOCK ──────────────────────────────────────────────────────────────────
 
 func (s *Server) activateBegin(w http.ResponseWriter, r *http.Request, ss *session) {
-	options, pending, err := s.gate.BeginVaultUnlock(r.Context(), ss.p)
-	s.beginVault(w, ss, "unlock", "", options, pending, err)
+	// the level is chosen here, before the gesture, and the ceremony is bound
+	// to it (0007 §3.1): the finish cannot raise it
+	level, err := formLevel(r)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	options, pending, err := s.gate.BeginVaultUnlock(r.Context(), ss.p, level)
+	s.beginVault(w, ss, "unlock", levelField(level), options, pending, err)
 }
 
 func (s *Server) activatePasskey(w http.ResponseWriter, r *http.Request, ss *session) {
 	ttl, opening, level, err := activationForm(r)
-	proof := s.takeVault(r, ss, "unlock", "")
+	proof, begun := s.takeUnlock(r, ss)
 	switch {
 	case err != nil:
 		s.setFlash(ss, toneDanger, "not unlocked: "+err.Error())
 	case proof == nil:
 		s.setFlash(ss, toneDanger, "no unlock in progress – use UNLOCK again")
+	case begun != levelField(level):
+		// the level posted with the finish is not the one the passkey was
+		// used for: refused (never raised), the ceremony is spent
+		s.setFlash(ss, toneDanger, "not unlocked: the level differs from the one the unlock was started with – use UNLOCK again")
 	default:
 		otp := strings.TrimSpace(r.PostFormValue("otp"))
 		s.runActivation(r.Context(), ss, opening, level, func(ctx context.Context) (int, error) {
@@ -108,6 +124,20 @@ func (s *Server) activatePasskey(w http.ResponseWriter, r *http.Request, ss *ses
 		})
 	}
 	s.back(w, r)
+}
+
+// takeUnlock removes the session's vault ceremony and returns the proof for
+// the gate and the level ("ro" | "rw") the unlock was begun for, if the
+// ceremony is an unlock.
+func (s *Server) takeUnlock(r *http.Request, ss *session) (*gate.VaultProof, string) {
+	s.mu.Lock()
+	c := ss.vault
+	ss.vault = nil // one finish attempt per ceremony
+	s.mu.Unlock()
+	if c == nil || c.purpose != "unlock" {
+		return nil, ""
+	}
+	return &gate.VaultProof{Pending: c.pending, Response: []byte(r.PostFormValue("response")), PRF: r.PostFormValue("prf")}, c.subject
 }
 
 // ── enrolling and granting (the passkeys page) ──────────────────────────────

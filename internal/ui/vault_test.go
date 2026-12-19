@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jetsoft-cz/agent-gate/internal/access"
 	"github.com/jetsoft-cz/agent-gate/internal/entra/entratest"
 	"github.com/jetsoft-cz/agent-gate/internal/gate/gatetest"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey/passkeytest"
@@ -333,5 +334,71 @@ func TestPassboltUnlockStepInUI(t *testing.T) {
 	fixtureUnlock(t, f, member, "123456")
 	if _, page := member.get(t, path("/")); !strings.Contains(page, "activated (") {
 		t.Error("activation with the OTP not confirmed")
+	}
+}
+
+// The level is chosen when the unlock begins and binds the ceremony (0007
+// §3.1): an agent driving the signed-in browser that swaps the level after
+// the person pressed READ ONLY gets nothing unlocked; begun and finished at
+// the same level it works; an unknown level is refused at the begin.
+func TestVaultUnlockLevelBound(t *testing.T) {
+	e, store, recovery := vaultSetup(t)
+	pa := access.Principal{OID: alice.OID}
+	a := passkeytest.New(t, true)
+	b := e.signedIn(t, alice)
+	b.registerPasskey(t, alice, a, "Laptop")
+	if code, _, _ := b.ceremony(t, a, alice, "/passkeys/vault/enroll/begin", "/passkeys/vault/enroll"); code != 200 {
+		t.Fatal("enrolment")
+	}
+	if _, err := store.GrantWithRecovery(recovery, alice.OID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if resp, body := b.do(t, "POST", "/activate/begin", b.form("level", "admin"), nil); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("begin with an unknown level: %d %s", resp.StatusCode, body)
+	}
+	finish := func(beginLevel, finishLevel string) string {
+		t.Helper()
+		var begin []string
+		if beginLevel != "" {
+			begin = []string{"level", beginLevel}
+		}
+		resp, opts := b.do(t, "POST", "/activate/begin", b.form(begin...), nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("begin: %d %s", resp.StatusCode, opts)
+		}
+		kv := []string{"response", string(a.Assert(t, []byte(opts), []byte(alice.OID), passkeytest.Tweak{})), "prf", a.PRF(t, []byte(opts))}
+		if finishLevel != "" {
+			kv = append(kv, "level", finishLevel)
+		}
+		resp, _ = b.do(t, "POST", "/activate/passkey", b.form(kv...), nil)
+		if resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("finish: %d", resp.StatusCode)
+		}
+		_, page := b.get(t, resp.Header.Get("Location")[len(Prefix):])
+		return page
+	}
+	// begun read-only (with and without the field), finished read + write
+	for _, begun := range []string{"ro", ""} {
+		page := finish(begun, "rw")
+		if !strings.Contains(page, "level differs") || strings.Contains(page, "active until") {
+			t.Fatalf("begun %q, finished rw: %s", begun, page)
+		}
+		if e.Gate.WriteLevel(pa) || e.Gate.ReadOnlyNote(pa) != "" {
+			t.Fatal("a ceremony begun read-only unlocked")
+		}
+	}
+	// begun read + write, finished without a level (= read-only): refused too
+	if page := finish("rw", ""); !strings.Contains(page, "level differs") {
+		t.Fatalf("begun rw, finished without a level: %s", page)
+	}
+	// the same level at both ends works
+	if page := finish("ro", "ro"); !strings.Contains(page, "active until") || !strings.Contains(page, "read-only") {
+		t.Fatalf("read-only unlock: %s", page)
+	}
+	if e.Gate.WriteLevel(pa) {
+		t.Fatal("read-only unlock gave read + write")
+	}
+	if page := finish("rw", "rw"); !strings.Contains(page, "active until") || !e.Gate.WriteLevel(pa) {
+		t.Fatalf("read + write unlock: %s", page)
 	}
 }
