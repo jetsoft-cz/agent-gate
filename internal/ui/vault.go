@@ -94,17 +94,17 @@ func (s *Server) activateBegin(w http.ResponseWriter, r *http.Request, ss *sessi
 }
 
 func (s *Server) activatePasskey(w http.ResponseWriter, r *http.Request, ss *session) {
-	ttl, opening, err := activationForm(r)
+	ttl, opening, level, err := activationForm(r)
 	proof := s.takeVault(r, ss, "unlock", "")
 	switch {
 	case err != nil:
-		s.setFlash(ss, toneDanger, "invalid TTL")
+		s.setFlash(ss, toneDanger, "not unlocked: "+err.Error())
 	case proof == nil:
 		s.setFlash(ss, toneDanger, "no unlock in progress – use UNLOCK again")
 	default:
 		otp := strings.TrimSpace(r.PostFormValue("otp"))
-		s.runActivation(r.Context(), ss, opening, func(ctx context.Context) (int, error) {
-			return s.gate.ActivateWithPasskey(ctx, ss.p, proof, otp, ttl, opening)
+		s.runActivation(r.Context(), ss, opening, level, func(ctx context.Context) (int, error) {
+			return s.gate.ActivateWithPasskey(ctx, ss.p, proof, otp, ttl, opening, level)
 		})
 	}
 	s.back(w, r)

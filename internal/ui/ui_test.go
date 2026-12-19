@@ -273,7 +273,7 @@ func TestActivateAndLock(t *testing.T) {
 		t.Fatal("not activated")
 	}
 	_, page = b.get(t, "/")
-	if !strings.Contains(page, "activated (2 credentials loaded)") || !strings.Contains(page, "active until") {
+	if !strings.Contains(page, "activated (2 credentials loaded, read &#43; write)") || !strings.Contains(page, "active until") {
 		t.Fatalf("after activation: %s", page)
 	}
 	// bob's activation is his own; alice's lock leaves it open

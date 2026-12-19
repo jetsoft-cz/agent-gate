@@ -12,6 +12,7 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey"
 	"github.com/jetsoft-cz/agent-gate/internal/vault"
+	"github.com/jetsoft-cz/agent-gate/internal/vault/local"
 )
 
 // ── a gesture with a passkey that holds the store ───────────────────────────
@@ -79,31 +80,52 @@ func (g *Gate) verifyHolder(ctx context.Context, p access.Principal, b passkey.B
 		use, err := g.verifyCeremony(ctx, p, b, target, request, proof)
 		return use, "", err
 	}
+	use, storePub, _, _, err := g.verifyHolderWith(ctx, p, b, target, request, proof, nil)
+	return use, storePub, err
+}
+
+// verifyHolderOpen is verifyHolder that also decrypts the records want names
+// (0007 §3.3) – only after the store key proved to be the one in effect. The
+// caller wipes the values. It needs the gate's store.
+func (g *Gate) verifyHolderOpen(ctx context.Context, p access.Principal, b passkey.Binding, target, request string, proof *PasskeyProof, want func(string) bool) (passkey.CredentialUse, map[string]vault.Resource, []local.BrokenRecord, error) {
+	use, _, recs, broken, err := g.verifyHolderWith(ctx, p, b, target, request, proof, want)
+	return use, recs, broken, err
+}
+
+func (g *Gate) verifyHolderWith(ctx context.Context, p access.Principal, b passkey.Binding, target, request string, proof *PasskeyProof, want func(string) bool) (passkey.CredentialUse, string, map[string]vault.Resource, []local.BrokenRecord, error) {
 	if proof == nil || len(proof.Pending) == 0 || len(proof.Response) == 0 {
-		return passkey.CredentialUse{}, "", errPasskeyMissing()
+		return passkey.CredentialUse{}, "", nil, nil, errPasskeyMissing()
 	}
 	use, credentialID, prf, err := g.verifyVault(ctx, p, b, &VaultProof{Pending: proof.Pending, Response: proof.Response, PRF: proof.PRF, target: target, request: request})
 	if err != nil {
-		return use, "", err
+		return use, "", nil, nil, err
 	}
 	defer vault.Wipe(prf)
-	storePub, sealKey, err := g.lv.store.Holder(p.OID, credentialID, prf)
-	defer vault.Wipe(sealKey)
+	// The store key the gesture opened must be the one in effect, if one is
+	// held – checked before any record is decrypted.
+	var mismatch error
+	storePub, sealKey, recs, broken, err := g.lv.store.HolderOpen(ctx, p.OID, credentialID, prf, func(sealKey []byte) (func(string) bool, error) {
+		_ = g.pol.withKey(func(held []byte) error {
+			if held != nil && !hmac.Equal(held, sealKey) {
+				mismatch = errors.New("the store key opened by the passkey is not the one in effect")
+			}
+			return nil
+		})
+		if mismatch != nil {
+			return nil, mismatch
+		}
+		return want, nil
+	})
+	vault.Wipe(sealKey)
+	if mismatch != nil {
+		g.record(ctx, p, audit.Event{Type: audit.TypeError, Code: "vault_substituted", Message: "a passkey gesture opened a secret store whose key is not the one in effect since the last unlock – secrets.json was changed outside the gate; nothing was done"})
+		return use, "", nil, nil, &Error{Code: CodeUnavailable, err: mismatch, Msg: "the secret store on disk is not the one in effect – it was changed outside the gate; nothing was done (the operator must look at it)"}
+	}
 	if err != nil {
 		ge := g.vaultError(err)
-		return use, "", &Error{Code: CodePasskeyFailed, err: err, Msg: "this passkey does not open the secret store: " + ge.Msg}
+		return use, "", nil, nil, &Error{Code: CodePasskeyFailed, err: err, Msg: "this passkey does not open the secret store: " + ge.Msg}
 	}
-	var mismatch bool
-	_ = g.pol.withKey(func(held []byte) error {
-		mismatch = held != nil && !hmac.Equal(held, sealKey)
-		return nil
-	})
-	if mismatch {
-		err := errors.New("the store key opened by the passkey is not the one in effect")
-		g.record(ctx, p, audit.Event{Type: audit.TypeError, Code: "vault_substituted", Message: "a passkey gesture opened a secret store whose key is not the one in effect since the last unlock – secrets.json was changed outside the gate; nothing was done"})
-		return use, "", &Error{Code: CodeUnavailable, err: err, Msg: "the secret store on disk is not the one in effect – it was changed outside the gate; nothing was done (the operator must look at it)"}
-	}
-	return use, storePub, nil
+	return use, storePub, recs, broken, nil
 }
 
 // actionBinding binds a gesture to an administrative action and what it

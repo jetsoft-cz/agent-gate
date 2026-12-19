@@ -105,7 +105,7 @@ func TestVaultUnlockInUI(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, page = b.get(t, "/")
-	if !strings.Contains(page, `data-begin="/admin/activate/begin"`) || !strings.Contains(page, `data-open="none"`) || !strings.Contains(page, `name="prf"`) {
+	if !strings.Contains(page, `data-begin="/admin/activate/begin"`) || !strings.Contains(page, `name="closed"`) || !strings.Contains(page, `name="prf"`) {
 		t.Fatalf("dashboard with a granted passkey: %s", page)
 	}
 

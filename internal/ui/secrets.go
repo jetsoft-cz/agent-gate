@@ -70,7 +70,7 @@ Every addition, replacement and removal is confirmed with a passkey that holds t
 The name, username, URI and description of a record are sealed with its secret: a record whose binding is changed in the file stops opening.</p>
 {{if not $v.CanChange}}<div class="alert alert-warning">{{icon "key"}}<div class="alert-body"><p>Changing a secret needs a passkey that holds the secret store, and none of yours does.
 Another administrator grants the store to your passkey on the <a href="{{path "/passkeys"}}">passkeys page</a>.</p></div></div>{{end}}
-{{if $v.VerifiedAt.IsZero}}<p class="help small">{{icon "info"}}Nobody has unlocked since the start: the bindings shown are what the file says. They are verified when a record is opened.</p>{{else}}<p class="help small">Every record was opened and its binding verified at the last unlock, {{ts $v.VerifiedAt}}.</p>{{end}}
+<p class="help small">{{icon "info"}}A record's binding is verified when it is opened. An unlock opens only the records its person needs, and an approval with a passkey opens a write key for one request: “Opened” says when this process last opened each record; “not opened since the start” means the binding shown is what the file says.{{if not $v.LastUnlock.IsZero}} Last unlock: {{ts $v.LastUnlock}}.{{end}}</p>
 {{range $v.Records}}{{if .Broken}}<div class="alert alert-danger" role="alert">{{icon "alert-octagon"}}<div class="alert-body"><strong>Record <span class="mono">{{.Name}}</span> does not open – it is not used.</strong>
 <p>{{.Broken}}</p><p>Its name, binding or secret was changed in the file outside the gate. Enter the secret again (replace) or remove the record.</p></div></div>{{end}}{{end}}
 
@@ -79,13 +79,14 @@ Another administrator grants the store to your passkey on the <a href="{{path "/
 <a class="btn btn-small" href="{{path "/settings/secrets/new"}}?op=put">{{icon "plus"}}Add a secret</a>
 <a class="btn btn-small" href="{{path "/settings/secrets/new"}}?op=generate-ssh">{{icon "terminal"}}Generate an SSH key</a>
 <a class="btn btn-small" href="{{path "/settings/secrets/new"}}?op=generate-cert">{{icon "shield"}}Generate a certificate</a></span></div>
-{{if $v.Records}}<div class="table-wrap"><table><thead><tr><th scope="col">Name</th><th scope="col">Binding</th><th scope="col">Added</th><th scope="col">Used by</th><th scope="col"><span class="vh">Actions</span></th></tr></thead><tbody>
+{{if $v.Records}}<div class="table-wrap"><table><thead><tr><th scope="col">Name</th><th scope="col">Binding</th><th scope="col">Added</th><th scope="col">Opened</th><th scope="col">Used by</th><th scope="col"><span class="vh">Actions</span></th></tr></thead><tbody>
 {{range $v.Records}}<tr{{if .Broken}} class="row-danger"{{end}}><th scope="row"><span class="mono">{{.Name}}</span>{{if .Broken}} {{template "badge" (badgeText "danger" "alert-octagon" "does not open")}}{{end}}</th>
 <td class="small">{{if .Username}}<span class="mono">{{.Username}}</span>{{if .URI}} @ {{end}}{{end}}{{if .URI}}<span class="mono">{{.URI}}</span>{{end}}
 {{if .ReadOnly}} {{template "badge" (badgeText "info" "eye" "read-only")}}{{end}}{{if .Pins}} {{template "badge" (badgeText "info" "shield-check" "pinned")}}{{end}}
 {{if .PublicFingerprint}}<span class="desc mono">{{.PublicFingerprint}}</span>{{end}}{{if not .CertExpires.IsZero}}<span class="desc">certificate expires {{ts .CertExpires}}</span>{{end}}
 {{if .Note}}<span class="desc">{{.Note}}</span>{{end}}</td>
 <td class="time">{{if not .AddedAt.IsZero}}{{ts .AddedAt}}{{end}}{{if .AddedBy}} by {{.AddedBy}}{{end}}</td>
+<td class="time">{{if .Broken}}<span class="muted">does not open</span>{{else if .OpenedAt.IsZero}}<span class="muted">not opened since the start</span>{{else}}{{ts .OpenedAt}}{{end}}</td>
 <td class="small">{{if .UsedBy}}{{range $i, $u := .UsedBy}}{{if $i}}, {{end}}{{$u}}{{end}}{{else}}<span class="muted">unused</span>{{end}}</td>
 <td><span class="form-row tight">{{if .Public}}<a class="btn btn-small" href="{{path "/settings/secrets/public"}}?name={{.Name}}">{{icon "arrow-down"}}{{if eq .Kind "ssh"}}.pub{{else}}PEM{{end}}</a>{{if eq .Kind "key"}}<a class="btn btn-small" href="{{path "/settings/secrets/public"}}?name={{.Name}}&amp;format=cer">{{icon "arrow-down"}}CER</a>{{end}}{{end}}
 {{if not .Passbolt}}<a class="btn btn-small" href="{{path "/settings/secrets/new"}}?op={{if eq .Name "passbolt:account"}}passbolt-key{{else}}put{{end}}&amp;name={{.Name}}">{{icon "pencil"}}Replace</a>

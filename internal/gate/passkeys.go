@@ -59,6 +59,9 @@ type PasskeyProof struct {
 	// PRF is the passkey's PRF output (base64url) where the ceremony asked for
 	// it: every gesture made with a passkey that holds the store (holder.go).
 	PRF string
+	// OTP is a one-time code of the gate's Passbolt account, where approving
+	// loads a write key from Passbolt (0007 §3.3, ApprovalNeedsOTP); "" elsewhere.
+	OTP string
 }
 
 // passkeys is the gate's passkey state.

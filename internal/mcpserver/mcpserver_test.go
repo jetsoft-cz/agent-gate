@@ -590,3 +590,28 @@ func TestRWNextTellsHuman(t *testing.T) {
 		t.Fatalf("rw_status: %s", text)
 	}
 }
+
+// At read-only (0007) a write can still be submitted; the result tells the
+// agent that its human must unlock for writing before approving.
+func TestRWNextAtReadOnly(t *testing.T) {
+	e := setup(t, nil)
+	if _, err := e.Gate.ActivateLevel(context.Background(), principalOf(alice), gatetest.OTP, 0, gate.OpenAll, gate.LevelRO); err != nil {
+		t.Fatal(err)
+	}
+	cs := e.session(t, alice)
+	text, isErr := call(t, cs, "rw_request", map[string]any{"target": "api", "reason": "x", "steps": []any{map[string]any{"method": "POST", "path": "/x"}}})
+	if isErr {
+		t.Fatal(text)
+	}
+	var r struct{ ID, State, Next string }
+	json.Unmarshal([]byte(text), &r)
+	if r.State != "pending" || !strings.Contains(r.Next, "read-only") || !strings.Contains(r.Next, "READ + WRITE") || !strings.Contains(r.Next, "never ask for the OTP") {
+		t.Fatalf("rw_request at read-only: %s", text)
+	}
+	// at read + write the note is gone
+	e.Activate(t, principalOf(alice))
+	text, _ = call(t, cs, "rw_status", map[string]any{"id": r.ID})
+	if strings.Contains(text, "read-only") {
+		t.Fatalf("rw_status at read + write: %s", text)
+	}
+}

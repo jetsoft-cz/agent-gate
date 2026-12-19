@@ -23,7 +23,10 @@
 // people, enrolling a passkey (creates P; it opens nothing until granted).
 // What needs S: reading (Unlock) and granting the store to an enrolled
 // passkey (Grant by a person who has it, GrantWithRecovery with the offline
-// recovery key).
+// recovery key). S opens every record, but since 0007 an unlock decrypts
+// only the records the caller wants (UnlockScoped, HolderOpen): S is held
+// only within the call, and the caller decides from its verified policy –
+// with the seal key derived from S – which records the person needs.
 //
 // Creation. There is no store until the first administrator enrols a passkey
 // (Create, called by the gate): S, the PRF salt and a recovery key pair are
@@ -746,9 +749,13 @@ func checkStoreKey(d *fileDoc, sPriv []byte) error {
 // values (vault.Wipe) – the vault does when it takes them. A record that
 // does not open is left out (UnlockSealed names it).
 func (s *Store) Unlock(ctx context.Context, oid string, credentialID, prf []byte) (map[string]vault.Resource, error) {
-	out, _, err := s.unlock(ctx, oid, credentialID, prf, nil)
+	_, sealKey, out, _, err := s.open(ctx, oid, credentialID, prf, openAll)
+	wipe(sealKey)
 	return out, err
 }
+
+// openAll is a choice that opens every record.
+func openAll([]byte) (func(string) bool, error) { return func(string) bool { return true }, nil }
 
 // BrokenRecord is a record that did not open at an unlock: its binding (or
 // secret) was changed in the file, or it was encrypted to another store's
@@ -758,39 +765,54 @@ type BrokenRecord struct {
 	Reason string
 }
 
-// unlock opens S and every record. A record that does not open is not an
-// error of the unlock: one changed record must not take every other
-// credential away (that would hand anybody who can write the file a way to
-// stop the gate – they can remove the file too, but that is visible), and a
-// record that does not open is never used. It is returned in broken, for the
-// caller to audit and show; it stays in the file until an administrator
-// enters it again or removes it.
-func (s *Store) unlock(ctx context.Context, oid string, credentialID, prf []byte, withS func(sPriv []byte)) (map[string]vault.Resource, []BrokenRecord, error) {
+// open opens S through the passkey's grant, derives the policy seal key from
+// it, and asks choose (with that key) which records are wanted – the caller
+// verifies its policy with the key first and decides from the verified
+// policy (0007 §3.2). Only the wanted records are decrypted; the others are
+// not touched. choose nil, or a nil want, opens no record. On an error of
+// choose nothing is opened and everything is wiped. S never leaves this
+// function; the seal key does, and the caller wipes it.
+//
+// A record that does not open is not an error of the unlock: one changed
+// record must not take every other credential away (that would hand anybody
+// who can write the file a way to stop the gate – they can remove the file
+// too, but that is visible), and a record that does not open is never used.
+// It is returned in broken, for the caller to audit and show; it stays in
+// the file until an administrator enters it again or removes it.
+func (s *Store) open(ctx context.Context, oid string, credentialID, prf []byte, choose func(sealKey []byte) (func(string) bool, error)) (storePub string, sealKey []byte, out map[string]vault.Resource, broken []BrokenRecord, err error) {
 	d, err := s.read()
 	if err != nil {
-		return nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	sPriv, err := storeKey(d, oid, credentialID, prf)
 	if err != nil {
-		return nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	defer wipe(sPriv)
-	if withS != nil {
-		withS(sPriv)
-	}
-	out := make(map[string]vault.Resource, len(d.Records))
-	fail := func(err error) (map[string]vault.Resource, []BrokenRecord, error) {
+	sealKey = PolicySealKey(sPriv)
+	out = map[string]vault.Resource{}
+	fail := func(err error) (string, []byte, map[string]vault.Resource, []BrokenRecord, error) {
 		for _, r := range out {
 			vault.Wipe(r.Value)
 		}
-		return nil, nil, err
+		wipe(sealKey)
+		return "", nil, nil, nil, err
 	}
-	names := make([]string, 0, len(d.Records))
-	for name := range d.Records {
-		names = append(names, name)
+	var want func(string) bool
+	if choose != nil {
+		if want, err = choose(sealKey); err != nil {
+			return fail(err)
+		}
+	}
+	var names []string
+	if want != nil {
+		for name := range d.Records {
+			if want(name) {
+				names = append(names, name)
+			}
+		}
 	}
 	sort.Strings(names)
-	var broken []BrokenRecord
 	for i, name := range names {
 		if err := ctx.Err(); err != nil {
 			return fail(err)
@@ -806,7 +828,7 @@ func (s *Store) unlock(ctx context.Context, oid string, credentialID, prf []byte
 		out[name] = vault.Resource{Value: val, URI: r.URI, Username: r.Username, Description: r.Description}
 	}
 	vault.Report(ctx, vault.StageFetch, len(names), len(names))
-	return out, broken, nil
+	return d.Store.PublicKey, sealKey, out, broken, nil
 }
 
 // ── people ──────────────────────────────────────────────────────────────────
@@ -962,16 +984,17 @@ func (s *Store) GrantTrusted(granterOID string, credentialID, prf []byte, toOID 
 // nothing here: the store key exists only in the grants of passkeys that
 // held it.
 func (s *Store) Holder(oid string, credentialID, prf []byte) (storePub string, sealKey []byte, err error) {
-	d, err := s.read()
-	if err != nil {
-		return "", nil, err
-	}
-	sPriv, err := storeKey(d, oid, credentialID, prf)
-	if err != nil {
-		return "", nil, err
-	}
-	defer wipe(sPriv)
-	return d.Store.PublicKey, PolicySealKey(sPriv), nil
+	storePub, sealKey, _, _, err = s.open(context.Background(), oid, credentialID, prf, nil)
+	return storePub, sealKey, err
+}
+
+// HolderOpen is Holder that also decrypts the records choose wants – the
+// write key of a request approved with a passkey (0007 §3.3). choose gets
+// the seal key first, so the caller can refuse a store that is not the one
+// in effect before any record is opened; its error is returned and nothing
+// is opened. The caller wipes the seal key and the values.
+func (s *Store) HolderOpen(ctx context.Context, oid string, credentialID, prf []byte, choose func(sealKey []byte) (func(string) bool, error)) (storePub string, sealKey []byte, records map[string]vault.Resource, broken []BrokenRecord, err error) {
+	return s.open(ctx, oid, credentialID, prf, choose)
 }
 
 // GrantWithRecovery is Grant with the store key opened by a recovery private
@@ -1237,10 +1260,17 @@ func PolicySealKey(sPriv []byte) []byte {
 // S (PolicySealKey) and the records that did not open (broken: left out of
 // the values). The caller wipes the values and the key.
 func (s *Store) UnlockSealed(ctx context.Context, oid string, credentialID, prf []byte) (map[string]vault.Resource, []byte, []BrokenRecord, error) {
-	var sealKey []byte
-	out, broken, err := s.unlock(ctx, oid, credentialID, prf, func(sPriv []byte) { sealKey = PolicySealKey(sPriv) })
+	return s.UnlockScoped(ctx, oid, credentialID, prf, openAll)
+}
+
+// UnlockScoped is an unlock that opens only the records choose wants (0007
+// §3.2): choose gets the policy seal key derived from S, verifies the policy
+// with it and returns, from the verified policy, which records the person
+// needs; the others are not decrypted. An error of choose opens nothing.
+// The caller wipes the values and the key.
+func (s *Store) UnlockScoped(ctx context.Context, oid string, credentialID, prf []byte, choose func(sealKey []byte) (func(string) bool, error)) (map[string]vault.Resource, []byte, []BrokenRecord, error) {
+	_, sealKey, out, broken, err := s.open(ctx, oid, credentialID, prf, choose)
 	if err != nil {
-		wipe(sealKey)
 		return nil, nil, nil, err
 	}
 	return out, sealKey, broken, nil

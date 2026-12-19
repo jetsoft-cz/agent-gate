@@ -443,6 +443,9 @@ func newServer(g *gate.Gate) *mcp.Server {
 		o := out(r)
 		if o != nil && o.State == approval.Pending {
 			o.Next = nextPending(o.URL, true)
+			if note := g.ReadOnlyNote(p); note != "" { // 0007: approving needs an unlock for writing first
+				o.Next += " " + note
+			}
 		}
 		return nil, o, toolErr(err)
 	})
@@ -456,6 +459,9 @@ func newServer(g *gate.Gate) *mcp.Server {
 		o := out(r)
 		if o != nil && o.State == approval.Pending {
 			o.Next = nextPending(o.URL, false)
+			if note := g.ReadOnlyNote(p); note != "" {
+				o.Next += " " + note
+			}
 		}
 		return nil, o, toolErr(err)
 	})

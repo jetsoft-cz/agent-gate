@@ -184,9 +184,13 @@ func TestMintedAuthorization(t *testing.T) {
 	if _, err := ro(t, e, mAlice, "arm-short", "/x"); errCode(err) != gate.CodeLocked {
 		t.Fatalf("expired target: %v", err)
 	}
+	// arm-short's key was wiped when its time passed (0007 §3.2), and with
+	// it every cached token (0007 D5): arm mints once more, then is served
+	// from the cache again; arm-short's token is never asked for again.
 	mustRO(t, e, mAlice, "arm", "/y")
-	if e.Entra.Requests() != before {
-		t.Fatalf("token requested after the target's time had passed (or arm re-minted): %d → %d", before, e.Entra.Requests())
+	mustRO(t, e, mAlice, "arm", "/z")
+	if e.Entra.Requests() != before+1 {
+		t.Fatalf("token requests after the target's time had passed: %d → %d, want one re-mint of arm", before, e.Entra.Requests())
 	}
 	// read-only person cannot submit writes on a minted target
 	if _, err := e.Gate.RWRequest(context.Background(), mBob, "arm", []approval.Step{{HTTP: &httpexec.Request{Method: "PUT", Path: "/x"}}}, "r"); errCode(err) != gate.CodeForbidden {

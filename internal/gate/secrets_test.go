@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -137,10 +138,15 @@ func TestSecretPutReplaceRemove(t *testing.T) {
 	}
 	e.noSecret(t, secret, v, done)
 
-	// it opens, with its binding, at the next unlock
+	// An unlock opens only what a target uses (0007 §3.2): not loaded; a
+	// holder gesture opens it with its binding, as an approval would.
 	e.unlockRoot(t)
-	val, meta, err := e.g.vault.GetWithMeta(root.OID, time.Hour, vault.KindToken, "new")
-	if err != nil || string(val) != secret || !meta.ReadOnly || meta.URI != "https://new.example.net" {
+	if _, _, err := e.g.vaultGet(root.OID, vault.KindToken, "new"); !errors.Is(err, vault.ErrNotLoaded) {
+		t.Fatalf("a record no target uses was loaded: %v", err)
+	}
+	rec, ok := e.openRecord(t, "token:new")
+	val, meta := rec.Value, vault.MetaOf(rec)
+	if !ok || string(val) != secret || !meta.ReadOnly || meta.URI != "https://new.example.net" {
 		t.Fatalf("unlocked %q %+v %v", val, meta, err)
 	}
 
@@ -277,6 +283,9 @@ func TestSecretRefusals(t *testing.T) {
 func TestSecretBrokenRecord(t *testing.T) {
 	e := newPolicyEnv(t)
 	e.putSecret(t, SecretForm{Op: SecretPut, Name: "token:other", URI: "https://other.example.net", Secret: []byte("other")})
+	// targets use both records, so the unlock opens them (0007 §3.2)
+	e.httpTarget(t, "api", e.base, "api")
+	e.httpTarget(t, "other", "https://other.example.net", "other")
 	path := filepath.Join(e.sdir, local.FileName)
 	data, _ := os.ReadFile(path)
 	data = bytes.Replace(data, []byte("https://other.example.net"), []byte("https://evil.example.net"), 1)
@@ -284,10 +293,10 @@ func TestSecretBrokenRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.unlockRoot(t)
-	if _, err := e.g.vault.Get(root.OID, time.Hour, vault.KindToken, "api"); err != nil {
+	if _, err := e.g.vaultValue(root.OID, vault.KindToken, "api"); err != nil {
 		t.Fatalf("the intact record: %v", err)
 	}
-	if _, err := e.g.vault.Get(root.OID, time.Hour, vault.KindToken, "other"); err == nil {
+	if _, err := e.g.vaultValue(root.OID, vault.KindToken, "other"); err == nil {
 		t.Fatal("the changed record opened")
 	}
 	found := false
@@ -300,7 +309,7 @@ func TestSecretBrokenRecord(t *testing.T) {
 		t.Fatal("no audit record names the broken record")
 	}
 	v, _ := e.g.Secrets(root)
-	if r := v.Record("token:other"); r == nil || r.Broken == "" || v.VerifiedAt.IsZero() {
+	if r := v.Record("token:other"); r == nil || r.Broken == "" || v.LastUnlock.IsZero() {
 		t.Fatalf("view %+v", r)
 	}
 	// entered again, it is usable and no longer marked
@@ -391,7 +400,7 @@ func TestSecretGenerateSSH(t *testing.T) {
 	if !ok {
 		t.Fatal("no audit record of the generated key")
 	}
-	key, err := e.g.vault.Get(root.OID, time.Hour, vault.KindSSH, "box")
+	key, err := e.g.vaultValue(root.OID, vault.KindSSH, "box")
 	if err != nil || !bytes.Contains(key, []byte("OPENSSH PRIVATE KEY")) {
 		t.Fatalf("the sealed key: %v", err)
 	}
@@ -421,11 +430,17 @@ func TestSecretGenerateCert(t *testing.T) {
 	if _, err := e.confirmSecret(t, root, e.rootKey, c); err != nil {
 		t.Fatal(err)
 	}
+	// no target uses it, so an unlock does not open it (0007 §3.2); a holder
+	// gesture opens it, as an approval would
 	e.unlockRoot(t)
-	secret, err := e.g.vault.Get(root.OID, time.Hour, vault.KindKey, "sp")
-	if err != nil {
-		t.Fatal(err)
+	if _, err := e.g.vaultValue(root.OID, vault.KindKey, "sp"); !errors.Is(err, vault.ErrNotLoaded) {
+		t.Fatalf("a record no target uses was loaded: %v", err)
 	}
+	rec, ok := e.openRecord(t, "key:sp")
+	if !ok {
+		t.Fatal("the sealed bundle did not open")
+	}
+	secret := rec.Value
 	exp, err := mint.CertificateExpiry(secret)
 	if err != nil || !exp.Equal(cert.NotAfter) {
 		t.Fatalf("the sealed bundle: %v %v", exp, err)
@@ -447,7 +462,7 @@ func TestSecretGenerateCert(t *testing.T) {
 	if pub, err := e.g.SecretPublic(root, "key:sp"); err != nil || pub != c.Record.Public {
 		t.Fatalf("download: %v", err)
 	}
-	ok := false
+	ok = false
 	for _, ev := range e.records(audit.TypeVault) {
 		if ev.Code == "record_generated" && strings.Contains(ev.Message, "valid for 1 year, until "+cert.NotAfter.Format(time.DateOnly)) {
 			ok = true

@@ -48,7 +48,7 @@ func TestLockDuringActivationWins(t *testing.T) {
 			v, src := newBlocking()
 			errc := make(chan error, 1)
 			go func() {
-				_, err := v.Activate(context.Background(), alice, otp, time.Hour)
+				_, err := v.Activate(context.Background(), alice, otp, time.Hour, LevelRW, testNeed())
 				errc <- err
 			}()
 			<-src.started // the login is in flight
@@ -74,12 +74,12 @@ func TestLockAllDiscardsQueuedActivation(t *testing.T) {
 	v, src := newBlocking()
 	errs := make(chan error, 2)
 	go func() {
-		_, err := v.Activate(context.Background(), alice, otp, time.Hour)
+		_, err := v.Activate(context.Background(), alice, otp, time.Hour, LevelRW, testNeed())
 		errs <- err
 	}()
 	<-src.started // alice's login is in flight
 	go func() {
-		_, err := v.Activate(context.Background(), bob, otp, time.Hour)
+		_, err := v.Activate(context.Background(), bob, otp, time.Hour, LevelRW, testNeed())
 		errs <- err
 	}()
 	waitQueued(t) // bob waits for alice's login
@@ -123,7 +123,7 @@ func TestOtherPersonsLockDoesNotDiscard(t *testing.T) {
 	v, src := newBlocking()
 	errc := make(chan error, 1)
 	go func() {
-		_, err := v.Activate(context.Background(), alice, otp, time.Hour)
+		_, err := v.Activate(context.Background(), alice, otp, time.Hour, LevelRW, testNeed())
 		errc <- err
 	}()
 	<-src.started

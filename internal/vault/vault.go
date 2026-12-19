@@ -1,20 +1,25 @@
-// Package vault keeps the gate's credentials in memory while at least one
-// person's activation is live.
+// Package vault keeps the gate's credentials in memory while a person's
+// activation needs them.
 //
 // Since 0006 §5.5 a person activates with their passkey: it opens the gate's
 // own store (internal/vault/local), and – where Passbolt is configured – an
-// OTP of the gate's Passbolt account then loads the Passbolt folder too, with
-// the account key taken from the store (Passbolt.Merge). Every activation
-// loads the credentials afresh and records an activation for that person
-// only: a start time and the requested TTL. One set of credentials is shared
-// by everybody; which person may use which one is decided per call: Get
-// requires the person's OID and the target's TTL and refuses unless that
-// person's activation is live for that target. That is the only way to obtain
-// a secret.
+// OTP of the gate's Passbolt account then loads from the Passbolt folder too,
+// with the account key taken from the store (Passbolt.Merge).
 //
-// Secrets are never written to disk. They are overwritten when the last live
-// activation of anybody ends (expiry, Lock of the last person, LockAll).
-// Callers receive copies and must Wipe them after use.
+// Since 0007 an activation is scoped: it has a level (read-only or read +
+// write) and a need set – the (credential, target) pairs the person may use
+// at that level, computed by the gate from the verified policy – and only
+// the records in the need set are opened and loaded. The vault holds the
+// union of the live activations' loads, per name. Get serves a credential to
+// a person only from that person's own need set, for that target – never
+// because a colleague's activation loaded the same name – and only while the
+// person's activation is live for the target. That is the only way to obtain
+// a secret. A name is wiped as soon as no live activation can use it any more
+// (an activation ends, is narrowed or replaced, or the person's time for the
+// targets that need it is over), not only when the last activation ends.
+//
+// Secrets are never written to disk. Callers receive copies and must Wipe
+// them after use.
 //
 // Limitation: Go strings cannot be wiped, and the Passbolt client takes and
 // returns strings, so short-lived copies may remain in the heap until garbage
@@ -27,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +68,11 @@ var (
 	// ErrLocked: the person has no live activation for the target.
 	ErrLocked   = errors.New("no live activation")
 	ErrNotFound = errors.New("credential not found")
+	// ErrNotLoaded: the credential is not in the person's own need set for
+	// the target – rights or the policy changed since the unlock, or the
+	// unlock is read-only (0007 §3.2). Distinct from ErrNotFound: the person
+	// needs it, the sources did not hold it at the unlock.
+	ErrNotLoaded = errors.New("credential not loaded for this activation")
 	// ErrLockedWhileActivating: LockAll, or Lock of the same person, happened
 	// while the activation waited for its Passbolt login or the login was in
 	// flight; the lock wins.
@@ -160,24 +171,130 @@ func Report(ctx context.Context, stage string, done, total int) {
 	}
 }
 
+// Level is how far an activation reaches (0007 §3.1).
+type Level int
+
+const (
+	// LevelNone: no live activation (what Level reports for nobody).
+	LevelNone Level = iota
+	// LevelRO: the person reads; no rw credential is loaded for them and no
+	// write of theirs can be approved.
+	LevelRO
+	// LevelRW: reads, and writes can be approved.
+	LevelRW
+)
+
+func (l Level) String() string {
+	switch l {
+	case LevelRO:
+		return "read-only"
+	case LevelRW:
+		return "read + write"
+	}
+	return "none"
+}
+
+// Need is what one activation may use (0007 §3.2): credential name
+// ("kind:name") → the targets that use it → each target's TTL. A credential
+// is served to the person only for a target it lists.
+type Need map[string]map[string]time.Duration
+
+// Add records that target (with its TTL) needs the credential name.
+func (n Need) Add(name, target string, ttl time.Duration) {
+	m := n[name]
+	if m == nil {
+		m = map[string]time.Duration{}
+		n[name] = m
+	}
+	m[target] = max(m[target], ttl)
+}
+
+// Wants reports whether any target needs name.
+func (n Need) Wants(name string) bool { return len(n[name]) > 0 }
+
+// For reports whether target needs name, and that target's TTL.
+func (n Need) For(name, target string) (time.Duration, bool) {
+	ttl, ok := n[name][target]
+	return ttl, ok
+}
+
+// Names returns the needed names, sorted.
+func (n Need) Names() []string {
+	out := make([]string, 0, len(n))
+	for name, m := range n {
+		if len(m) > 0 {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// intersect is the (name, target) pairs in both n and o, with n's TTLs.
+func (n Need) intersect(o Need) Need {
+	out := Need{}
+	for name, m := range n {
+		for target, ttl := range m {
+			if _, ok := o.For(name, target); ok {
+				out.Add(name, target, ttl)
+			}
+		}
+	}
+	return out
+}
+
+// Grant is what an activation's fetch hands to the vault: the level, the
+// person's need set and the records that were opened for it. Records not in
+// the need set (and anything that is not a credential) are wiped and never
+// loaded.
+type Grant struct {
+	Level   Level
+	Need    Need
+	Records map[string]Resource
+}
+
 type activation struct {
 	start time.Time
 	ttl   time.Duration
+	level Level
+	need  Need
+	// has: the names this activation's own unlock loaded (need ∩ what the
+	// sources held). A name in need but not in has was missing at the
+	// unlock: it is not served from a colleague's load either.
+	has map[string]bool
 }
 
 func (a activation) end() time.Time { return a.start.Add(a.ttl) }
 
-// Vault holds the shared secrets and the personal activations.
+// nameEnd is when a's use of name ends: the latest end among the targets
+// that need it (zero if a does not hold it).
+func (a activation) nameEnd(name string) time.Time {
+	if !a.has[name] {
+		return time.Time{}
+	}
+	var last time.Time
+	for _, ttl := range a.need[name] {
+		if e := a.start.Add(min(a.ttl, ttl)); e.After(last) {
+			last = e
+		}
+	}
+	return last
+}
+
+// Vault holds the loaded secrets and the personal activations.
 type Vault struct {
 	src    Source
 	maxTTL time.Duration
 	now    func() time.Time
 
-	fetchMu sync.Mutex // serializes Passbolt logins
+	fetchMu sync.Mutex // serializes unlocks (one store opening / Passbolt login at a time)
 
-	mu          sync.Mutex
-	secrets     map[string][]byte // "kind:name" → value; nil when nobody is active
-	meta        map[string]Meta   // "kind:name" → the resource's metadata; nil with secrets
+	mu sync.Mutex
+	// secrets is the union of what the live activations loaded: "kind:name"
+	// → value. nil when nobody is active; a name no live activation needs
+	// any more is wiped at once (collectLocked).
+	secrets     map[string][]byte
+	meta        map[string]Meta // "kind:name" → the record's metadata; nil with secrets
 	activations map[string]activation
 	timer       *time.Timer
 	// Lock generations: LockAll bumps gen, Lock(oid) bumps personGen[oid]. An
@@ -186,17 +303,18 @@ type Vault struct {
 	gen       uint64
 	personGen map[string]uint64
 	// onWipe runs (under mu) whenever loaded secrets are wiped or replaced.
-	onWipe func()
+	onWipe func(names []string)
 	// onEnd runs (under mu) when the last live activation ended.
 	onEnd func()
 }
 
-// OnWipe registers f to run whenever the loaded secrets are wiped – the last
-// live activation ended (expiry, Lock, LockAll) – or replaced by a reload on
-// activation. Everything derived from the secrets (minted tokens) must be
-// dropped in f. f runs with the vault's lock held: it must not call the vault
-// and must not block. Call it before the vault is used.
-func (v *Vault) OnWipe(f func()) {
+// OnWipe registers f to run whenever loaded secrets are wiped – no live
+// activation needs them any more (an end, a lock, a narrowing) – or replaced
+// by a fresh load of the same name; names are the names concerned.
+// Everything derived from them (minted tokens) must be dropped in f. f runs
+// with the vault's lock held: it must not call the vault and must not block.
+// Call it before the vault is used.
+func (v *Vault) OnWipe(f func(names []string)) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.onWipe = f
@@ -228,30 +346,41 @@ func (v *Vault) SetClock(now func() time.Time) {
 	v.now = now
 }
 
-// Activate fetches the secrets from the Source with otp, (re)loads them and
-// records an activation of the person oid for ttl (0 < ttl <= max TTL), replacing that
-// person's earlier activation. It returns the number of usable credentials.
-// On any error nothing changes – neither the loaded secrets nor anybody's
+// Activate fetches the secrets from the Source with otp and activates the
+// person oid for ttl (0 < ttl <= max TTL) at level with the need set need,
+// replacing that person's earlier activation; only what need names is
+// loaded. It returns the number of credentials loaded for the person. On any
+// error nothing changes – neither the loaded secrets nor anybody's
 // activation. If LockAll, or Lock of oid, runs while the activation waits for
 // another activation or its own fetch is in flight, the fetched secrets are
 // wiped and ErrLockedWhileActivating returned.
-func (v *Vault) Activate(ctx context.Context, oid, otp string, ttl time.Duration) (int, error) {
+func (v *Vault) Activate(ctx context.Context, oid, otp string, ttl time.Duration, level Level, need Need) (int, error) {
 	if v.src == nil {
 		return 0, errors.New("this vault has no OTP source: activations open the gate's store with a passkey")
 	}
-	return v.ActivateWith(ctx, oid, ttl, func(ctx context.Context) (map[string]Resource, error) {
+	return v.ActivateWith(ctx, oid, ttl, func(ctx context.Context) (*Grant, error) {
 		Report(ctx, StageLogin, 0, 0)
-		return v.fetch(ctx, otp)
+		raw, err := v.fetch(ctx, otp)
+		if err != nil {
+			return nil, err
+		}
+		return &Grant{Level: level, Need: need, Records: raw}, nil
 	})
 }
 
-// ActivateWith is Activate with the secrets obtained by fetch instead of the
+// ActivateWith is Activate with the grant obtained by fetch instead of the
 // Source: the gate passes the opening of its store with the person's
-// passkey, followed by Passbolt.Merge where Passbolt is configured. fetch
-// reports its own stages and must have proven the person's factor before it
-// returns secrets; everything else – one fetch at a time, a lock winning over
-// an activation in flight, nothing changed on an error – is as for Activate.
-func (v *Vault) ActivateWith(ctx context.Context, oid string, ttl time.Duration, fetch func(context.Context) (map[string]Resource, error)) (int, error) {
+// passkey, followed by Passbolt.Merge where Passbolt is configured, and the
+// need set it computed from the verified policy. fetch reports its own
+// stages and must have proven the person's factor before it returns secrets;
+// everything else – one fetch at a time, a lock winning over an activation
+// in flight, nothing changed on an error – is as for Activate.
+//
+// The person's earlier activation is replaced, not merged: names only it
+// needed are wiped at once (an activation at a lower level or with fewer
+// rights narrows what is loaded). Names other live activations need stay;
+// a name this activation loaded again is refreshed with the new value.
+func (v *Vault) ActivateWith(ctx context.Context, oid string, ttl time.Duration, fetch func(context.Context) (*Grant, error)) (int, error) {
 	if oid == "" {
 		return 0, errors.New("activation without a person")
 	}
@@ -268,39 +397,57 @@ func (v *Vault) ActivateWith(ctx context.Context, oid string, ttl time.Duration,
 		v.fetchMu.Lock()
 	}
 	defer v.fetchMu.Unlock()
-	raw, err := fetch(ctx)
+	g, err := fetch(ctx)
 	if err != nil {
 		return 0, err
 	}
-	discard := func() {
-		for _, r := range raw {
-			Wipe(r.Value)
+	if g == nil || (g.Level != LevelRO && g.Level != LevelRW) {
+		if g != nil {
+			wipeResources(g.Records)
 		}
+		return 0, errors.New("activation without a level")
 	}
-	secrets := map[string][]byte{}
-	meta := map[string]Meta{}
-	for name, r := range raw {
+	need := g.Need
+	if need == nil {
+		need = Need{}
+	}
+	kept := map[string]Resource{}
+	for name, r := range g.Records {
 		kind, key, ok := strings.Cut(name, ":")
-		if !ok || key == "" || !Kind(kind).known() || len(r.Value) == 0 {
+		if !ok || key == "" || !Kind(kind).known() || len(r.Value) == 0 || !need.Wants(name) {
+			// not a credential (e.g. "wg:…" kept for humans, the TOTP
+			// resource, PassboltRecord), or not one this person needs
 			Wipe(r.Value)
-			continue // not a credential (e.g. "wg:…" kept for humans, the TOTP resource, PassboltRecord)
+			continue
 		}
-		secrets[kind+":"+key] = r.Value
-		meta[kind+":"+key] = MetaOf(r)
+		kept[name] = r
 	}
 
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.gen != gen || v.personGen[oid] != pgen {
-		discard()
+		wipeResources(kept)
 		return 0, ErrLockedWhileActivating
 	}
 	v.pruneLocked()
-	v.wipeSecretsLocked()
-	v.secrets, v.meta = secrets, meta
-	v.activations[oid] = activation{start: v.now(), ttl: ttl}
+	if v.secrets == nil {
+		v.secrets, v.meta = map[string][]byte{}, map[string]Meta{}
+	}
+	var touched []string
+	has := make(map[string]bool, len(kept))
+	for name, r := range kept {
+		if old, ok := v.secrets[name]; ok {
+			Wipe(old)
+			touched = append(touched, name)
+		}
+		v.secrets[name] = r.Value
+		v.meta[name] = MetaOf(r)
+		has[name] = true
+	}
+	v.activations[oid] = activation{start: v.now(), ttl: ttl, level: g.Level, need: need, has: has}
+	v.collectLocked(touched)
 	v.scheduleLocked()
-	return len(secrets), nil
+	return len(kept), nil
 }
 
 // fetch asks the source for the folder's resources, with their metadata
@@ -320,13 +467,15 @@ func (v *Vault) fetch(ctx context.Context, otp string) (map[string]Resource, err
 	return out, nil
 }
 
-// Lock ends the activation of oid. Secrets are wiped if nobody else is active.
+// Lock ends the activation of oid. What only it needed is wiped at once;
+// everything is wiped if nobody else is active.
 func (v *Vault) Lock(oid string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.personGen[oid]++
 	delete(v.activations, oid)
 	v.pruneLocked()
+	v.scheduleLocked()
 }
 
 // LockAll ends every activation and wipes the secrets.
@@ -336,6 +485,34 @@ func (v *Vault) LockAll() {
 	v.gen++
 	clear(v.activations)
 	v.pruneLocked()
+}
+
+// Downgrade narrows oid's live activation to read-only (0007 §3.1): its level
+// becomes LevelRO and its need set what is in both the current one and need
+// (the read-only need set the caller computed); every name no live
+// activation needs any more is wiped at once. It needs no secret and opens
+// nothing. ErrLocked if oid has no live activation.
+func (v *Vault) Downgrade(oid string, need Need) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.pruneLocked()
+	a, ok := v.activations[oid]
+	if !ok {
+		return ErrLocked
+	}
+	a.level = LevelRO
+	a.need = a.need.intersect(need)
+	has := map[string]bool{}
+	for name := range a.has {
+		if a.need.Wants(name) {
+			has[name] = true
+		}
+	}
+	a.has = has
+	v.activations[oid] = a
+	v.collectLocked(nil)
+	v.scheduleLocked()
+	return nil
 }
 
 // Status reports whether oid has a live activation, and when it started and
@@ -349,6 +526,14 @@ func (v *Vault) Status(oid string) (active bool, start, until time.Time) {
 		return false, time.Time{}, time.Time{}
 	}
 	return true, a.start, a.end()
+}
+
+// Level is the level of oid's live activation (LevelNone without one).
+func (v *Vault) Level(oid string) Level {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.pruneLocked()
+	return v.activations[oid].level
 }
 
 // Until returns when oid's access to a target with targetTTL ends, and
@@ -369,28 +554,60 @@ func (v *Vault) liveLocked(oid string, targetTTL time.Duration) (time.Time, bool
 	return until, v.now().Before(until)
 }
 
-// Get returns a copy of a credential for person oid using a target whose TTL
+// Serves reports whether oid's live activation has the credential for
+// target (in its need set and loaded by its unlock) – what Get would hand
+// out, without the value.
+func (v *Vault) Serves(oid, target string, kind Kind, name string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.pruneLocked()
+	a, ok := v.activations[oid]
+	key := string(kind) + ":" + name
+	if !ok || !a.has[key] {
+		return false
+	}
+	_, ok = a.need.For(key, target)
+	return ok
+}
+
+// Get returns a copy of a credential for person oid using target, whose TTL
 // is targetTTL. It fails with ErrLocked unless oid's activation is live for
-// that target. The caller must Wipe the result after use.
-func (v *Vault) Get(oid string, targetTTL time.Duration, kind Kind, name string) ([]byte, error) {
-	b, _, err := v.GetWithMeta(oid, targetTTL, kind, name)
+// that target, and with ErrNotLoaded unless oid's own need set has the
+// credential for that target. The caller must Wipe the result after use.
+func (v *Vault) Get(oid, target string, targetTTL time.Duration, kind Kind, name string) ([]byte, error) {
+	b, _, err := v.GetWithMeta(oid, target, targetTTL, kind, name)
 	return b, err
 }
 
 // GetWithMeta is Get that also returns the metadata of the credential's
-// Passbolt resource, so the caller can check that the credential may be used
-// for the target at hand before using it.
-func (v *Vault) GetWithMeta(oid string, targetTTL time.Duration, kind Kind, name string) ([]byte, Meta, error) {
+// record, so the caller can check that the credential may be used for the
+// target at hand before using it.
+//
+// A credential is served to oid only from oid's own activation: it must be
+// in oid's need set for target (ErrNotLoaded otherwise – never because a
+// colleague's activation loaded the same name), loaded by oid's own unlock
+// (ErrNotFound if the sources did not hold it then), and oid's use of it for
+// target must not have ended.
+func (v *Vault) GetWithMeta(oid, target string, targetTTL time.Duration, kind Kind, name string) ([]byte, Meta, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if _, live := v.liveLocked(oid, targetTTL); !live {
 		return nil, Meta{}, ErrLocked
 	}
-	s, ok := v.secrets[string(kind)+":"+name]
+	a := v.activations[oid]
+	key := string(kind) + ":" + name
+	needTTL, ok := a.need.For(key, target)
 	if !ok {
-		return nil, Meta{}, fmt.Errorf("%w: resource %q missing in the gate's secret store", ErrNotFound, string(kind)+":"+name)
+		return nil, Meta{}, fmt.Errorf("%w: %q for target %q (%s unlock)", ErrNotLoaded, key, target, a.level)
 	}
-	return append([]byte(nil), s...), v.meta[string(kind)+":"+name], nil
+	if !v.now().Before(a.start.Add(min(a.ttl, needTTL, targetTTL))) {
+		return nil, Meta{}, ErrLocked
+	}
+	s, loaded := v.secrets[key]
+	if !a.has[key] || !loaded {
+		return nil, Meta{}, fmt.Errorf("%w: resource %q missing in the gate's secret store", ErrNotFound, key)
+	}
+	return append([]byte(nil), s...), v.meta[key], nil
 }
 
 // Values returns copies of all currently loaded secret values, for masking
@@ -411,7 +628,7 @@ func (v *Vault) Values() [][]byte {
 	return out
 }
 
-// Loaded reports whether secrets are in memory (for tests and the UI).
+// Loaded reports whether anybody is active (secrets may be in memory).
 func (v *Vault) Loaded() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -419,9 +636,23 @@ func (v *Vault) Loaded() bool {
 	return v.secrets != nil
 }
 
-// pruneLocked drops ended activations and wipes the secrets when none is
-// left. It runs on every access, so an injected clock (or a late timer) never
-// leaves anything open past its end.
+// LoadedNames returns the names currently in memory, sorted (tests, the UI).
+func (v *Vault) LoadedNames() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.pruneLocked()
+	out := make([]string, 0, len(v.secrets))
+	for k := range v.secrets {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// pruneLocked drops ended activations, wipes every name no live activation
+// needs any more, and wipes everything when no activation is left. It runs
+// on every access, so an injected clock (or a late timer) never leaves
+// anything open past its end.
 func (v *Vault) pruneLocked() {
 	now := v.now()
 	for oid, a := range v.activations {
@@ -438,12 +669,47 @@ func (v *Vault) pruneLocked() {
 			v.timer.Stop()
 			v.timer = nil
 		}
+		return
+	}
+	v.collectLocked(nil)
+}
+
+// collectLocked wipes every loaded name that no live activation can still
+// use (0007 §3.2: per-credential lifetime) and calls onWipe once with those
+// and the names in replaced (refreshed by an activation), if any.
+func (v *Vault) collectLocked(replaced []string) {
+	now := v.now()
+	alive := map[string]bool{}
+	for _, a := range v.activations {
+		for name := range a.has {
+			if now.Before(a.nameEnd(name)) {
+				alive[name] = true
+			}
+		}
+	}
+	names := slices.Clone(replaced)
+	for name, s := range v.secrets {
+		if !alive[name] {
+			Wipe(s)
+			delete(v.secrets, name)
+			delete(v.meta, name)
+			names = append(names, name)
+		}
+	}
+	if len(names) > 0 && v.onWipe != nil {
+		slices.Sort(names)
+		v.onWipe(slices.Compact(names))
 	}
 }
 
 func (v *Vault) wipeSecretsLocked() {
-	if v.secrets != nil && v.onWipe != nil {
-		v.onWipe()
+	if len(v.secrets) > 0 && v.onWipe != nil {
+		names := make([]string, 0, len(v.secrets))
+		for k := range v.secrets {
+			names = append(names, k)
+		}
+		slices.Sort(names)
+		v.onWipe(names)
 	}
 	for k, s := range v.secrets {
 		Wipe(s)
@@ -452,24 +718,32 @@ func (v *Vault) wipeSecretsLocked() {
 	v.secrets, v.meta = nil, nil
 }
 
-// scheduleLocked arms a timer for the latest activation end, so the secrets
-// are wiped even if nobody calls the vault afterwards.
+// scheduleLocked arms a timer for the next moment something ends – an
+// activation, or a person's use of one credential – so the secrets are
+// wiped on time even if nobody calls the vault afterwards.
 func (v *Vault) scheduleLocked() {
 	if v.timer != nil {
 		v.timer.Stop()
 		v.timer = nil
 	}
-	var last time.Time
-	for _, a := range v.activations {
-		if a.end().After(last) {
-			last = a.end()
+	now := v.now()
+	var next time.Time
+	consider := func(t time.Time) {
+		if t.After(now) && (next.IsZero() || t.Before(next)) {
+			next = t
 		}
 	}
-	if last.IsZero() {
+	for _, a := range v.activations {
+		consider(a.end())
+		for name := range a.has {
+			consider(a.nameEnd(name))
+		}
+	}
+	if next.IsZero() {
 		return
 	}
 	var t *time.Timer
-	t = time.AfterFunc(last.Sub(v.now()), func() {
+	t = time.AfterFunc(next.Sub(now), func() {
 		v.mu.Lock()
 		defer v.mu.Unlock()
 		if v.timer != t {
@@ -477,9 +751,7 @@ func (v *Vault) scheduleLocked() {
 		}
 		v.timer = nil
 		v.pruneLocked()
-		if len(v.activations) > 0 {
-			v.scheduleLocked()
-		}
+		v.scheduleLocked()
 	})
 	v.timer = t
 }

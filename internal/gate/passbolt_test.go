@@ -44,7 +44,7 @@ func (e *pbEnv) unlockOTP(t *testing.T, otp string) (int, error) {
 	t.Helper()
 	ctx := context.Background()
 	proof := vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root) })
-	return e.g.ActivateWithPasskey(ctx, root, proof, otp, 0, OpenAll)
+	return e.g.ActivateWithPasskey(ctx, root, proof, otp, 0, OpenAll, LevelRW)
 }
 
 func (e *pbEnv) failures() int {
@@ -72,13 +72,13 @@ func TestPassboltBehindPasskey(t *testing.T) {
 	if !e.active(t, root) {
 		t.Fatal("not active")
 	}
-	if b, m, err := e.g.vault.GetWithMeta(root.OID, time.Hour, vault.KindToken, "cam"); err != nil || string(b) != "PB-CAM" || m.Username != "viewer" || m.URI != "https://cam.example" {
+	if b, m, err := e.g.vaultGet(root.OID, vault.KindToken, "cam"); err != nil || string(b) != "PB-CAM" || m.Username != "viewer" || m.URI != "https://cam.example" {
 		t.Fatalf("Passbolt credential: %q %+v %v", b, m, err)
 	}
-	if b, err := e.g.vault.Get(root.OID, time.Hour, vault.KindToken, "api"); err != nil || string(b) != "SECRET-TOKEN" {
+	if b, err := e.g.vaultValue(root.OID, vault.KindToken, "api"); err != nil || string(b) != "SECRET-TOKEN" {
 		t.Fatalf("store credential: %q %v", b, err)
 	}
-	if _, err := e.g.vault.Get(root.OID, time.Hour, vault.KindPassbolt, "account"); err == nil {
+	if _, err := e.g.vaultValue(root.OID, vault.KindPassbolt, "account"); err == nil {
 		t.Fatal("the account key is a credential")
 	}
 	for _, v := range e.g.vault.Values() {
@@ -187,7 +187,7 @@ func TestPassboltKeyMissing(t *testing.T) {
 	if err := e.store.RemoveRecord(vault.PassboltRecord, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.g.ActivateWithPasskey(ctx, root, proof, passbolttest.TOTP, 0, OpenAll); code(err) != CodeUnavailable || !strings.Contains(err.Error(), "Settings → Secrets") {
+	if _, err := e.g.ActivateWithPasskey(ctx, root, proof, passbolttest.TOTP, 0, OpenAll, LevelRW); code(err) != CodeUnavailable || !strings.Contains(err.Error(), "Settings → Secrets") {
 		t.Fatalf("finish without the account key: %v", err)
 	}
 	if logins, verifies, _ := e.pb.Counts(); logins != 0 || verifies != 0 || e.active(t, root) || e.failures() != 0 {

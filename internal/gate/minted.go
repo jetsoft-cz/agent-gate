@@ -12,8 +12,11 @@ package gate
 // starts); the token is wiped after the target call.
 //
 // Tokens live only in one process-wide mint.Cache. It is wiped whenever the
-// vault wipes or replaces its secrets (vault.OnWipe: expiry of the last
-// activation, the last Lock, LockAll, a reload on activation). The cache
+// vault wipes or replaces a key: record (vault.OnWipe: nobody needs it any
+// more – an expiry, a Lock, LockAll, a narrower unlock –, or a reload on
+// activation). A write key that an approval gesture loaded for one request
+// (0007 §3.3) mints into that request's own cache instead, which is wiped
+// with the request; its tokens never reach the process-wide cache. The cache
 // generation is taken before the key is read from the vault, so a mint for a
 // key read before a wipe is refused (mint.ErrWiped → locked), and a mint in
 // flight during a wipe never repopulates the cache.
@@ -23,6 +26,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
@@ -89,8 +94,13 @@ func (g *Gate) minter(target, side string) mint.Minter {
 }
 
 // mintWiped runs under the vault's lock whenever the vault wipes or replaces
-// its secrets: tokens and what was learnt from the keys go with them.
-func (g *Gate) mintWiped() {
+// secrets (names): if a key: record is among them, every token and what was
+// learnt from the keys go – the whole cache, simpler to reason about than
+// tracking which minter used which key (0007 D5); tokens are minted again.
+func (g *Gate) mintWiped(names []string) {
+	if !slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(n, string(vault.KindKey)+":") }) {
+		return
+	}
 	g.mint.Wipe()
 	g.mintMu.Lock()
 	clear(g.certExpiry)
@@ -127,7 +137,11 @@ func (l *lease) httpCredential(ctx context.Context, a *config.Access, side strin
 		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "mint_misconfigured", Message: side + ": no minter"})
 		return nil, "", "", errNoCredential()
 	}
-	gen := l.g.mint.Generation() // before the key is read: a wipe in between refuses the mint
+	cache := l.g.mint
+	if l.jit.has(l.name, fullName(vault.KindKey, a.Credential)) {
+		cache = l.jit.mintCache(m.Key()) // the request's own: wiped with it
+	}
+	gen := cache.Generation() // before the key is read: a wipe in between refuses the mint
 	key, err := l.secret(ctx, vault.KindKey, a.Credential)
 	if err != nil {
 		return nil, "", "", err
@@ -138,7 +152,7 @@ func (l *lease) httpCredential(ctx context.Context, a *config.Access, side strin
 			return nil, "", "", err
 		}
 	}
-	res, err := l.g.mint.GetAt(ctx, gen, m, key)
+	res, err := cache.GetAt(ctx, gen, m, key)
 	if err != nil {
 		return nil, "", "", l.mintError(ctx, side, err)
 	}
@@ -242,6 +256,7 @@ func (g *Gate) dropRejected(ctx context.Context, l *lease, mintKey string, statu
 		return false
 	}
 	g.mint.WipeKey(mintKey)
+	l.jit.wipeToken(mintKey)
 	g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "minted_token_rejected", Message: "the target answered 401 to a minted token; it was dropped"})
 	return true
 }

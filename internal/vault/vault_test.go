@@ -56,16 +56,26 @@ func newTestVault() (*Vault, *fakeSource, *clock) {
 	return v, src, c
 }
 
+// testNeed is the need set of the tests that are not about need sets: every
+// credential of the test sources, for the target "t" with the longest TTL.
+func testNeed() Need {
+	n := Need{}
+	for _, name := range []string{"ssh:ha", "token:ha", "key:azure-reader", "token:gone"} {
+		n.Add(name, "t", 12*time.Hour)
+	}
+	return n
+}
+
 func activate(t *testing.T, v *Vault, oid string, ttl time.Duration) {
 	t.Helper()
-	if _, err := v.Activate(context.Background(), oid, otp, ttl); err != nil {
+	if _, err := v.Activate(context.Background(), oid, otp, ttl, LevelRW, testNeed()); err != nil {
 		t.Fatalf("Activate(%s): %v", oid, err)
 	}
 }
 
 func TestLockedByDefault(t *testing.T) {
 	v, _, _ := newTestVault()
-	if _, err := v.Get(alice, time.Hour, KindToken, "ha"); !errors.Is(err, ErrLocked) {
+	if _, err := v.Get(alice, "t", time.Hour, KindToken, "ha"); !errors.Is(err, ErrLocked) {
 		t.Fatalf("want ErrLocked, got %v", err)
 	}
 	if v.Loaded() || len(v.Values()) != 0 {
@@ -75,29 +85,29 @@ func TestLockedByDefault(t *testing.T) {
 
 func TestActivateGet(t *testing.T) {
 	v, _, _ := newTestVault()
-	n, err := v.Activate(context.Background(), alice, otp, time.Hour)
+	n, err := v.Activate(context.Background(), alice, otp, time.Hour, LevelRW, testNeed())
 	if err != nil || n != 2 {
 		t.Fatalf("Activate = %d, %v; want 2 secrets", n, err)
 	}
-	got, err := v.Get(alice, time.Hour, KindToken, "ha")
+	got, err := v.Get(alice, "t", time.Hour, KindToken, "ha")
 	if err != nil || string(got) != "TOKEN" {
 		t.Fatalf("Get = %q, %v", got, err)
 	}
 	Wipe(got) // wiping the copy must not touch the vault
-	if again, _ := v.Get(alice, time.Hour, KindToken, "ha"); string(again) != "TOKEN" {
+	if again, _ := v.Get(alice, "t", time.Hour, KindToken, "ha"); string(again) != "TOKEN" {
 		t.Fatal("Get must return a copy")
 	}
-	if _, err := v.Get(alice, time.Hour, KindSSH, "nope"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("want ErrNotFound, got %v", err)
+	if _, err := v.Get(alice, "t", time.Hour, KindSSH, "nope"); !errors.Is(err, ErrNotLoaded) {
+		t.Fatalf("not in the need set: want ErrNotLoaded, got %v", err)
 	}
-	if _, err := v.Get(alice, time.Hour, KindToken, "x"); !errors.Is(err, ErrNotFound) {
+	if _, err := v.Get(alice, "t", time.Hour, KindToken, "x"); !errors.Is(err, ErrNotLoaded) {
 		t.Fatal("wg:/unprefixed resources must be ignored")
 	}
 	// a non-positive target TTL never grants anything (deny by default)
-	if _, err := v.Get(alice, 0, KindToken, "ha"); !errors.Is(err, ErrLocked) {
+	if _, err := v.Get(alice, "t", 0, KindToken, "ha"); !errors.Is(err, ErrLocked) {
 		t.Fatalf("targetTTL 0: %v", err)
 	}
-	if _, err := v.Get("", time.Hour, KindToken, "ha"); !errors.Is(err, ErrLocked) {
+	if _, err := v.Get("", "t", time.Hour, KindToken, "ha"); !errors.Is(err, ErrLocked) {
 		t.Fatalf("empty oid: %v", err)
 	}
 }
@@ -106,10 +116,10 @@ func TestActivateGet(t *testing.T) {
 func TestPerPersonIsolation(t *testing.T) {
 	v, _, _ := newTestVault()
 	activate(t, v, alice, time.Hour)
-	if _, err := v.Get(bob, time.Hour, KindToken, "ha"); !errors.Is(err, ErrLocked) {
+	if _, err := v.Get(bob, "t", time.Hour, KindToken, "ha"); !errors.Is(err, ErrLocked) {
 		t.Fatalf("bob Get: %v", err)
 	}
-	if _, err := v.Get(bob, time.Hour, KindSSH, "ha"); !errors.Is(err, ErrLocked) {
+	if _, err := v.Get(bob, "t", time.Hour, KindSSH, "ha"); !errors.Is(err, ErrLocked) {
 		t.Fatalf("bob Get ssh: %v", err)
 	}
 	if _, live := v.Until(bob, time.Hour); live {
@@ -131,10 +141,10 @@ func TestPerTargetExpiryEarlierThanActivation(t *testing.T) {
 		t.Fatalf("short target: %v %v", until, live)
 	}
 	c.add(time.Hour) // the 1h target closes, the 8h targets stay open
-	if _, err := v.Get(alice, time.Hour, KindSSH, "ha"); !errors.Is(err, ErrLocked) {
+	if _, err := v.Get(alice, "t", time.Hour, KindSSH, "ha"); !errors.Is(err, ErrLocked) {
 		t.Fatalf("1h target after 1h: %v", err)
 	}
-	if _, err := v.Get(alice, 8*time.Hour, KindSSH, "ha"); err != nil {
+	if _, err := v.Get(alice, "t", 8*time.Hour, KindSSH, "ha"); err != nil {
 		t.Fatalf("8h target after 1h: %v", err)
 	}
 	// a target TTL longer than the activation is capped by the activation
@@ -142,7 +152,7 @@ func TestPerTargetExpiryEarlierThanActivation(t *testing.T) {
 		t.Fatalf("cap: %v", until)
 	}
 	c.add(7 * time.Hour)
-	if _, err := v.Get(alice, 12*time.Hour, KindSSH, "ha"); !errors.Is(err, ErrLocked) {
+	if _, err := v.Get(alice, "t", 12*time.Hour, KindSSH, "ha"); !errors.Is(err, ErrLocked) {
 		t.Fatalf("after activation end: %v", err)
 	}
 }
@@ -157,10 +167,10 @@ func TestWipeAfterLastActivationEnds(t *testing.T) {
 	v.mu.Unlock()
 
 	c.add(31 * time.Minute) // alice ended, bob still live
-	if _, err := v.Get(alice, time.Hour, KindToken, "ha"); !errors.Is(err, ErrLocked) {
+	if _, err := v.Get(alice, "t", time.Hour, KindToken, "ha"); !errors.Is(err, ErrLocked) {
 		t.Fatalf("alice after end: %v", err)
 	}
-	if _, err := v.Get(bob, time.Hour, KindToken, "ha"); err != nil {
+	if _, err := v.Get(bob, "t", time.Hour, KindToken, "ha"); err != nil {
 		t.Fatalf("bob still live: %v", err)
 	}
 	if !v.Loaded() {
@@ -180,7 +190,7 @@ func TestWipeAfterLastActivationEnds(t *testing.T) {
 func TestExpiryTimerWipes(t *testing.T) {
 	src := &fakeSource{good: otp, data: map[string][]byte{"token:ha": []byte("TOKEN")}}
 	v := New(src, time.Hour) // real clock
-	if _, err := v.Activate(context.Background(), alice, otp, 30*time.Millisecond); err != nil {
+	if _, err := v.Activate(context.Background(), alice, otp, 30*time.Millisecond, LevelRW, testNeed()); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(150 * time.Millisecond)
@@ -204,7 +214,7 @@ func TestReactivationRefreshes(t *testing.T) {
 		t.Fatalf("every activation must log in, got %d logins", src.logins)
 	}
 	c.add(50 * time.Minute) // 100 min after the first activation
-	got, err := v.Get(alice, time.Hour, KindToken, "ha")
+	got, err := v.Get(alice, "t", time.Hour, KindToken, "ha")
 	if err != nil || string(got) != "ROTATED" {
 		t.Fatalf("after refresh: %q %v", got, err)
 	}
@@ -213,10 +223,10 @@ func TestReactivationRefreshes(t *testing.T) {
 func TestReactivationTimerReplaced(t *testing.T) {
 	src := &fakeSource{good: otp, data: map[string][]byte{"token:ha": []byte("TOKEN")}}
 	v := New(src, time.Hour)
-	v.Activate(context.Background(), alice, otp, 20*time.Millisecond)
-	v.Activate(context.Background(), alice, otp, time.Hour)
+	v.Activate(context.Background(), alice, otp, 20*time.Millisecond, LevelRW, testNeed())
+	v.Activate(context.Background(), alice, otp, time.Hour, LevelRW, testNeed())
 	time.Sleep(60 * time.Millisecond)
-	if _, err := v.Get(alice, time.Hour, KindToken, "ha"); err != nil {
+	if _, err := v.Get(alice, "t", time.Hour, KindToken, "ha"); err != nil {
 		t.Fatalf("old timer must not end the new activation: %v", err)
 	}
 }
@@ -226,10 +236,10 @@ func TestLockOnePerson(t *testing.T) {
 	activate(t, v, alice, time.Hour)
 	activate(t, v, bob, time.Hour)
 	v.Lock(alice)
-	if _, err := v.Get(alice, time.Hour, KindToken, "ha"); !errors.Is(err, ErrLocked) {
+	if _, err := v.Get(alice, "t", time.Hour, KindToken, "ha"); !errors.Is(err, ErrLocked) {
 		t.Fatalf("alice after Lock: %v", err)
 	}
-	if _, err := v.Get(bob, time.Hour, KindToken, "ha"); err != nil {
+	if _, err := v.Get(bob, "t", time.Hour, KindToken, "ha"); err != nil {
 		t.Fatalf("alice's Lock closed bob: %v", err)
 	}
 	v.Lock(bob)
@@ -250,7 +260,7 @@ func TestLockAll(t *testing.T) {
 		t.Fatal("LockAll left secrets")
 	}
 	for _, p := range []string{alice, bob} {
-		if _, err := v.Get(p, time.Hour, KindToken, "ha"); !errors.Is(err, ErrLocked) {
+		if _, err := v.Get(p, "t", time.Hour, KindToken, "ha"); !errors.Is(err, ErrLocked) {
 			t.Fatalf("%s after LockAll: %v", p, err)
 		}
 	}
@@ -266,10 +276,10 @@ func TestWrongOTPLeavesStateUntouched(t *testing.T) {
 	activate(t, v, alice, time.Hour)
 	_, aliceStart, aliceUntil := v.Status(alice)
 	c.add(10 * time.Minute)
-	if _, err := v.Activate(context.Background(), alice, "000000", 2*time.Hour); !errors.Is(err, ErrOTP) {
+	if _, err := v.Activate(context.Background(), alice, "000000", 2*time.Hour, LevelRW, testNeed()); !errors.Is(err, ErrOTP) {
 		t.Fatalf("wrong OTP: %v", err)
 	}
-	if _, err := v.Activate(context.Background(), bob, "000000", time.Hour); !errors.Is(err, ErrOTP) {
+	if _, err := v.Activate(context.Background(), bob, "000000", time.Hour, LevelRW, testNeed()); !errors.Is(err, ErrOTP) {
 		t.Fatalf("wrong OTP bob: %v", err)
 	}
 	if src.logins != 3 {
@@ -279,7 +289,7 @@ func TestWrongOTPLeavesStateUntouched(t *testing.T) {
 	if !ok || !s.Equal(aliceStart) || !u.Equal(aliceUntil) {
 		t.Fatal("a failed activation changed alice's activation")
 	}
-	if got, err := v.Get(alice, time.Hour, KindToken, "ha"); err != nil || string(got) != "TOKEN" {
+	if got, err := v.Get(alice, "t", time.Hour, KindToken, "ha"); err != nil || string(got) != "TOKEN" {
 		t.Fatalf("secrets changed by a failed activation: %q %v", got, err)
 	}
 	if ok, _, _ := v.Status(bob); ok {
@@ -290,11 +300,11 @@ func TestWrongOTPLeavesStateUntouched(t *testing.T) {
 func TestActivateArguments(t *testing.T) {
 	v, src, _ := newTestVault()
 	for _, ttl := range []time.Duration{0, -time.Minute, 13 * time.Hour} {
-		if _, err := v.Activate(context.Background(), alice, otp, ttl); err == nil {
+		if _, err := v.Activate(context.Background(), alice, otp, ttl, LevelRW, testNeed()); err == nil {
 			t.Errorf("ttl %s accepted", ttl)
 		}
 	}
-	if _, err := v.Activate(context.Background(), "", otp, time.Hour); err == nil {
+	if _, err := v.Activate(context.Background(), "", otp, time.Hour, LevelRW, testNeed()); err == nil {
 		t.Error("empty oid accepted")
 	}
 	if src.logins != 0 {
@@ -334,7 +344,7 @@ func TestParseAccountKey(t *testing.T) {
 func TestOTPFormat(t *testing.T) {
 	p := &Passbolt{URL: "https://passbolt.invalid", FolderID: "f"}
 	for _, o := range []string{"", "12345", "123456789", "12a456", " 123456"} {
-		_, err := p.FetchResources(context.Background(), &AccountKey{}, o)
+		_, _, err := p.FetchResources(context.Background(), &AccountKey{}, o, nil)
 		if !errors.Is(err, ErrOTPFormat) || errors.Is(err, ErrOTP) || errors.Is(err, ErrUnavailable) {
 			t.Errorf("otp %q: want only ErrOTPFormat before any network call, got %v", o, err)
 		}
@@ -349,17 +359,17 @@ func TestKeyKind(t *testing.T) {
 		"pem:x": []byte("ignored"), "cert:y": []byte("ignored"), "key:": []byte("no name"),
 	}}
 	v := New(src, time.Hour)
-	n, err := v.Activate(context.Background(), alice, otp, time.Hour)
+	n, err := v.Activate(context.Background(), alice, otp, time.Hour, LevelRW, testNeed())
 	if err != nil || n != 2 {
 		t.Fatalf("Activate = %d, %v; want 2 secrets", n, err)
 	}
-	if b, err := v.Get(alice, time.Hour, KindKey, "azure-reader"); err != nil || string(b) != "-----BEGIN PRIVATE KEY-----" {
+	if b, err := v.Get(alice, "t", time.Hour, KindKey, "azure-reader"); err != nil || string(b) != "-----BEGIN PRIVATE KEY-----" {
 		t.Fatalf("key: %q %v", b, err)
 	}
-	if _, err := v.Get(alice, time.Hour, KindToken, "azure-reader"); !errors.Is(err, ErrNotFound) {
+	if _, err := v.Get(alice, "t", time.Hour, KindToken, "azure-reader"); !errors.Is(err, ErrNotLoaded) {
 		t.Fatalf("a key is not a token: %v", err)
 	}
-	if _, err := v.Get(alice, time.Hour, KindKey, "x"); !errors.Is(err, ErrNotFound) {
+	if _, err := v.Get(alice, "t", time.Hour, KindKey, "x"); !errors.Is(err, ErrNotLoaded) {
 		t.Fatalf("unknown kind loaded: %v", err)
 	}
 }
@@ -370,7 +380,7 @@ func TestKeyKind(t *testing.T) {
 func TestOnWipe(t *testing.T) {
 	v, _, c := newTestVault()
 	var wipes int
-	v.OnWipe(func() { wipes++ })
+	v.OnWipe(func([]string) { wipes++ })
 	activate(t, v, alice, time.Hour)
 	if wipes != 0 {
 		t.Fatalf("first load wiped %d times", wipes)

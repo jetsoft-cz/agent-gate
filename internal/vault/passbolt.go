@@ -23,8 +23,8 @@ import (
 // key and its passphrase are one record of the store (PassboltRecord), so an
 // activation is the passkey first (it opens the store, and with it the
 // account key), then an OTP of that account: the gate logs in to Passbolt
-// with them, loads the folder and serves the records of both sources
-// together (Merge).
+// with them, lists the folder, reads only the secrets the activation needs
+// (0007) and serves the records of both sources together (Merge).
 
 // PassboltRecord is the reserved name of the store record that holds the
 // Passbolt account key (AccountKey as JSON). Its kind is not a credential
@@ -139,43 +139,57 @@ func DropAccountKey(records map[string]Resource) {
 const maxClashNames = 10
 
 // Merge is the Passbolt source behind the store. records are what the
-// person's passkey opened in the gate's store; Merge takes the account key
-// out of them (PassboltRecord), logs in to Passbolt with it and otp (a fresh
-// login: Passbolt verifies every OTP), loads the folder, logs out and
-// returns the records of both sources in one map.
+// person's passkey opened in the gate's store (only the records the
+// activation wants, plus PassboltRecord); inStore names every record of the
+// store (opened or not – names are not secret). Merge takes the account key
+// out of records, logs in to Passbolt with it and otp (a fresh login:
+// Passbolt verifies every OTP), lists the folder, reads and decrypts only
+// the secrets want names (0007 §3.2), logs out and returns the records of
+// both sources in one map, with the folder's listing (names and metadata, no
+// secrets) for the Secrets page.
 //
 // A credential name in both sources is refused (ErrClash, naming them): the
 // two records may say different things about where the credential may go
 // (URI, username, read-only mark), and the gate does not guess which one an
-// administrator meant.
+// administrator meant. The check is made on names, wanted or not.
 //
 // records is consumed: on success its values are in the result, on any
 // error every value of records and of the folder is wiped, so a failed
 // activation leaves nothing behind. The account key's bytes are wiped as
 // soon as they are parsed; the Passbolt client keeps its own copies as Go
 // strings (see the package's limitation).
-func (p *Passbolt) Merge(ctx context.Context, records map[string]Resource, otp string) (map[string]Resource, error) {
+func (p *Passbolt) Merge(ctx context.Context, records map[string]Resource, inStore []string, otp string, want func(string) bool) (map[string]Resource, []Listed, error) {
 	rec, ok := records[PassboltRecord]
 	delete(records, PassboltRecord)
 	if !ok {
 		wipeResources(records)
-		return nil, fmt.Errorf("%w: there is no record %s", ErrAccountKey, PassboltRecord)
+		return nil, nil, fmt.Errorf("%w: there is no record %s", ErrAccountKey, PassboltRecord)
 	}
 	key, err := ParseAccountKey(rec.Value)
 	Wipe(rec.Value)
 	if err != nil {
 		wipeResources(records)
-		return nil, err
+		return nil, nil, err
 	}
-	folder, err := p.FetchResources(ctx, key, otp)
+	stored := map[string]bool{}
+	for _, name := range inStore {
+		stored[name] = true
+	}
+	for name := range records {
+		stored[name] = true
+	}
+	folder, listed, err := p.FetchResources(ctx, key, otp, func(name string) bool {
+		// a clash is refused below on names; its secret is not read
+		return want != nil && want(name) && !stored[name]
+	})
 	if err != nil {
 		wipeResources(records)
-		return nil, err
+		return nil, nil, err
 	}
 	var clash []string
-	for name := range folder {
-		if _, dup := records[name]; dup && ValidName(name) {
-			clash = append(clash, name)
+	for _, l := range listed {
+		if stored[l.Name] && ValidName(l.Name) {
+			clash = append(clash, l.Name)
 		}
 	}
 	if len(clash) > 0 {
@@ -187,84 +201,113 @@ func (p *Passbolt) Merge(ctx context.Context, records map[string]Resource, otp s
 			more = fmt.Sprintf(" and %d more", len(clash)-maxClashNames)
 			clash = clash[:maxClashNames]
 		}
-		return nil, fmt.Errorf("%w: %s%s", ErrClash, strings.Join(clash, ", "), more)
+		return nil, nil, fmt.Errorf("%w: %s%s", ErrClash, strings.Join(clash, ", "), more)
 	}
 	for name, r := range folder {
-		if _, dup := records[name]; dup {
-			Wipe(r.Value) // not a credential kind (ValidName above): the store's record stays, unused
-			continue
-		}
 		records[name] = r
 	}
-	return records, nil
+	return records, listed, nil
+}
+
+// Listed is a resource of the folder as listed: its name and the fields of
+// its metadata that came without the secret (on Passbolt v4 a description
+// may be part of the secret and is then empty here). Nothing in it is
+// secret.
+type Listed struct {
+	Name, Username, URI, Description string
 }
 
 // FetchResources logs in to Passbolt with the account key and the OTP (a
-// fresh login on every call, so the server verifies every OTP), reads every
-// resource in the gate's folder with its URI, username and description, and
-// logs out.
-func (p *Passbolt) FetchResources(ctx context.Context, key *AccountKey, otp string) (map[string]Resource, error) {
+// fresh login on every call, so the server verifies every OTP), lists the
+// gate's folder without secrets, reads the secret of each resource want
+// names – one request per resource – and decrypts it, and logs out. It
+// returns the wanted resources with their URI, username and description,
+// and the listing of the whole folder (names and metadata only). A resource
+// that is not wanted is never downloaded with its secret, let alone
+// decrypted (0007 §3.2). Duplicate names in the folder are refused (on
+// names, wanted or not).
+func (p *Passbolt) FetchResources(ctx context.Context, key *AccountKey, otp string, want func(string) bool) (map[string]Resource, []Listed, error) {
 	Report(ctx, StageLogin, 0, 0)
 	c, err := p.login(ctx, key, otp)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer c.Logout(context.WithoutCancel(ctx)) //nolint:errcheck // best effort; also zeroes the client's key
 
 	Report(ctx, StageList, 0, 0)
-	// One request for the whole folder with every resource's encrypted
-	// secret, instead of three requests per resource (resource, type,
-	// secret); the secrets are decrypted here. Resource types are fetched
-	// once per type; a secret the list does not carry is fetched as before.
-	resources, err := c.GetResources(ctx, &api.GetResourcesOptions{FilterHasParent: []string{p.FolderID},
-		ContainSecret: true})
+	// One request for the folder without secrets; then one request per
+	// wanted resource for its secret. A person needs a few of the folder's
+	// resources, so this is fewer bytes than every encrypted secret, and the
+	// secrets nobody needs never reach the gate. Resource types are fetched
+	// once per type.
+	resources, err := c.GetResources(ctx, &api.GetResourcesOptions{FilterHasParent: []string{p.FolderID}})
 	if err != nil {
-		return nil, fmt.Errorf("listing Passbolt folder: %w", err)
+		return nil, nil, fmt.Errorf("listing Passbolt folder: %w", err)
 	}
 	types := map[string]api.ResourceType{}
-	out := make(map[string]Resource, len(resources))
-	for i, r := range resources {
-		Report(ctx, StageFetch, i, len(resources))
+	listed := make([]Listed, 0, len(resources))
+	seen := map[string]bool{}
+	var wanted []api.Resource
+	for _, r := range resources {
+		rType, err := p.resourceType(ctx, c, r, types)
+		if err != nil {
+			return nil, nil, fmt.Errorf("reading Passbolt resource %s: %w", r.ID, err)
+		}
+		// metadata only (v5: decrypted with the metadata key; v4: in clear)
+		_, name, username, uri, _, description, err := helper.GetResourceFromDataWithOptions(c, r, api.Secret{}, rType, false)
+		if err != nil {
+			return nil, nil, fmt.Errorf("reading Passbolt resource %s: %w", r.ID, err)
+		}
+		if seen[name] {
+			return nil, nil, fmt.Errorf("duplicate Passbolt resource name %q in folder", name)
+		}
+		seen[name] = true
+		listed = append(listed, Listed{Name: name, Username: username, URI: uri, Description: description})
+		if want != nil && want(name) {
+			wanted = append(wanted, r)
+		}
+	}
+	out := make(map[string]Resource, len(wanted))
+	for i, r := range wanted {
+		Report(ctx, StageFetch, i, len(wanted))
 		name, username, uri, password, description, err := p.decrypt(ctx, c, r, types)
 		if err != nil {
 			wipeResources(out)
-			return nil, fmt.Errorf("reading Passbolt resource %s: %w", r.ID, err)
-		}
-		if _, dup := out[name]; dup {
-			wipeResources(out)
-			return nil, fmt.Errorf("duplicate Passbolt resource name %q in folder", name)
+			return nil, nil, fmt.Errorf("reading Passbolt resource %s: %w", r.ID, err)
 		}
 		out[name] = Resource{Value: []byte(password), URI: uri, Username: username, Description: description}
 	}
-	Report(ctx, StageFetch, len(resources), len(resources))
-	return out, nil
+	Report(ctx, StageFetch, len(wanted), len(wanted))
+	return out, listed, nil
 }
 
-// decrypt reads one resource of the folder listing: its secret from the
-// listing where present (otherwise fetched), its type fetched once per type
-// (cached in types), then decrypted locally (helper.GetResourceFromData, as
+// resourceType returns the type of r, fetched once per type (cached in
+// types).
+func (p *Passbolt) resourceType(ctx context.Context, c *api.Client, r api.Resource, types map[string]api.ResourceType) (api.ResourceType, error) {
+	if t, ok := types[r.ResourceTypeID]; ok {
+		return t, nil
+	}
+	t, err := c.GetResourceType(ctx, r.ResourceTypeID)
+	if err != nil {
+		return api.ResourceType{}, fmt.Errorf("getting resource type: %w", err)
+	}
+	types[r.ResourceTypeID] = *t
+	return *t, nil
+}
+
+// decrypt reads one wanted resource: its secret (fetched on its own), its
+// type (cached), then decrypted locally (helper.GetResourceFromData, as
 // helper.GetResource does after its own three requests).
 func (p *Passbolt) decrypt(ctx context.Context, c *api.Client, r api.Resource, types map[string]api.ResourceType) (name, username, uri, password, description string, err error) {
-	rType, ok := types[r.ResourceTypeID]
-	if !ok {
-		t, err := c.GetResourceType(ctx, r.ResourceTypeID)
-		if err != nil {
-			return "", "", "", "", "", fmt.Errorf("getting resource type: %w", err)
-		}
-		rType = *t
-		types[r.ResourceTypeID] = rType
+	rType, err := p.resourceType(ctx, c, r, types)
+	if err != nil {
+		return "", "", "", "", "", err
 	}
-	var secret api.Secret
-	if len(r.Secrets) > 0 && r.Secrets[0].Data != "" {
-		secret = r.Secrets[0]
-	} else {
-		s, err := c.GetSecret(ctx, r.ID)
-		if err != nil {
-			return "", "", "", "", "", fmt.Errorf("getting resource secret: %w", err)
-		}
-		secret = *s
+	s, err := c.GetSecret(ctx, r.ID)
+	if err != nil {
+		return "", "", "", "", "", fmt.Errorf("getting resource secret: %w", err)
 	}
-	_, name, username, uri, password, description, err = helper.GetResourceFromData(c, r, secret, rType)
+	_, name, username, uri, password, description, err = helper.GetResourceFromData(c, r, *s, rType)
 	return name, username, uri, password, description, err
 }
 

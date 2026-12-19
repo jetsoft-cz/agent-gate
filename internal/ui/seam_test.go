@@ -37,16 +37,16 @@ func (s seamGate) BeginVaultUnlock(ctx context.Context, p access.Principal) ([]b
 	return []byte(`{"publicKey":{}}`), []byte("seam"), nil
 }
 
-func (s seamGate) ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, o gate.Opening) (int, error) {
+func (s seamGate) ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, o gate.Opening, l gate.Level) (int, error) {
 	if !s.seam(p) {
-		return s.Gate.ActivateWithPasskey(ctx, p, proof, otp, ttl, o)
+		return s.Gate.ActivateWithPasskey(ctx, p, proof, otp, ttl, o, l)
 	}
-	return s.Gate.ActivateWith(ctx, p, otp, ttl, o)
+	return s.Gate.ActivateLevel(ctx, p, otp, ttl, o, l)
 }
 
 // unlock runs UNLOCK in the browser: the passkey step (begin, then the
 // finish with a ceremony response the seam takes) and the form's fields
-// (otp, ttl, open).
+// (otp, ttl, open, level – read + write unless given).
 func (b *browser) unlock(t *testing.T, form url.Values) *http.Response {
 	t.Helper()
 	if resp, body := b.do(t, "POST", "/activate/begin", b.form(), nil); resp.StatusCode != http.StatusOK {
@@ -54,6 +54,9 @@ func (b *browser) unlock(t *testing.T, form url.Values) *http.Response {
 	}
 	if form == nil {
 		form = url.Values{}
+	}
+	if form.Get("level") == "" {
+		form.Set("level", "rw") // the form's READ + WRITE button
 	}
 	form.Set("response", "{}")
 	form.Set("prf", "seam")

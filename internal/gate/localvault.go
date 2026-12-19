@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -90,11 +91,13 @@ type localVault struct {
 	// salt its creator's passkey answered to, whoever finishes first.
 	salt []byte
 
-	// What the last unlock in this process found (secrets.go): records that
-	// did not open (name → reason), records Passbolt added, and when.
+	// What the unlocks in this process found (secrets.go): records that did
+	// not open (name → reason), when each record was last opened, the
+	// records Passbolt lists, and when the last unlock was.
 	broken       map[string]string
+	openedAt     map[string]time.Time
 	fromPassbolt []SecretRecord
-	openedAt     time.Time
+	lastUnlock   time.Time
 	// identityProblemMsg is what the last unlock found wrong with the gate's
 	// identity record (runners.go); "" when it was fine.
 	identityProblemMsg string
@@ -381,16 +384,25 @@ func hasRecord(info *local.Info, name string) bool {
 
 // ActivateWithPasskey opens p's access with the passkey ceremony begun by
 // BeginVaultUnlock: the assertion is verified, the store is opened with the
-// PRF output that came with it and p is activated for ttl, which ActivateWith
-// documents (ttl and opening mean the same). Where Passbolt is configured,
-// otp is an OTP of the gate's Passbolt account: under the OTP limits, the
-// Passbolt folder is loaded with the account key from the store, and the
-// credentials of both sources are activated together (vault.Passbolt.Merge);
-// otherwise otp is ignored. Nothing changes on any error. It returns the
-// number of usable credentials.
-func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proof *VaultProof, otp string, ttl time.Duration, opening Opening) (int, error) {
+// PRF output that came with it and p is activated for ttl at level, which
+// ActivateWith documents (ttl and opening mean the same). Where Passbolt is
+// configured, otp is an OTP of the gate's Passbolt account: under the OTP
+// limits, the Passbolt folder is listed with the account key from the store,
+// and the credentials of both sources are activated together
+// (vault.Passbolt.Merge); otherwise otp is ignored. Nothing changes on any
+// error. It returns the number of credentials loaded for p.
+//
+// Only p's need set at level is opened (0007 §3.2): the store key is opened,
+// the policy is verified with the seal key derived from it, the need set is
+// computed from the verified policy, and only then are the wanted records
+// decrypted – in the store and in Passbolt. A policy that does not verify
+// loads no credential (and Passbolt is not contacted).
+func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proof *VaultProof, otp string, ttl time.Duration, opening Opening, level Level) (int, error) {
 	if g.lv == nil {
 		return 0, errNotLocal()
+	}
+	if level != LevelRO && level != LevelRW {
+		return 0, errf(CodeBadRequest, "unlock read-only or read + write")
 	}
 	ttl, err := g.activationTTL(p, ttl)
 	if err != nil {
@@ -418,66 +430,96 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 	start := time.Now()
 	var sealKey []byte
 	var broken []local.BrokenRecord
+	var opened []string
 	var fromPassbolt []SecretRecord
 	var identity ed25519.PrivateKey
 	var identityEvent *audit.Event
-	n, fetchErr := g.vault.ActivateWith(ctx, p.OID, ttl, func(ctx context.Context) (map[string]vault.Resource, error) {
+	n, fetchErr := g.vault.ActivateWith(ctx, p.OID, ttl, func(ctx context.Context) (*vault.Grant, error) {
 		vault.Report(ctx, vault.StageOpen, 0, 0)
-		records, key, brk, err := g.lv.store.UnlockSealed(ctx, p.OID, credentialID, prf)
+		// The policy is verified with the store's key before the activation
+		// takes effect (policy.go), and before any credential is decrypted:
+		// what is opened is the need set of the verified policy. On a
+		// mismatch nothing but the gate's identity is opened and Passbolt is
+		// not contacted.
+		var need vault.Need
+		var pbNow *vault.Passbolt // the verified policy's connection (nil: none)
+		records, key, brk, err := g.lv.store.UnlockScoped(ctx, p.OID, credentialID, prf, func(key []byte) (func(string) bool, error) {
+			verified := g.pol.dir == "" || g.verifyPolicy(ctx, key)
+			need = vault.Need{}
+			if verified {
+				need = g.needSet(p, level)
+				pbNow = pb
+				if g.pol.dir != "" {
+					pbNow = g.lv.pb()
+				}
+			}
+			return func(name string) bool {
+				switch name {
+				case vault.GateIdentityRecord:
+					return true // the gate's own, for the unlock (runners.go)
+				case vault.PassboltRecord:
+					return pbNow != nil
+				}
+				return need.Wants(name)
+			}, nil
+		})
 		if err != nil {
 			return nil, err
 		}
 		vault.Wipe(sealKey)
 		sealKey, broken = key, brk
+		opened = slices.Sorted(maps.Keys(records))
 		// the gate's identity key is not a credential: taken out first
 		clear(identity)
 		identity, identityEvent = g.takeIdentity(records, key)
-		// The policy is verified with the store's key before the activation
-		// takes effect (policy.go); the Passbolt connection is the verified
-		// policy's. On a mismatch Passbolt is not contacted.
-		pb := pb
-		if g.pol.dir != "" {
-			pb = nil
-			if g.verifyPolicy(ctx, key) {
-				pb = g.lv.pb()
+		if pbNow == nil {
+			vault.DropAccountKey(records)
+			return &vault.Grant{Level: level, Need: need, Records: records}, nil
+		}
+		var inStore []string
+		if info, err := g.lv.store.Info(); err == nil {
+			for _, r := range info.Records {
+				inStore = append(inStore, r.Name)
 			}
 		}
-		if pb == nil {
-			vault.DropAccountKey(records)
-			return records, nil
+		merged, listed, err := pbNow.Merge(ctx, records, inStore, otp, need.Wants) // consumes records, wipes them on an error
+		if err != nil {
+			return nil, err
 		}
-		inStore := make(map[string]bool, len(records))
-		for name := range records {
-			inStore[name] = true
+		fromPassbolt = passboltListed(listed, inStore)
+		for name := range merged {
+			if !slices.Contains(opened, name) {
+				opened = append(opened, name) // read from Passbolt
+			}
 		}
-		merged, err := pb.Merge(ctx, records, otp) // consumes records, wipes them on an error
-		if err == nil {
-			fromPassbolt = passboltRecords(merged, inStore)
-		}
-		return merged, err
+		return &vault.Grant{Level: level, Need: need, Records: merged}, nil
 	})
 	if fetchErr == nil && sealKey != nil {
-		g.pol.setKey(sealKey) // held while anybody is activated (dropped with the secrets)
+		g.pol.setKey(sealKey) // held while anybody is activated (dropped with the last activation)
 		g.setIdentity(ctx, p, identity, identityEvent)
 		// The keys are handed over after the activation took effect, outside
-		// the vault's lock: a lock or expiry in between already ran OnWipe /
-		// OnEnd and found nothing to drop. Checked after setting them, so a
-		// lock that comes later drops them itself.
+		// the vault's lock: a lock or expiry in between already ran OnEnd and
+		// found nothing to drop. Checked after setting them, so a lock that
+		// comes later drops them itself.
 		if !g.vault.Loaded() {
 			g.pol.dropKey()
 			g.hub.Lock()
 		}
-		g.lv.opened(broken, fromPassbolt, g.now())
+		g.lv.opened(broken, opened, fromPassbolt, g.now())
 		g.auditBroken(ctx, p, broken)
 	} else {
 		vault.Wipe(sealKey)
 	}
 	clear(identity)
+	if fetchErr == nil && level == LevelRO {
+		// a read-only unlock ends the write keys of p's running requests too
+		g.wipeHolders(func(h *reqHolder) bool { return h.oid == p.OID })
+	}
 	detail := fmt.Sprintf(", with passkey %q (%s)", use.Label, shortID(use.CredentialID))
 	if pb != nil {
 		detail += " and an OTP of the Passbolt account"
 	}
-	g.activated(ctx, p, opening, wasActive, n, ttl, time.Since(start), fetchErr, detail)
+	g.activated(ctx, p, opening, level, wasActive, n, ttl, time.Since(start), fetchErr, detail)
 	if fetchErr != nil {
 		return 0, g.vaultError(fetchErr)
 	}

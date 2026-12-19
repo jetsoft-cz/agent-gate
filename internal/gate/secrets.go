@@ -57,6 +57,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"regexp"
 	"slices"
@@ -122,6 +123,10 @@ type SecretRecord struct {
 	Broken string
 	// Passbolt: the record comes from the Passbolt folder (read-only here).
 	Passbolt bool
+	// OpenedAt is when an unlock or approval in this process last opened the
+	// record and so verified its binding (zero: not opened since the gate
+	// started – the binding shown is what the file says).
+	OpenedAt time.Time
 }
 
 // SecretsView is the Secrets page.
@@ -134,10 +139,11 @@ type SecretsView struct {
 	Passbolt           []SecretRecord
 	PassboltConfigured bool
 	PassboltKeyMissing bool
-	// VerifiedAt is the last unlock in this process, at which every record's
-	// binding was verified by opening it (zero: none since the start – the
-	// bindings shown are what the file says).
-	VerifiedAt time.Time
+	// LastUnlock is the last unlock in this process (zero: none since the
+	// start). Since 0007 an unlock opens – and so verifies – only the records
+	// the person needs: each record says when it was last opened
+	// (SecretRecord.OpenedAt).
+	LastUnlock time.Time
 	// CanChange: p has a passkey that holds the store (needed to confirm a
 	// change).
 	CanChange bool
@@ -293,18 +299,20 @@ func (g *Gate) Secrets(p access.Principal) (*SecretsView, error) {
 		v.Problem = g.vaultError(err).Msg
 		return v, nil
 	}
-	broken, fromPB, at := g.lv.lastOpened()
-	v.VerifiedAt = at
+	broken, openedAt, fromPB, at := g.lv.lastOpened()
+	v.LastUnlock = at
 	for _, r := range info.Records {
 		if r.Name == vault.GateIdentityRecord {
 			continue // the gate's own key: never shown, never changed here (Settings → Runners)
 		}
 		sr := secretRecordOf(r, cfg)
 		sr.Broken = broken[r.Name]
+		sr.OpenedAt = openedAt[r.Name]
 		v.Records = append(v.Records, sr)
 	}
 	for _, r := range fromPB {
 		r.UsedBy = secretUses(cfg, r.Name)
+		r.OpenedAt = openedAt[r.Name]
 		v.Passbolt = append(v.Passbolt, r)
 	}
 	v.PassboltKeyMissing = v.PassboltConfigured && !hasRecord(info, vault.PassboltRecord)
@@ -338,22 +346,40 @@ func (g *Gate) SecretPublic(p access.Principal, name string) (string, error) {
 
 // ── the last unlock ─────────────────────────────────────────────────────────
 
-// opened keeps what the last unlock found: the records that did not open
-// and those Passbolt added.
-func (lv *localVault) opened(broken []local.BrokenRecord, fromPassbolt []SecretRecord, at time.Time) {
+// opened keeps what an unlock found (0007 D7): the records it opened (and
+// so verified) at, those that did not open, and – with Passbolt – the
+// folder's listing (fromPassbolt nil: unchanged). Since 0007 an unlock
+// opens only what the person needs, so a record keeps what the last unlock
+// that opened it found; one never opened in this process has no entry.
+func (lv *localVault) opened(broken []local.BrokenRecord, opened []string, fromPassbolt []SecretRecord, at time.Time) {
 	lv.mu.Lock()
 	defer lv.mu.Unlock()
-	lv.broken = map[string]string{}
-	for _, b := range broken {
-		lv.broken[b.Name] = b.Reason
+	b := maps.Clone(lv.broken)
+	if b == nil {
+		b = map[string]string{}
 	}
-	lv.fromPassbolt, lv.openedAt = fromPassbolt, at
+	o := maps.Clone(lv.openedAt)
+	if o == nil {
+		o = map[string]time.Time{}
+	}
+	for _, name := range opened {
+		delete(b, name)
+		o[name] = at
+	}
+	for _, r := range broken {
+		b[r.Name] = r.Reason
+		delete(o, r.Name)
+	}
+	lv.broken, lv.openedAt, lv.lastUnlock = b, o, at
+	if fromPassbolt != nil {
+		lv.fromPassbolt = fromPassbolt
+	}
 }
 
-func (lv *localVault) lastOpened() (broken map[string]string, fromPassbolt []SecretRecord, at time.Time) {
+func (lv *localVault) lastOpened() (broken map[string]string, openedAt map[string]time.Time, fromPassbolt []SecretRecord, at time.Time) {
 	lv.mu.Lock()
 	defer lv.mu.Unlock()
-	return lv.broken, slices.Clone(lv.fromPassbolt), lv.openedAt
+	return lv.broken, lv.openedAt, slices.Clone(lv.fromPassbolt), lv.lastUnlock
 }
 
 // forgetBroken: the record was written or removed by the gate since.
@@ -369,17 +395,24 @@ func (lv *localVault) forgetBroken(name string) {
 		}
 		lv.broken = b
 	}
+	if _, ok := lv.openedAt[name]; ok {
+		o := maps.Clone(lv.openedAt)
+		delete(o, name)
+		lv.openedAt = o
+	}
 }
 
-// passboltRecords are the records of merged that did not come from the store
-// (names and bindings only).
-func passboltRecords(merged map[string]vault.Resource, inStore map[string]bool) []SecretRecord {
-	var out []SecretRecord
-	for _, name := range sortedKeys(merged) {
-		if inStore[name] {
+// passboltListed are the resources of the Passbolt folder's listing that are
+// not records of the store (names and bindings only – the listing carries
+// no secret).
+func passboltListed(listed []vault.Listed, inStore []string) []SecretRecord {
+	out := []SecretRecord{}
+	slices.SortFunc(listed, func(a, b vault.Listed) int { return strings.Compare(a.Name, b.Name) })
+	for _, r := range listed {
+		name := r.Name
+		if slices.Contains(inStore, name) {
 			continue
 		}
-		r := merged[name]
 		out = append(out, secretRecordOf(local.Record{Name: name, Username: r.Username, URI: r.URI, Description: r.Description}, nil))
 		out[len(out)-1].Passbolt = true
 	}

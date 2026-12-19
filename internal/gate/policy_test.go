@@ -156,6 +156,9 @@ func (e *polEnv) importDoc(t *testing.T) {
 	e.must(t, "import", func() (*PolicyChange, error) {
 		return e.g.PrepareImport(context.Background(), root, adminAddr, []byte(e.policyDoc()))
 	})
+	// a policy change loads no credential (0007 §3.2): the imported targets'
+	// credentials come with the next unlock
+	e.unlockRoot(t)
 }
 
 func (e *polEnv) records(typ string) []audit.Event {
@@ -190,7 +193,12 @@ func TestPolicyImportExportRoundTrip(t *testing.T) {
 	if len(e.g.conf().Targets) != 5 || e.g.access.Store().Assignments().GetGrant("agent-gate-scope-ops", "api").Right != access.RW {
 		t.Fatalf("imported policy not in effect: %d targets", len(e.g.conf().Targets))
 	}
-	// the imported target works at once, with the stored credential
+	// A policy change loads no credential (0007 §3.2): the imported target
+	// is refused until the next unlock, which loads its stored credential.
+	if _, err := e.g.ROHTTP(ctx, root, "api", httpexec.Request{Method: "GET", Path: "/api/states"}); code(err) != CodeLocked || !strings.Contains(err.Error(), "not loaded") {
+		t.Fatalf("read after import, before an unlock: %v", err)
+	}
+	e.unlockRoot(t)
 	if _, err := e.g.ROHTTP(ctx, root, "api", httpexec.Request{Method: "GET", Path: "/api/states"}); err != nil {
 		t.Fatalf("read after import: %v", err)
 	}
@@ -454,7 +462,7 @@ func TestPolicySealMismatch(t *testing.T) {
 			}
 			e.g.LockAll(ctx, root)
 			tc.tamper(t, e.sdir)
-			e.unlockRoot(t) // the unlock itself works: local records only
+			e.unlockRoot(t) // the unlock itself works, but opens no credential (0007: no verified need set)
 			if st := e.g.sealState(); st != SealMismatch {
 				t.Fatalf("state %s", st)
 			}
@@ -494,6 +502,8 @@ func TestPolicySealMismatch(t *testing.T) {
 			if st := e.g.sealState(); st != SealOK {
 				t.Fatalf("after restore: %s", st)
 			}
+			// the credentials come with the next unlock (a restore loads none)
+			e.unlockRoot(t)
 			if _, err := e.g.ROHTTP(ctx, root, "api", httpexec.Request{Method: "GET", Path: "/"}); err != nil {
 				t.Fatalf("read after restore: %v", err)
 			}
@@ -580,7 +590,7 @@ func TestPolicyRollbackResidual(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g2.ActivateWithPasskey(ctx, root, &VaultProof{Pending: pend, Response: e.rootKey.Assert(t, opts, []byte(root.OID), passkeytest.Tweak{}), PRF: e.rootKey.PRF(t, opts)}, "", 0, OpenAll); err != nil {
+	if _, err := g2.ActivateWithPasskey(ctx, root, &VaultProof{Pending: pend, Response: e.rootKey.Assert(t, opts, []byte(root.OID), passkeytest.Tweak{}), PRF: e.rootKey.PRF(t, opts)}, "", 0, OpenAll, LevelRW); err != nil {
 		t.Fatal(err)
 	}
 	if st := g2.sealState(); st != SealOK {

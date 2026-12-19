@@ -58,7 +58,7 @@ func (f *fakeGate) Secrets(p access.Principal) (*gate.SecretsView, error) {
 	rec := func(name, user, uri, by string) local.Record {
 		return local.Record{Name: name, Username: user, URI: uri, AddedBy: by, AddedByOID: fixAdmin.OID, AddedAt: at}
 	}
-	v := &gate.SecretsView{PassboltConfigured: true, VerifiedAt: f.now.Add(-time.Hour), CanChange: f.state().Vault != "waiting",
+	v := &gate.SecretsView{PassboltConfigured: true, LastUnlock: f.now.Add(-time.Hour), CanChange: f.state().Vault != "waiting",
 		PassboltKeyMissing: f.state().Vault == "passbolt-missing"}
 	v.Records = []gate.SecretRecord{
 		{Record: rec("token:api", "", "https://api.example.net", fixAdmin.Name), Kind: "token", Note: "monitoring API token", UsedBy: []string{"target api (ro)", "target api (rw)", "target short (ro)"}},
