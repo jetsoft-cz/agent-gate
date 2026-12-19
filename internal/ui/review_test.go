@@ -264,10 +264,12 @@ func TestLoginRateLimitedPerSource(t *testing.T) {
 // any number of addresses, and nothing is stored per started sign-in.
 func TestUnauthenticatedUIBounded(t *testing.T) {
 	e := setup(t)
-	// One window of the unauthenticated audit budget (30 s) for the whole
-	// flood, however slow the machine (GOARCH=386 in CI).
+	// One window of the unauthenticated audit budget (30 s) and of the
+	// sign-in limit (1 min) for the whole flood, however slow the machine
+	// (GOARCH=386 in CI).
 	frozen := time.Now()
 	e.Gate.SetClock(func() time.Time { return frozen })
+	e.ui.now = func() time.Time { return frozen }
 	h := e.ui.Handler()
 	serve := func(method, target, remote, cookie string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, target, nil)

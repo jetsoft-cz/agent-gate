@@ -129,6 +129,9 @@ func NewVerifier(ctx context.Context, cfg Config, opts ...Option) (*Verifier, er
 		return nil, fmt.Errorf("entra: OIDC discovery: no jwks_uri")
 	}
 	ks := newKeySet(disc.JWKSURL, p.opts.client)
+	if p.opts.now != nil {
+		ks.now = p.opts.now
+	}
 	return &Verifier{
 		provider: p,
 		keys:     ks,

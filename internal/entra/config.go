@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // DefaultAuthorityBase is the Entra ID authority host for the global cloud.
@@ -146,12 +147,20 @@ type Option func(*options)
 
 type options struct {
 	client *http.Client
+	now    func() time.Time
 }
 
 // WithHTTPClient sets the HTTP client used for discovery, JWKS and the token
 // endpoint (tests use it to trust a fake issuer's certificate).
 func WithHTTPClient(c *http.Client) Option {
 	return func(o *options) { o.client = c }
+}
+
+// WithClock sets the clock of the Verifier's signing-key cache: its age limits
+// and the interval between key downloads (tests stop it so a long run falls
+// into one interval). Token expiry is checked on the real clock regardless.
+func WithClock(now func() time.Time) Option {
+	return func(o *options) { o.now = now }
 }
 
 func collect(opts []Option) options {
