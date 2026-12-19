@@ -281,6 +281,19 @@ func (a activation) nameEnd(name string) time.Time {
 	return last
 }
 
+// pairEnded reports whether the time of one of a's loaded (credential,
+// target) pairs ended in (after, now].
+func (a activation) pairEnded(after, now time.Time) bool {
+	for name := range a.has {
+		for _, ttl := range a.need[name] {
+			if e := a.start.Add(min(a.ttl, ttl)); e.After(after) && !e.After(now) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Vault holds the loaded secrets and the personal activations.
 type Vault struct {
 	src    Source
@@ -306,6 +319,11 @@ type Vault struct {
 	onWipe func(names []string)
 	// onEnd runs (under mu) when the last live activation ended.
 	onEnd func()
+	// onShrink runs (under mu) whenever a person's reach shrank (OnShrink).
+	onShrink func(oid string, writeEnds bool)
+	// lastPrune is when pruneLocked last ran: a (credential, target) pair
+	// whose end falls after it and not after now ended in between.
+	lastPrune time.Time
 }
 
 // OnWipe registers f to run whenever loaded secrets are wiped – no live
@@ -328,6 +346,29 @@ func (v *Vault) OnEnd(f func()) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.onEnd = f
+}
+
+// OnShrink registers f to run whenever what a person may use shrank, even
+// where no loaded name is wiped (another activation still needs it): the
+// person's activation ended (expiry, Lock, LockAll), was narrowed
+// (Downgrade, Drop) or replaced by a new one, or the time of one of its
+// (credential, target) pairs is over. writeEnds is true when the person's
+// read + write reach ended with it: the activation ended, or went to
+// read-only (Downgrade, an unlock at read-only replacing one at read +
+// write). Everything derived from what the person could use – minted
+// tokens, the write keys of their running requests – must be dropped in f.
+// Like OnWipe, f runs with the vault's lock held: it must not call the vault
+// and must not block. Call it before the vault is used.
+func (v *Vault) OnShrink(f func(oid string, writeEnds bool)) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.onShrink = f
+}
+
+func (v *Vault) shrinkLocked(oid string, writeEnds bool) {
+	if v.onShrink != nil {
+		v.onShrink(oid, writeEnds)
+	}
 }
 
 // New returns a vault over src. maxTTL caps every activation (> 0).
@@ -430,6 +471,10 @@ func (v *Vault) ActivateWith(ctx context.Context, oid string, ttl time.Duration,
 		return 0, ErrLockedWhileActivating
 	}
 	v.pruneLocked()
+	if old, ok := v.activations[oid]; ok {
+		// replaced: whatever was derived from the old reach goes
+		v.shrinkLocked(oid, old.level == LevelRW && g.Level != LevelRW)
+	}
 	if v.secrets == nil {
 		v.secrets, v.meta = map[string][]byte{}, map[string]Meta{}
 	}
@@ -473,7 +518,10 @@ func (v *Vault) Lock(oid string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.personGen[oid]++
-	delete(v.activations, oid)
+	if _, ok := v.activations[oid]; ok {
+		delete(v.activations, oid)
+		v.shrinkLocked(oid, true)
+	}
 	v.pruneLocked()
 	v.scheduleLocked()
 }
@@ -483,7 +531,10 @@ func (v *Vault) LockAll() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.gen++
-	clear(v.activations)
+	for oid := range v.activations {
+		delete(v.activations, oid)
+		v.shrinkLocked(oid, true)
+	}
 	v.pruneLocked()
 }
 
@@ -492,9 +543,15 @@ func (v *Vault) LockAll() {
 // (the read-only need set the caller computed); every name no live
 // activation needs any more is wiped at once. It needs no secret and opens
 // nothing. ErrLocked if oid has no live activation.
+//
+// An activation of oid in flight (its fetch running, or waiting for another
+// one) is discarded when it completes (ErrLockedWhileActivating), as for
+// Lock: it was started before the person went back to read-only and must not
+// bring the write keys back.
 func (v *Vault) Downgrade(oid string, need Need) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.personGen[oid]++
 	v.pruneLocked()
 	a, ok := v.activations[oid]
 	if !ok {
@@ -510,9 +567,47 @@ func (v *Vault) Downgrade(oid string, need Need) error {
 	}
 	a.has = has
 	v.activations[oid] = a
+	v.shrinkLocked(oid, true)
 	v.collectLocked(nil)
 	v.scheduleLocked()
 	return nil
+}
+
+// Drop removes from every live activation the (credential, target) pairs
+// drop selects – the gate's answer to a policy change after which a target
+// no longer uses a credential that way (0007 §3.2) – and wipes at once every
+// name no live activation needs any more. It never adds anything. drop runs
+// with the vault's lock held: it must not call the vault.
+func (v *Vault) Drop(drop func(oid, name, target string) bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.pruneLocked()
+	for oid, a := range v.activations {
+		need, changed := Need{}, false
+		for name, m := range a.need {
+			for target, ttl := range m {
+				if drop(oid, name, target) {
+					changed = true
+					continue
+				}
+				need.Add(name, target, ttl)
+			}
+		}
+		if !changed {
+			continue
+		}
+		has := map[string]bool{}
+		for name := range a.has {
+			if need.Wants(name) {
+				has[name] = true
+			}
+		}
+		a.need, a.has = need, has
+		v.activations[oid] = a
+		v.shrinkLocked(oid, false)
+	}
+	v.collectLocked(nil)
+	v.scheduleLocked()
 }
 
 // Status reports whether oid has a live activation, and when it started and
@@ -655,9 +750,16 @@ func (v *Vault) LoadedNames() []string {
 // anything open past its end.
 func (v *Vault) pruneLocked() {
 	now := v.now()
+	last := v.lastPrune
+	v.lastPrune = now
 	for oid, a := range v.activations {
 		if !now.Before(a.end()) {
 			delete(v.activations, oid)
+			v.shrinkLocked(oid, true)
+			continue
+		}
+		if a.pairEnded(last, now) {
+			v.shrinkLocked(oid, false)
 		}
 	}
 	if len(v.activations) == 0 {
@@ -736,7 +838,9 @@ func (v *Vault) scheduleLocked() {
 	for _, a := range v.activations {
 		consider(a.end())
 		for name := range a.has {
-			consider(a.nameEnd(name))
+			for _, ttl := range a.need[name] {
+				consider(a.start.Add(min(a.ttl, ttl))) // every pair's end (OnShrink), the name's last among them
+			}
 		}
 	}
 	if next.IsZero() {

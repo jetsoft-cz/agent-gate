@@ -251,3 +251,124 @@ func TestScopedLockWins(t *testing.T) {
 		t.Fatal("the discarded record was not wiped")
 	}
 }
+
+// A read + write activation in flight when the person goes back to
+// read-only is discarded: it must not bring the write keys back (0007 §3.1).
+func TestScopedDowngradeWinsOverActivationInFlight(t *testing.T) {
+	v, _ := scopedVault()
+	ctx := context.Background()
+	rw := needOf("ssh:ro-a", "a", time.Hour, "ssh:rw-a", "a", time.Hour)
+	if _, err := v.Activate(ctx, alice, otp, time.Hour, LevelRW, rw); err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	val := []byte("RW-A-AGAIN")
+	errc := make(chan error, 1)
+	go func() {
+		_, err := v.ActivateWith(ctx, alice, time.Hour, func(context.Context) (*Grant, error) {
+			close(started)
+			<-release // the store is being opened, Passbolt fetched
+			return &Grant{Level: LevelRW, Need: rw, Records: map[string]Resource{
+				"ssh:ro-a": {Value: []byte("RO-A")}, "ssh:rw-a": {Value: val}}}, nil
+		})
+		errc <- err
+	}()
+	<-started
+	if err := v.Downgrade(alice, needOf("ssh:ro-a", "a", time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-errc; !errors.Is(err, ErrLockedWhileActivating) {
+		t.Fatalf("activation finishing after the downgrade: %v", err)
+	}
+	if v.Level(alice) != LevelRO {
+		t.Fatalf("level %v after the downgrade", v.Level(alice))
+	}
+	if got := loaded(v); !slices.Equal(got, []string{"ssh:ro-a"}) {
+		t.Fatalf("loaded after the downgrade: %v", got)
+	}
+	if _, err := v.Get(alice, "a", time.Hour, KindSSH, "rw-a"); !errors.Is(err, ErrNotLoaded) {
+		t.Fatalf("write key after the downgrade: %v", err)
+	}
+	if string(val) != "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" {
+		t.Fatal("the discarded write key was not wiped")
+	}
+}
+
+// OnShrink runs whenever a person's reach shrinks, also where the names stay
+// loaded for somebody else: expiry, Lock, LockAll, Downgrade, Drop, a
+// replacement, and the end of one (credential, target) pair.
+func TestScopedOnShrink(t *testing.T) {
+	v, c := scopedVault()
+	type ev struct {
+		oid       string
+		writeEnds bool
+	}
+	var got []ev
+	v.OnShrink(func(oid string, writeEnds bool) { got = append(got, ev{oid, writeEnds}) })
+	take := func() []ev { out := got; got = nil; return out }
+	ctx := context.Background()
+	rw := needOf("ssh:ro-a", "a", time.Hour, "ssh:rw-a", "a", time.Hour, "token:ro-b", "short", 10*time.Minute)
+	if _, err := v.Activate(ctx, alice, otp, 2*time.Hour, LevelRW, rw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Activate(ctx, bob, otp, 2*time.Hour, LevelRO, needOf("ssh:ro-a", "a", time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if e := take(); len(e) != 0 {
+		t.Fatalf("first activations: %v", e)
+	}
+	// alice's short pair ends; her activation goes on
+	c.add(10 * time.Minute)
+	v.Level(alice)
+	if e := take(); !slices.Equal(e, []ev{{alice, false}}) {
+		t.Fatalf("pair end: %v", e)
+	}
+	// replaced by the same level: shrink, but the write reach stays
+	if _, err := v.Activate(ctx, alice, otp, 2*time.Hour, LevelRW, rw); err != nil {
+		t.Fatal(err)
+	}
+	if e := take(); !slices.Equal(e, []ev{{alice, false}}) {
+		t.Fatalf("replacement: %v", e)
+	}
+	// replaced at read-only: the write reach ends
+	if _, err := v.Activate(ctx, alice, otp, 2*time.Hour, LevelRO, needOf("ssh:ro-a", "a", time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if e := take(); !slices.Equal(e, []ev{{alice, true}}) {
+		t.Fatalf("read-only unlock: %v", e)
+	}
+	if err := v.Downgrade(bob, needOf("ssh:ro-a", "a", time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if e := take(); !slices.Equal(e, []ev{{bob, true}}) {
+		t.Fatalf("downgrade: %v", e)
+	}
+	v.Drop(func(oid, name, target string) bool { return oid == bob })
+	if e := take(); !slices.Equal(e, []ev{{bob, false}}) {
+		t.Fatalf("drop: %v", e)
+	}
+	if got := loaded(v); !slices.Equal(got, []string{"ssh:ro-a"}) {
+		t.Fatalf("after drop: %v", got) // alice still needs it
+	}
+	v.Lock(bob)
+	if e := take(); !slices.Equal(e, []ev{{bob, true}}) {
+		t.Fatalf("lock: %v", e)
+	}
+	v.Lock(bob) // nothing left to end
+	if e := take(); len(e) != 0 {
+		t.Fatalf("second lock: %v", e)
+	}
+	c.add(2 * time.Hour) // alice's activation expires
+	v.Loaded()
+	if e := take(); !slices.Equal(e, []ev{{alice, true}}) {
+		t.Fatalf("expiry: %v", e)
+	}
+	if _, err := v.Activate(ctx, bob, otp, time.Hour, LevelRO, needOf("ssh:ro-a", "a", time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	v.LockAll()
+	if e := take(); !slices.Equal(e, []ev{{bob, true}}) {
+		t.Fatalf("lock all: %v", e)
+	}
+}
