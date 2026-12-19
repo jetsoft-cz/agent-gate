@@ -187,6 +187,11 @@ func TestUnauthenticatedFloodBounded(t *testing.T) {
 	})
 	mem := &memAudit{}
 	e.Gate.Audit = mem
+	// One budget window (30 s) for the whole flood, however slow the machine:
+	// on a slow runner (GOARCH=386 in CI) the 20000 requests took longer than
+	// a window and the budget was granted twice.
+	frozen := time.Now()
+	e.Gate.SetClock(func() time.Time { return frozen })
 	h := Handler(Options{Gate: e.Gate, Verifier: e.verifier, OnReject: func(*http.Request, error) { logMu.Lock(); logLines++; logMu.Unlock() }})
 	fetches := e.issuer.KeyFetches()
 	for i := 0; i < 20000; i++ {
