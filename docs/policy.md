@@ -92,7 +92,11 @@ echo 'restrict,from="<the gate'"'"'s address>" ssh-ed25519 AAAA… agent-gate:ss
 - `approval_passkey = "required"` on targets with dangerous writes: besides the gesture, the target's write key is then not
   loaded by any unlock – only by the approval of each request, for that request (0007). Not for a target that accepts
   `put_file`: submitting a `put_file` reads the destination with the write key, so such a target keeps it loaded at read + write.
-  People who only read unlock **read-only**: then no write key is in memory for them at all.
+  Setting it on a target while people are unlocked drops that write key from their activations at once.
+  People who only read unlock **read-only**: then no write key is in memory for them at all – **except** a credential that
+  is one target's `ro` credential and another target's `rw` credential: the read side needs it, so it is loaded at
+  read-only too (served only for the target that reads with it, never for the other one's writes). Give write keys their
+  own records where that matters.
 
 ### Which address will the target see?
 
