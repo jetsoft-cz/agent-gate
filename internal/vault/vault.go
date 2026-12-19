@@ -104,19 +104,25 @@ type MetaSource interface {
 	FetchResources(ctx context.Context, otp string) (map[string]Resource, error)
 }
 
-// ReadOnlyMarker, on a line of its own in a resource's description, declares
-// that the account or token cannot write, so a target defined in the UI may
-// use it for a trusted read (ssh-trusted, http-trusted) or a read with
-// extra_routes. Matched case-insensitively, also with blanks around it and
-// after the colon; within other text of a line (e.g. "not
-// agent-gate:read-only") it does not count.
-const ReadOnlyMarker = config.ReadOnlyMarker
+// ReadOnlyMarker, on a line of its own in a resource's description, notes
+// that the account or token cannot write. Matched case-insensitively, also
+// with blanks around it and after the colon; within other text of a line
+// (e.g. "not agent-gate:read-only") it does not count. It is a label for
+// people (the Secrets page, the audit): no use of the credential depends on
+// it (0006 §12.7).
+const ReadOnlyMarker = "agent-gate:read-only"
+
+// PinMarker starts the line in a resource's description that notes the
+// certificate the credential's server presents ("agent-gate:tls-fingerprint
+// <sha-256 hex>"). Like ReadOnlyMarker it is a label only: a target's
+// tls_fingerprint, in the sealed policy, is what verifies the certificate.
+const PinMarker = "agent-gate:tls-fingerprint"
 
 // Meta is what a credential's record says about its use: where it may be
-// sent (URI), as which account (Username), whether the person who stored it
-// declared it read-only (ReadOnlyMarker in the description), and which
-// certificate a target that pins one may present (config.PinMarker lines).
-// None of it is secret.
+// sent (URI) and as which account (Username), which the gate checks
+// (config.CheckBinding), and the labels of its description – read-only
+// (ReadOnlyMarker) and a noted certificate (PinMarker lines) – which it only
+// shows. None of it is secret.
 type Meta struct {
 	URI      string
 	Username string
@@ -140,7 +146,7 @@ func MetaOf(r Resource) Meta {
 
 // Binding is m in the form config.CheckBinding takes.
 func (m Meta) Binding() config.Binding {
-	return config.Binding{URI: m.URI, Username: m.Username, ReadOnly: m.ReadOnly, Pins: m.Pins}
+	return config.Binding{URI: m.URI, Username: m.Username}
 }
 
 // Stages of an activation, reported to a Progress.

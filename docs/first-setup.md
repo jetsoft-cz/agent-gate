@@ -202,7 +202,7 @@ Until a target is assigned to one of your roles, it does not appear under *Your 
   registration.
 - **Add a secret** for what another system issues: API tokens, passwords, a GitHub App's key. Name it `<kind>:<name>` (`ssh:`, `token:`,
   `key:`); fill **URI** with the target's address and, for ssh, **Username** with the account – the gate hands the record out nowhere
-  else. Tick read-only for accounts of trusted reads.
+  else. The *Read-only account* box is a label only; a trusted read needs no mark on its record.
 - **Reserved names**: `passbolt:account` (the Passbolt account key, below) and `gate:identity` (the gate's key for runners, created with
   the store) cannot be used for credentials.
 

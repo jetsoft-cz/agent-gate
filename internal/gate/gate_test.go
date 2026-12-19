@@ -466,8 +466,9 @@ func (g *Gate) execute(ctx context.Context, p access.Principal, r *approval.Requ
 
 // recordsFor is the metadata of records that allow every credential of cfg
 // where its targets use it (the first target wins where several use one
-// credential differently): the URI of the target's address, the access's
-// user, the read-only mark and the pinned certificate.
+// credential differently): the URI of the target's address and the
+// access's user. No marker lines: a trusted read, extra routes and a pinned
+// certificate need none (0006 §12.7).
 func recordsFor(cfg *config.Config) map[string]vault.Resource {
 	out := map[string]vault.Resource{}
 	for _, name := range sortedKeys(cfg.Targets) {
@@ -476,10 +477,7 @@ func recordsFor(cfg *config.Config) map[string]vault.Resource {
 			if a == nil || a.Credential == "" {
 				continue
 			}
-			r := vault.Resource{Description: config.ReadOnlyMarker}
-			if t.TLSFingerprint != "" {
-				r.Description += "\n" + config.PinMarker + " " + config.NormalizePin(t.TLSFingerprint)
-			}
+			r := vault.Resource{}
 			switch t.Kind {
 			case "ssh":
 				port := t.Port

@@ -82,9 +82,9 @@ echo 'restrict,from="<the gate'"'"'s address>" ssh-ed25519 AAAA… agent-gate:ss
 - **Every secret the gate holds is generated** (keys, tokens, at least 20 random characters). Never use a password a person
   chose or one used elsewhere: masking in `ro` output tells a caller whether a string is a stored secret, which is a
   dictionary oracle for human passwords ([design.md §12](design.md#12-threat-model)).
-- **A record names where it may be used.** Its URI is the target's address, its username the ssh user, and a record
-  used for a trusted read carries the read-only mark ([credentials.md](credentials.md)). Without that the target gets no
-  credential.
+- **A record names where it may be used.** Its URI is the target's address and its username the ssh user
+  ([credentials.md](credentials.md)). Without that the target gets no credential. What the read may do (trusted,
+  `extra_routes`, `ro.prefix`) is the target's definition alone: give a trusted read an account that cannot write.
 - **Pin host keys.** `host_key` in the target comes from `ssh-keyscan` *checked against a fingerprint you obtained
   another way* (console, your own `known_hosts`).
 - Shorter `unlock_ttl` (e.g. `2h`) on targets with root-level writes. Since 0007 a credential is wiped when the last target
@@ -206,7 +206,8 @@ change that (design §5.2); they cannot be combined and are refused on `ssh` and
   stays the host of `base_url`. The value is a host name only: no scheme, port, path, IP address, wildcard or
   trailing dot.
 - `tls_fingerprint = "<sha-256 hex>"` – pin the leaf certificate instead of verifying a CA chain (self-signed
-  certificates on LAN devices). The credential's record must carry the same pin (a line `agent-gate:tls-fingerprint <sha-256 hex>` in its description, or the *Pinned TLS certificate* field of the form), so that whoever stored the credential also chose the certificate it may be sent to. It must be updated whenever the certificate changes, so it does not suit certificates
+  certificates on LAN devices). The pin is part of the sealed policy; the credential's record need not repeat it (since
+  1.2.2, [0006 §12.7](enhancements/0006-hosted-gate-and-runners.md#127-the-former-rules-of-ui-targets)). It must be updated whenever the certificate changes, so it does not suit certificates
   that renew automatically.
 
 ```toml
@@ -228,8 +229,8 @@ diff; *Confirm with passkey* puts it into effect at once, without ending anybody
 [enhancements/0006](enhancements/0006-hosted-gate-and-runners.md) §12.
 
 **Before the first target:** create the credential records it names (Settings → Secrets, [credentials.md](credentials.md)).
-Each record's URI must name the target's address and, for ssh, its username must be the access's `user`; a record for a trusted
-read (`ssh-trusted`, `http-trusted`, or `http-get` with `extra_routes`) needs the read-only mark. Without that the target exists
+Each record's URI must name the target's address and, for ssh, its username must be the access's `user` (no marker lines are
+needed: since 1.2.2 a trusted read, `extra_routes`, `ro.prefix` and `tls_fingerprint` rest on the sealed policy alone). Without that the target exists
 but gets no credential: its calls fail with `target_error`, and the audit log has an `error` / `credential_binding` record
 saying why. Hosts are compared literally: a name and its IP address are different hosts, and one record cannot serve two
 targets with different addresses or users – create one record each. The gate reads the records at an unlock, so after
@@ -356,8 +357,8 @@ policy refuses a target whose `ro` and `rw` would mint the same token.
 As for every credential, each record's URI names where it may be used: **the origin of the target's `base_url`**
 (`https://management.azure.com`); for a GitHub App also the host of its `api_base`. So one record serves one target:
 ARM, Graph and Log Analytics each get a record of their own (their own certificate, all uploaded to the same app
-registration). A record used for a trusted read (`http-trusted`) carries the read-only mark; a read-only record is never
-used for `rw`.
+registration). The reader's record may be labelled read-only; the gate does not check the label – keeping the reader to
+`Reader` is the role assignment's job.
 
 ### Azure: two service principals with certificates
 
@@ -366,8 +367,8 @@ redirect URI), e.g. `agent-gate-azure-reader` and `agent-gate-azure-writer`. Not
 and the *Directory (tenant) ID*.
 
 1. **Generate the key and certificate in the gate**: *Settings → Secrets → Generate a certificate*. Name it
-   `key:azure-reader-arm` (one per target and principal), URI `https://management.azure.com`, tick *Read-only* for the
-   reader, and choose the **validity**: 1, 2, 3, 5 or 10 years (1 by default). The gate creates an RSA 3072 key and a
+   `key:azure-reader-arm` (one per target and principal), URI `https://management.azure.com`, optionally tick *Read-only account*
+   for the reader (a label), and choose the **validity**: 1, 2, 3, 5 or 10 years (1 by default). The gate creates an RSA 3072 key and a
    self-signed certificate valid for the chosen time; the key never leaves the store. A longer validity means fewer
    rotations but keeps a leaked key usable longer; an Entra app-management policy may limit how long a credential
    may be valid (the upload is then refused – choose a shorter one). Confirm with your passkey, then download the

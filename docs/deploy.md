@@ -465,7 +465,7 @@ and for review; the gate's copy is the one in effect.
 - **Paste** what a system issues: tokens and passwords, a GitHub App's key. The secret goes through the administrator's browser once
   and is never shown again (0006 H9: the moment of typing is the residual risk).
 
-Each record names where it may be used – the target's address as its URI, the ssh user, the read-only mark for a trusted read – and
+Each record names where it may be used – the target's address as its URI and the ssh user – and
 the gate hands it out nowhere else. Names, kinds and the binding rules: [credentials.md](credentials.md). Adding a record needs no
 unlock; a record is used from the next unlock, open activations keep what they loaded. An unlock opens only the records its
 person needs (0007): the Secrets page shows for each record when it was last opened – and so its binding verified – in this process.
