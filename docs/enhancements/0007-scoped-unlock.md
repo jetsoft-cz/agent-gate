@@ -1,7 +1,7 @@
 # 0007 – Scoped unlock: read-only or read + write, only what the person may use, write keys of passkey targets per approval
 
 **Kind:** enhancement – a planned development of the tool, with the choices made along the way
-**Status:** in progress (branch `feature/0007-scoped-unlock`)
+**Status:** built (1.2) – §6 describes it as built
 **Builds on:** [design.md](../design.md) §4.1, §4.2, §6, §12; [0006](0006-hosted-gate-and-runners.md) §5 (store, Passbolt behind the passkey), §9 (H1), §15 (gestures with a passkey that holds the store)
 
 ## 1. Problem
@@ -106,7 +106,7 @@ Where the brief left room, the stricter option was taken:
   the approval then loads nothing extra. JIT applies only to an `rw` credential that is not already the person's.
 - **D4 – `put_file` and passkey targets.** `put_file` reads the destination with the `rw` key **at submission**, to
   pin and show the old file; no gesture exists then. A passkey target that accepts `put_file` therefore keeps its `rw`
-  key in the need set at read + write (documented on the target's sheet as a residual). A passkey target without
+  key in the need set at read + write (a residual, stated in policy.md). A passkey target without
   `put_file` gets JIT. At read-only a `put_file` submission is refused with "ask your human to unlock for writing,
   then submit again".
 - **D5 – Minted tokens.** When any `key:` record is wiped or replaced, the whole token cache is wiped (simple to reason
@@ -117,11 +117,70 @@ Where the brief left room, the stricter option was taken:
 - **D7 – The Secrets page** shows, per record, when an unlock or approval in this process last opened it, "not
   opened since the start" otherwise, and the broken ones as before. It no longer claims that every record was verified.
 - **D8 – The OTP-only test seam** (`Gate.Activate`, a vault `Source`, no store) has no gesture to load a JIT key from:
-  it applies the same need set, so a passkey target's separate `rw` key is not available there. Tests that execute
-  such writes use the store.
+  it applies the same need set and levels, but there a passkey target's `rw` key is loaded with the activation (no
+  served gate is built that way). The JIT path is tested with the store.
 
 ## 5. Open points
 
 - `put_file` on passkey targets (D4) could move the destination read to the approval – with a second review of the
   diff. Not done.
 - The Passbolt client keeps strings (§2).
+
+## 6. As built
+
+**Vault** (`internal/vault`). `Level`, `Need` (credential → target → TTL) and `Grant` (level, need, records). `ActivateWith`
+takes a `Grant`; it keeps only records of the need set, installs or refreshes them, and wipes every name no live
+activation needs any more (`collectLocked`) – after an expiry, a lock, `Downgrade` or a narrower unlock – calling
+`OnWipe(names)` once. `Get` / `GetWithMeta` take the target: `ErrNotLoaded` for a pair outside the person's own set,
+`ErrLocked` past `start + min(ttl, need TTL, target TTL)`. A timer wipes names whose last pair ended, not only whole
+activations. `Serves`, `Level`, `Downgrade`, `LoadedNames` are new.
+
+**Store** (`internal/vault/local`). `UnlockScoped` and `HolderOpen` open the store key, hand the seal key to the caller's
+`choose`, and decrypt only what it returns; a `choose` error opens nothing. A damaged record that was not wanted is not
+reported (it was not opened).
+
+**Passbolt** (`internal/vault/passbolt.go`). The folder is listed without `contain[secret]`; each resource's metadata is
+read without its secret; only wanted resources are fetched (`/secrets/resource/<id>.json`) and decrypted. Duplicates and
+clashes with the store are refused on names, before any secret is fetched. `passbolttest` serves the per-resource
+endpoint and counts what it sent.
+
+**Gate** (`internal/gate/scope.go`). `needSet` from the verified policy; `admit` refuses a write at read-only
+(`ErrReadOnly`, code `locked`), so approving, every executed step and `put_file`'s read at submission need read + write.
+`ActivateWithPasskey` takes the level; `Activate` (test seam) is read + write, `ActivateLevel` names it. The
+request-scoped holder (`reqHolder`) is created by `approveJIT` from the approval gesture (`verifyHolderOpen`: seal key
+checked first), registered right after the request is approved (before the execution starts), used by the request's leases
+(`lease.jit`), masked (`secretNeedles`, `ownSecretIn`), minted tokens in its own `mint.Cache`; `dropHolder` runs in a
+`defer` of the execution goroutine; `Lock`, `LockAll`, `Shutdown`, `Downgrade` and a read-only unlock wipe holders.
+`ApprovalNeedsOTP` tells the UI when the approval also needs the Passbolt OTP. `ReadOnlyNote` is added to the `next`
+text of `rw_request` / `rw_status`. The seal key is dropped in `OnEnd`; the mint cache is emptied when a `key:` name is
+wiped (D5).
+
+**UI**. *UNLOCK – READ ONLY* / *UNLOCK – READ + WRITE* (`data-level`, hidden `level`), the checkbox *start with every
+target closed* (`closed=1` → every target closed); a post without `level` unlocks read-only (the narrower). The level
+badge on the access line, *Back to read-only* (`POST /read-only`), *UNLOCK – READ + WRITE* next to *Activate again* at
+read-only. A request page at read-only shows why it cannot be approved and links to the unlock; the approval form gets
+an OTP field only where `ApprovalNeedsOTP`. The Secrets page has an *Opened* column (D7).
+
+**Deviations from the brief, and why**
+
+- A seal mismatch at unlock now opens **no** credential (before: the store's records, without Passbolt). Agents are
+  refused in that state anyway; the person restores or reseals and unlocks again.
+- On the approval form the OTP is typed **before** the passkey gesture (one form, one post); at unlock the passkey comes
+  first. The OTP is still checked only by Passbolt, under the same limits.
+- D5 has a visible cost: when a short target's `key:` expires, the other minted targets mint once more.
+- The level of a form post without `level` is read-only, not an error.
+
+**Tests**. `internal/vault/scoped_test.go` (need sets, per person, union and wipe, per-credential lifetime, timer,
+downgrade, level, lock wins), `internal/vault/local/store_test.go` (`TestUnlockScoped`, `TestHolderOpen`),
+`internal/vault/passbolt_server_test.go` (only wanted secrets fetched, clashes on names),
+`internal/gate/scope_test.go` (read-only, JIT approval from the store and from Passbolt with an OTP, secret in the
+request, failures load nothing, downgrade and locks, need set incl. D4, rights after an unlock),
+`internal/gate/putfile_inline_test.go` (`TestPutAtReadOnly`), `internal/mcpserver` (`TestRWNextAtReadOnly`),
+`internal/ui/scope_test.go`. Existing tests changed because the behaviour changed on purpose: a credential no target
+of the person uses is no longer loaded (vault, secrets and policy tests now unlock again after a policy change, or open
+the record with a holder gesture); `TestMintedAuthorization` expects one re-mint (D5); the UI tests expect the new
+buttons and flash text.
+
+**Not covered by a test**: a minted (`key:`) write key loaded per approval (the code path – the holder's own mint
+cache – is shared with the static-token path that is tested); a lock arriving between two steps of a running JIT
+request (the holder is tested directly).

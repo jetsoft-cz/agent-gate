@@ -20,6 +20,7 @@ The design and its threat model are in [docs/design.md](docs/design.md) (§12). 
 - a write executed without the approval of the person whose agent asked, or with content other than what was shown;
 - a read path that can be used to write;
 - a person seeing or using a target they have no right on;
+- a credential in memory beyond what the unlocked people need at their level, served to a person whose own unlock did not load it, or a write approved while the approver is unlocked read-only (docs/enhancements/0007-scoped-unlock.md);
 - a way around the audit log.
 
 Out of scope, by design: a person who approves a harmful write (the gate only shows exactly what is being approved), and whoever administers the gate VM or its hypervisor.

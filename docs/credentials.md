@@ -27,7 +27,10 @@ store, and audited – name, binding and public fingerprints, never the secret.
   gate checks that the passphrase opens the key and seals both as the record `passbolt:account`. Without it a gate
   with a Passbolt connection cannot be unlocked. Records from the Passbolt folder are listed read-only.
 
-A record is used from the next unlock; open activations keep what they loaded.
+A record is used from the next unlock; open activations keep what they loaded. An unlock opens only the records its person
+needs at the chosen level (the ro records of their targets; at read + write the rw records too, except the write key of a target
+with `approval_passkey = "required"` and no `put_file`, which each approval loads for its request) – a record no target uses is
+never opened by an unlock (0007).
 
 The name, kind, username, URI and description of a record are sealed together with its secret (associated data).
 A record whose binding was changed in `secrets.json` does not open: it is left out, named in the audit log

@@ -127,16 +127,23 @@ instead – deploy.md §15).
 
 Open the **Dashboard**. The *Your access* card now has the unlock form.
 
-![The "Your access" card with the "Open for" selection and the buttons UNLOCK ALL and UNLOCK](images/setup-unlock.png)
-*Click **UNLOCK ALL** (or **UNLOCK**) and confirm with your passkey.*
+![The "Your access" card with the "Open for" selection and the unlock buttons](images/setup-unlock.png)
+*Click **UNLOCK – READ + WRITE** (or **UNLOCK – READ ONLY**) and confirm with your passkey.* (The screenshot still shows the
+buttons before 1.2.)
 
 - **Open for** – how long the targets stay open; *each target its own time* uses each target's `unlock_ttl`.
-- **UNLOCK ALL** loads the secrets of your targets and opens every target for your agent; **UNLOCK** loads them with every target
-  closed, and you then open the targets one by one.
+- **UNLOCK – READ ONLY** loads only the keys your agent needs to read: writes can be submitted but you cannot approve them until
+  you unlock again with **UNLOCK – READ + WRITE**, which loads the write keys too. *Back to read-only* (on the dashboard while
+  active) drops the write keys at once, without a passkey. Where a target requires a passkey at approval, its write key is not
+  loaded at all by the unlock: approving a request loads it for that request only (with Passbolt, the approval then also asks for
+  the one-time password).
+- **start with every target closed** loads the keys with every target closed, and you then open the targets one by one.
 - The browser asks for the passkey; a dialog *Unlocking* shows the progress. With a Passbolt connection (step 6) a field for the
   one-time password follows.
 
-An administrator can unlock even without any target – and must: **every change of the policy needs your own live activation**.
+An administrator can unlock even without any target – and must: **every change of the policy needs your own live activation**
+(read-only is enough). A target you add or a permission you grant takes effect for a person at their next unlock: a policy change
+loads no credential.
 *Lock mine* ends your activation; *Lock all* (red, administrators) ends everybody's at once.
 
 What can go wrong: *none of your passkeys is enrolled for unlocking* – you used a passkey other than the one of step 3; *this passkey

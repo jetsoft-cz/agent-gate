@@ -10,7 +10,7 @@ The agent asks, the gate holds the secrets and executes, the human decides.
 
 - **Three zones** – the agent holds nothing, the gate executes, the targets never see the agent.
 - **One container, started anywhere** – Azure App Service or plain Docker, plain HTTP behind the platform's TLS, one persistent directory. There is no VM to run and nothing to configure on it: the only start-up settings are the public URL and the Entra IDs; everything else (targets, secrets, assignments, runners) is entered in the browser by an administrator.
-- **Keys live in the gate's own store, opened by a passkey** – an encrypted file in the gate's volume. A person unlocks with their passkey; the gate gets the keys only then, and keeps them in memory for a limited time. Passbolt can be added as an extra source of credentials behind the passkey.
+- **Keys live in the gate's own store, opened by a passkey** – an encrypted file in the gate's volume. A person unlocks with their passkey – read-only or read + write; the gate opens only the keys that person needs at that level, and keeps them in memory for a limited time. Where a target requires a passkey at approval, its write key is loaded by the approval itself, for that one request. Passbolt can be added as an extra source of credentials behind the passkey.
 - **Two paths** – a read (`ro`) goes straight to the target; a write (`rw`) waits in the gate for a human.
 - **Private networks need no VPN** – a small **runner** inside the network connects *out* to the gate and opens TCP connections only to destinations on its own list. SSH and TLS still end in the gate, so a runner sees ciphertext and holds no credential ([docs/runner.md](docs/runner.md)).
 - **The person stands outside the agent's zone** – approval happens only in the browser under `/admin`, by the requester during their live activation – with a passkey gesture bound to that exact request on targets that require it (`approval_passkey = "required"`); the MCP side has no tool to approve.
@@ -40,7 +40,7 @@ sequenceDiagram
   G-->>A: result (masked)
 ```
 
-Only the person whose agent asked can approve, and only while their access to the target is unlocked. An administrator sees all requests and may reject, never approve.
+Only the person whose agent asked can approve, and only while their access to the target is unlocked for writing (read + write). An administrator sees all requests and may reject, never approve.
 
 ## Who holds and does what
 
@@ -83,7 +83,7 @@ The packaged form is one container image ([Dockerfile](Dockerfile)), one instanc
 
 **Verified** by that first deployment (Azure App Service, a real Entra tenant, Chrome with a synced passkey): the image built and running on App Service with its state on `/home`, the custom domain and its managed certificate, the UI sign-in, the Entra step-up before registering a passkey, passkey registration with PRF, creating the secret store with its recovery key, and unlocking. **Not yet verified:** runners over a real network and App Service's WebSockets, an MCP client against the deployed gate, approving a real write, Passbolt, audit forwarding and backup, the service install, the gate's own ACME issuance and the release workflow; everything after the first unlock is tested with a software authenticator and in-process runners only. [docs/deploy.md §16](docs/deploy.md#16-what-has-not-been-verified) has the full list. A gate of the earlier VM design (with a TPM) is not upgraded by this: nothing migrates by itself ([docs/deploy.md §15](docs/deploy.md#15-backup-recovery-upgrading-operating)).
 
-Design: [docs/design.md](docs/design.md). Planned development lives in [docs/enhancements/](docs/enhancements/) – one document per enhancement: [0006 – hosted gate and runners](docs/enhancements/0006-hosted-gate-and-runners.md) (implemented, see above), [0001 – generalization](docs/enhancements/0001-generalization.md) (G4, front/core split, open), [0005 – Google as an identity provider](docs/enhancements/0005-identity-provider-google.md) (draft, not implemented).
+Design: [docs/design.md](docs/design.md). Planned development lives in [docs/enhancements/](docs/enhancements/) – one document per enhancement: [0007 – scoped unlock](docs/enhancements/0007-scoped-unlock.md) (implemented in 1.2: read-only or read + write, only what the person needs, write keys of passkey targets per approval), [0006 – hosted gate and runners](docs/enhancements/0006-hosted-gate-and-runners.md) (implemented, see above), [0001 – generalization](docs/enhancements/0001-generalization.md) (G4, front/core split, open), [0005 – Google as an identity provider](docs/enhancements/0005-identity-provider-google.md) (draft, not implemented).
 
 Deployment-specific policy (targets, allowlists, assignments) does not belong here – it lives in the gate, exported to the repository of the infrastructure being managed.
 
