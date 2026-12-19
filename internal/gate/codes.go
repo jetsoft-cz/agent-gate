@@ -8,7 +8,7 @@ package gate
 const (
 	CodeForbidden          = "forbidden"           // may not use the gate at all, or only ro on a visible target
 	CodeNotFound           = "not_found"           // unknown target, a target without any right, unknown request
-	CodeLocked             = "locked"              // the person's activation is not live for the target
+	CodeLocked             = "locked"              // the person's activation is not live for the target (or is read-only for a write)
 	CodeDenied             = "denied"              // policy refused the request
 	CodeBadRequest         = "bad_request"         // malformed input
 	CodeTarget             = "target_error"        // connection / protocol failure, credential missing on the gate
@@ -54,8 +54,8 @@ var Codes = []CodeInfo{
 		Retry:   "No.",
 		Action:  "Use a name from list_targets or an id returned by rw_request. Do not guess other names."},
 	{Code: CodeLocked, Agent: true, Refusal: true,
-		Meaning: "The human's activation for this target is not live (never activated, expired or locked).",
-		Retry:   "Yes, after the human has activated.",
+		Meaning: "The human's activation for this target is not live (never activated, expired or locked), it does not reach this far (unlocked read-only and you need a write, or their rights changed since they unlocked: the message says \"not loaded\"), or they closed the target.",
+		Retry:   "Yes, after the human has activated (for writing, if the message says so).",
 		Action:  "Ask the human to activate their access in the agent-gate UI (they unlock it there themselves – with their passkey, and a one-time code from their Passbolt where the gate also uses Passbolt) and to tell you when it is done. Never ask them for the OTP or any other secret.",
 		Topic:   "overview"},
 	{Code: CodeDenied, Agent: true, Refusal: true,

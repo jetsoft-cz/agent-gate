@@ -185,6 +185,7 @@ type TargetSheet struct {
 	TTL         time.Duration // how long an activation opens this target
 	Active      bool
 	Closed      bool // the activation is live but the person closed this target
+	ReadOnly    bool // the activation is live but read-only: writes cannot be approved (0007)
 	Until       time.Time
 	UIURL       string
 }
@@ -275,6 +276,7 @@ func (g *Gate) sheet(p access.Principal, name string, t config.Target) *TargetSh
 		TTL: g.conf().TargetTTL(name), UIURL: g.UIURL}
 	if until, live := g.liveFor(p, name); live {
 		s.Active, s.Until = true, until
+		s.ReadOnly = g.vault.Level(p.OID) == LevelRO
 	} else {
 		s.Closed = g.closedFor(p, name)
 	}
@@ -651,6 +653,13 @@ func (s *TargetSheet) Markdown() string {
 	pf("\n## Your access now\n\n")
 	if s.Active {
 		pf("Active until %s.", s.Until.UTC().Format(time.RFC3339))
+		if s.ReadOnly {
+			where := "the agent-gate UI"
+			if s.UIURL != "" {
+				where += " (" + s.UIURL + ")"
+			}
+			pf(" Read-only: your human unlocked for reading only, so reads work and a write can be submitted, but it cannot be approved – and a put_file step cannot even be submitted – until they unlock for writing (UNLOCK – READ + WRITE) in %s. Tell them so when you submit; never ask for the OTP.", where)
+		}
 	} else if s.Closed {
 		where := "the agent-gate UI"
 		if s.UIURL != "" {
