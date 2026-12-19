@@ -119,13 +119,18 @@ func (g *Gate) SetTargetOpen(ctx context.Context, p access.Principal, target str
 	if ok, _, _ := g.vault.Status(p.OID); !ok {
 		return errf(CodeLocked, "your access is not active – unlock it first")
 	}
+	was := g.sel.open(p.OID, target)
 	g.sel.set(p.OID, target, open)
-	if !open {
+	if !open && was {
 		// what was derived for the closed target goes at once: the write
-		// keys of p's running requests on it (0007 §3.3) and the minted
-		// tokens (minted again by whoever still uses them)
+		// keys of p's running requests on it (0007 §3.3) and the tokens
+		// minted for it (minted again by whoever still uses the target).
+		// Only this target's tokens, and only when it was open: closing
+		// needs no gesture, so it must not empty the cache for everybody.
 		g.wipeHolders(func(h *reqHolder) bool { return h.oid == p.OID && h.serves(target) })
-		g.mint.Wipe()
+		for _, k := range g.mintedKeys(target) {
+			g.mint.WipeKey(k)
+		}
 	}
 	e := audit.Event{Type: audit.TypeLock, Target: target, Message: "target closed"}
 	if open {

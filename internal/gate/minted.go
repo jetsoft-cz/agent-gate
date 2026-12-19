@@ -24,8 +24,13 @@ package gate
 // into that request's own cache instead, which is wiped with the request;
 // their tokens never reach the process-wide cache. The cache
 // generation is taken before the key is read from the vault, so a mint for a
-// key read before a wipe is refused (mint.ErrWiped → locked), and a mint in
-// flight during a wipe never repopulates the cache.
+// key read before a wipe is refused (mint.ErrWiped), and a mint in flight
+// during a wipe never repopulates the cache. A refused call reads its key
+// again and mints again (mintTries): the vault refuses the key if the
+// caller's own access ended, so a colleague's lock does not look like the
+// caller being locked. Closing a target wipes only that target's tokens, and
+// a Downgrade or a close that changes nothing wipes nothing – neither needs a
+// gesture, so neither may empty the cache for everybody.
 
 import (
 	"context"
@@ -167,19 +172,24 @@ func (l *lease) httpCredential(ctx context.Context, a *config.Access, side strin
 		// serves (0007 D3): its write token never reaches the gate's cache
 		cache = l.jit.mintCache(m.Key())
 	}
-	gen := cache.Generation() // before the key is read: a wipe in between refuses the mint
-	key, err := l.secret(ctx, vault.KindKey, a.Credential)
-	if err != nil {
-		return nil, "", "", err
-	}
-	defer vault.Wipe(key)
-	if a.Auth == config.AuthEntra {
-		if err := l.checkCertificate(ctx, m.Key(), side, a.Credential, key); err != nil {
+	var res mint.Result
+	for try := 1; ; try++ {
+		var err error
+		var minting bool // false: the error is the vault's or the certificate check's
+		if res, minting, err = l.mintOnce(ctx, cache, m, a, side); err == nil {
+			break
+		}
+		if !minting {
 			return nil, "", "", err
 		}
-	}
-	res, err := cache.GetAt(ctx, gen, m, key)
-	if err != nil {
+		// The gate's cache is wiped whenever anybody's reach shrinks
+		// (a colleague's lock or expiry): that is not this person being
+		// locked. Read the key again – the vault refuses it if this person's
+		// access really ended – and mint again. A request's own cache is
+		// wiped only with the request: no retry.
+		if errors.Is(err, mint.ErrWiped) && cache == l.g.mint && try < mintTries {
+			continue
+		}
 		return nil, "", "", l.mintError(ctx, side, err)
 	}
 	if res.Minted {
@@ -187,6 +197,30 @@ func (l *lease) httpCredential(ctx context.Context, a *config.Access, side strin
 			Message: fmt.Sprintf("new %s token for %s, expires %s", side, a.Auth, res.Expires.UTC().Format(time.RFC3339))})
 	}
 	return res.Value, config.AuthBearer, m.Key(), nil
+}
+
+// mintTries bounds how often one call reads the key and mints again after the
+// gate's cache was wiped under it.
+const mintTries = 3
+
+// mintOnce reads the key of access a and returns a token from cache, minting
+// one if needed. The cache generation is taken before the key is read, so a
+// wipe in between refuses the mint (mint.ErrWiped). minting reports that the
+// error, if any, is the cache's (for mintError); otherwise it is final as is.
+func (l *lease) mintOnce(ctx context.Context, cache *mint.Cache, m mint.Minter, a *config.Access, side string) (res mint.Result, minting bool, err error) {
+	gen := cache.Generation()
+	key, err := l.secret(ctx, vault.KindKey, a.Credential)
+	if err != nil {
+		return mint.Result{}, false, err
+	}
+	defer vault.Wipe(key)
+	if a.Auth == config.AuthEntra {
+		if err := l.checkCertificate(ctx, m.Key(), side, a.Credential, key); err != nil {
+			return mint.Result{}, false, err
+		}
+	}
+	res, err = cache.GetAt(ctx, gen, m, key)
+	return res, true, err
 }
 
 // checkCertificate audits a warning, once per process, minter and

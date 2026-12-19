@@ -341,8 +341,26 @@ func TestScopedOnShrink(t *testing.T) {
 	if err := v.Downgrade(bob, needOf("ssh:ro-a", "a", time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if e := take(); !slices.Equal(e, []ev{{bob, true}}) {
+	// bob is read-only with this very need set: nothing shrank, so nobody
+	// can make the gate wipe for everybody by repeating it
+	if e := take(); len(e) != 0 {
+		t.Fatalf("downgrade that narrows nothing: %v", e)
+	}
+	if _, err := v.Activate(ctx, alice, otp, 2*time.Hour, LevelRW, rw); err != nil {
+		t.Fatal(err)
+	}
+	take()
+	if err := v.Downgrade(alice, needOf("ssh:ro-a", "a", time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if e := take(); !slices.Equal(e, []ev{{alice, true}}) {
 		t.Fatalf("downgrade: %v", e)
+	}
+	if err := v.Downgrade(alice, needOf("ssh:ro-a", "a", time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if e := take(); len(e) != 0 {
+		t.Fatalf("second downgrade: %v", e)
 	}
 	v.Drop(func(oid, name, target string) bool { return oid == bob })
 	if e := take(); !slices.Equal(e, []ev{{bob, false}}) {

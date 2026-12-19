@@ -686,3 +686,82 @@ func TestMintedSharedKeyWriteTokenGoes(t *testing.T) {
 		t.Fatal("the write token outlived its person's Lock")
 	}
 }
+
+// What needs no gesture must not empty the token cache for everybody (0007
+// review, round two): a Downgrade that narrows nothing and closing a closed
+// target wipe nothing, and closing a target wipes only that target's tokens.
+func TestMintedNoOpNarrowingWipesNothing(t *testing.T) {
+	e := gatetest.NewMinted(t, nil)
+	ctx := context.Background()
+	e.Activate(t, mAlice)
+	if _, err := e.Gate.ActivateLevel(ctx, mBob, gatetest.OTP, 0, gate.OpenAll, gate.LevelRO); err != nil {
+		t.Fatal(err)
+	}
+	mustRO(t, e, mAlice, "arm", "/x")
+	mustRO(t, e, mAlice, "gh", "/r")
+	mints := func() [2]int { return [2]int{e.Entra.Mints(), e.GitHub.Mints()} }
+	if got := mints(); got != [2]int{1, 1} {
+		t.Fatalf("mints before: %v", got)
+	}
+	for range 3 { // bob is read-only already
+		if err := e.Gate.Downgrade(ctx, mBob); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustRO(t, e, mAlice, "arm", "/x")
+	mustRO(t, e, mAlice, "gh", "/r")
+	if got := mints(); got != [2]int{1, 1} {
+		t.Fatalf("a downgrade that narrows nothing wiped the cache: mints %v", got)
+	}
+	// closing an open target: that target's tokens only
+	if err := e.Gate.SetTargetOpen(ctx, mBob, "arm", false); err != nil {
+		t.Fatal(err)
+	}
+	mustRO(t, e, mAlice, "gh", "/r")
+	mustRO(t, e, mAlice, "arm", "/x")
+	if got := mints(); got != [2]int{2, 1} {
+		t.Fatalf("after closing arm: mints %v, want arm minted again and gh kept", got)
+	}
+	// closing it again changes nothing
+	for range 3 {
+		if err := e.Gate.SetTargetOpen(ctx, mBob, "arm", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustRO(t, e, mAlice, "arm", "/x")
+	if got := mints(); got != [2]int{2, 1} {
+		t.Fatalf("closing a closed target wiped tokens: mints %v", got)
+	}
+}
+
+// A colleague's lock during a mint does not look like the caller being
+// locked: the call reads its key again and mints again.
+func TestMintedColleagueLockDuringMint(t *testing.T) {
+	e := gatetest.NewMinted(t, nil)
+	ctx := context.Background()
+	e.Activate(t, mAlice)
+	if _, err := e.Gate.ActivateLevel(ctx, mBob, gatetest.OTP, 0, gate.OpenAll, gate.LevelRO); err != nil {
+		t.Fatal(err)
+	}
+	e.Entra.Hold()
+	done := make(chan error, 1)
+	go func() {
+		_, err := ro(t, e, mAlice, "arm", "/x")
+		done <- err
+	}()
+	<-e.Entra.Started()
+	if err := e.Gate.Lock(ctx, mBob); err != nil {
+		t.Fatal(err)
+	}
+	e.Entra.Release()
+	if err := <-done; err != nil {
+		t.Fatalf("alice's call across bob's lock: %v", err)
+	}
+	issued, hits := e.Entra.Issued(), e.Target.Hits()
+	if len(issued) != 2 || len(hits) != 1 || hits[0].Auth != "Bearer "+issued[1] {
+		t.Fatalf("issued %d, hits %+v: want the call served with a token minted after the wipe", len(issued), hits)
+	}
+	if got := e.Gate.Mask(issued[0]); got != issued[0] {
+		t.Fatal("the token minted across the wipe is cached")
+	}
+}

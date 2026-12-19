@@ -557,8 +557,18 @@ func (v *Vault) Downgrade(oid string, need Need) error {
 	if !ok {
 		return ErrLocked
 	}
+	pairs := func(n Need) (c int) {
+		for _, targets := range n {
+			c += len(targets)
+		}
+		return c
+	}
+	// a Downgrade that narrows nothing (already read-only, the same need
+	// set) is no shrink: it must not make the gate wipe what others use
+	shrank, before := a.level == LevelRW, pairs(a.need)
 	a.level = LevelRO
 	a.need = a.need.intersect(need)
+	shrank = shrank || pairs(a.need) != before
 	has := map[string]bool{}
 	for name := range a.has {
 		if a.need.Wants(name) {
@@ -567,7 +577,9 @@ func (v *Vault) Downgrade(oid string, need Need) error {
 	}
 	a.has = has
 	v.activations[oid] = a
-	v.shrinkLocked(oid, true)
+	if shrank {
+		v.shrinkLocked(oid, true)
+	}
 	v.collectLocked(nil)
 	v.scheduleLocked()
 	return nil

@@ -139,8 +139,12 @@ Where the brief left room, the stricter option was taken:
   contents:read and contents:write) stays loaded while anybody still reads with it, so a write-scoped token minted
   from it would survive the reach it was minted for: the whole cache is therefore also wiped whenever what any person
   may use shrinks – an activation ends (expiry, Lock, Lock all), goes back to read-only, is replaced by a new unlock or
-  narrowed by a policy change, one of its (credential, target) pairs runs out of time, a target is closed, a policy is
-  applied. The cache is not tracked per person; the cost is more re-minting. A request-scoped key, and the `rw` side
+  narrowed by a policy change, one of its (credential, target) pairs runs out of time, a policy is applied. Closing a
+  target wipes the tokens of that target only. What changes nothing wipes nothing: "Back to read-only" by a person
+  already read-only with the same need set, and closing a closed target – neither needs a gesture, so neither may
+  empty the cache for everybody. A call whose mint was discarded by such a wipe reads its key again and mints again
+  (three attempts): the vault refuses the key if the caller's own access ended, so a colleague's lock is not reported
+  to the caller as `locked`. The cache is not tracked per person; the cost is more re-minting. A request-scoped key, and the `rw` side
   of every passkey target, mints a token that is never put into the process-wide cache; key and token are wiped with
   the request.
 - **D6 – The policy seal key** is dropped when the last activation ends (`OnEnd`), no longer on every wipe: a partial
@@ -205,7 +209,7 @@ request's leases (`lease.jit`), masked (`secretNeedles`, `ownSecretIn`), minted 
 person (`RemoveVaultPerson`, `RemovePersonPasskeys`) and `OnShrink` with `writeEnds` (`reachShrunk`: the activation's
 expiry). `ApprovalNeedsOTP` tells the UI when the approval also needs the Passbolt OTP. `ReadOnlyNote` is added to the
 `next` text of `rw_request` / `rw_status`. The seal key is dropped in `OnEnd`; the mint cache is emptied when a `key:`
-name is wiped, on every `OnShrink`, on closing a target and when a policy is applied (D5). `dropStalePairs` (from
+name is wiped, on every `OnShrink` and when a policy is applied; closing a target wipes that target's tokens (D5). `dropStalePairs` (from
 `definitionsChangedLocked`) drops the pairs a changed target no longer loads with an activation.
 
 **UI**. *UNLOCK – READ ONLY* / *UNLOCK – READ + WRITE* (`data-level`, hidden `level`, set before the begin), the
@@ -222,8 +226,9 @@ an OTP field only where `ApprovalNeedsOTP`. The Secrets page has an *Opened* col
   refused in that state anyway; the person restores or reseals and unlocks again.
 - On the approval form the OTP is typed **before** the passkey gesture (one form, one post); at unlock the passkey comes
   first. The OTP is still checked only by Passbolt, under the same limits.
-- D5 has a visible cost: tokens are minted again after any lock, downgrade, re-unlock, pair end, target close or policy
-  change of anybody.
+- D5 has a visible cost: tokens are minted again after any lock, downgrade, re-unlock, pair end or policy change of
+  anybody, and a target's tokens after anybody closes it. A person who opens and closes a target in a loop still
+  forces re-mints for that target (each one is in the audit log); calls retry, so they slow down rather than fail.
 - The level of a form post without `level` is read-only, not an error.
 
 **Tests**. `internal/vault/scoped_test.go` (need sets, per person, union and wipe, per-credential lifetime, timer,
