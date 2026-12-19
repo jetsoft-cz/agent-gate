@@ -238,6 +238,7 @@ func New(cfg *config.Config, v *vault.Vault, d *access.Decider) *Gate {
 	g.pk.dir = cfg.Server.StateDir
 	g.minters, _ = buildMinters(cfg, nil) // cfg is validated; a failing access has no minter (target_error)
 	v.OnWipe(g.mintWiped)
+	v.OnShrink(g.reachShrunk)
 	g.hub = g.newHub(cfg)
 	g.hub.SetRunners(cfg.Runners)
 	// the last activation ended: no open can be signed, every stream closes,
@@ -1013,6 +1014,8 @@ func (g *Gate) activated(ctx context.Context, p access.Principal, opening Openin
 		switch {
 		case opening == OpenNone:
 			g.sel.reset(p.OID, true)
+			// every target closed: so are the running requests' write keys
+			g.wipeHolders(func(h *reqHolder) bool { return h.oid == p.OID })
 			e.Message += ", every target closed"
 		case opening == OpenKeep && wasActive:
 			// the person's choice of open targets stays

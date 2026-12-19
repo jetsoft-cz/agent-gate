@@ -917,6 +917,7 @@ func (g *Gate) RemoveVaultPerson(ctx context.Context, p access.Principal, oid st
 		return 0, ge
 	}
 	g.vault.Lock(oid)
+	g.wipeHolders(func(h *reqHolder) bool { return h.oid == oid }) // also with no activation left (0007 §3.3)
 	g.record(ctx, p, audit.Event{Type: audit.TypeVault, Code: "removed", Message: fmt.Sprintf(
 		"%d passkey(s) of %s removed from the secret store by an administrator, with passkey %q (%s)%s; their activation ended",
 		n, g.personLabel(oid), use.Label, shortID(use.CredentialID), recoveryNote(recoveryAtHand))})

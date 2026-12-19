@@ -550,13 +550,11 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 	// approval is recorded and note their revisions for executeAt
 	g.defMu.RLock()
 	unlock := sync.OnceFunc(g.defMu.RUnlock)
-	defer unlock()
+	defer func() { unlock() }() // unlock is replaced when the lock is taken again below
 	revs := g.revisionsLocked(r.Targets())
-	if err := g.MayApprove(p, r); err != nil {
+	// everything that can refuse without a key, before any key is loaded
+	if err := g.approvable(p, r, hash); err != nil {
 		return nil, r.Target, err
-	}
-	if r.State != approval.Pending {
-		return nil, r.Target, errf(CodeNotPending, "request %s is no longer pending", Clip(id))
 	}
 	// the targets' approval_passkey as in effect now (defMu is held)
 	withPasskey := g.passkeyAtApproval(r) || (proof != nil && len(proof.Response) > 0)
@@ -565,9 +563,28 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 	// request only (0007 §3.3): loaded after every other check, wiped on
 	// every way out below that does not hand them to the execution.
 	var h *reqHolder
+	keep := false
+	defer func() {
+		if h != nil && !keep {
+			h.wipe()
+		}
+	}()
 	from := ""
 	if jit := g.jitNeeds(p, r); len(jit) > 0 {
-		if h, from, use, err = g.approveJIT(ctx, p, r, proof, jit); err != nil {
+		// The gesture and the loading (with Passbolt: a login, a list and a
+		// fetch over the network) run without defMu, so that unlocks and
+		// policy changes do not wait for them. Afterwards everything is
+		// checked again under the lock; if anything changed meanwhile –
+		// a definition, the rights, the request, what the approval would
+		// load – what was loaded is wiped and the approval refused.
+		unlock()
+		h, from, use, err = g.approveJIT(ctx, p, r, proof, jit)
+		g.defMu.RLock()
+		unlock = sync.OnceFunc(g.defMu.RUnlock)
+		if err != nil {
+			return nil, r.Target, err
+		}
+		if err := g.stillApprovable(p, id, hash, revs, jit); err != nil {
 			return nil, r.Target, err
 		}
 	} else if withPasskey {
@@ -575,13 +592,17 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 			return nil, r.Target, err
 		}
 	}
-	keep := false
-	defer func() {
-		if h != nil && !keep {
-			h.wipe()
-		}
-	}()
-	if h != nil {
+	if h == nil && g.lv != nil && slices.ContainsFunc(r.Targets(), func(name string) bool {
+		t, ok := g.conf().Targets[name]
+		return ok && jitWrite(t)
+	}) {
+		// a passkey target whose write key the activation already serves
+		// (its ro side shares it – 0007 D3): the request still gets its own
+		// holder, so that a token minted for the rw side goes into the
+		// request's cache and is wiped with it, never into the gate's
+		h = newHolder(p, r, r.ID)
+	}
+	if from != "" {
 		// the secret-in-request check for a key that was not loaded when the
 		// page was viewed (MayApprove could not compare it)
 		for _, t := range r.Targets() {
@@ -609,6 +630,7 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 		h.request = r.ID
 		g.addHolder(h) // before the execution starts: a lock from now on wipes it
 		keep = true
+		g.armHolder(h, p)
 	}
 	unlock()
 	e := audit.Event{Type: audit.TypeRWDecision, Target: r.Target, Request: r.ID, Code: "approved"}
@@ -617,7 +639,7 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 	} else {
 		e.Message = "with a click, without a passkey (not required by the target)"
 	}
-	if h != nil {
+	if from != "" {
 		e.Message += "; the write key was loaded for this request only, " + from
 	}
 	g.record(ctx, p, e)
@@ -631,6 +653,71 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 		g.executeAt(WithCaller(context.Background(), Caller{Session: r.Session}), p, r, revs, h)
 	}()
 	return ch, r.Target, nil
+}
+
+// armHolder makes h end with p's access to the first of its request's
+// targets to end – also when nobody ends the activation (a target's TTL
+// shorter than the activation's): h is wiped then (scope.go, expireAt). Call
+// it after addHolder.
+func (g *Gate) armHolder(h *reqHolder, p access.Principal) {
+	var until time.Time
+	for _, t := range h.targets {
+		u, live := g.vault.Until(p.OID, g.conf().TargetTTL(t))
+		if !live {
+			u = g.now()
+		}
+		if until.IsZero() || u.Before(until) {
+			until = u
+		}
+	}
+	if until.IsZero() || g.vault.Level(p.OID) != LevelRW {
+		// a lock or Back to read-only between the approval's checks and
+		// addHolder found no holder to wipe: it ends here instead
+		until = g.now()
+	}
+	h.expireAt(until, g.now)
+}
+
+// approvable is everything that can refuse approving r as p without a key
+// (0007 §3.3: nothing is loaded for an approval that is refused anyway):
+// MayApprove, the request's state and the hash of what p saw. Hold defMu
+// for reading.
+func (g *Gate) approvable(p access.Principal, r *approval.Request, hash string) error {
+	if err := g.MayApprove(p, r); err != nil {
+		return err
+	}
+	if r.State != approval.Pending {
+		return errf(CodeNotPending, "request %s is no longer pending", Clip(r.ID))
+	}
+	if hash != r.Hash {
+		return errHashMismatch
+	}
+	return nil
+}
+
+// stillApprovable checks again, with defMu re-taken after the write keys
+// were loaded outside it, that the approval is the one that was checked:
+// the policy is usable, the targets' definitions are those of revs, the
+// request (fetched again) is approvable by p with hash, and the approval
+// would load the same keys. Hold defMu for reading.
+func (g *Gate) stillApprovable(p access.Principal, id, hash string, revs map[string]uint64, jit []jitKey) error {
+	if err := g.policyRefusal(); err != nil {
+		return err
+	}
+	if err := g.sameRevisionsLocked(revs); err != nil {
+		return errf(CodeConflict, "a target of the request was changed while it was being approved – review it again")
+	}
+	r, _, err := g.ownRequest(p, id)
+	if err != nil {
+		return err
+	}
+	if err := g.approvable(p, r, hash); err != nil {
+		return err
+	}
+	if !slices.Equal(g.jitNeeds(p, r), jit) {
+		return errf(CodeConflict, "the access changed while the request was being approved – review it again")
+	}
+	return nil
 }
 
 // approveJIT verifies the approval gesture of r and loads with it the write
@@ -696,7 +783,7 @@ func (g *Gate) approveJIT(ctx context.Context, p access.Principal, r *approval.R
 	vault.DropAccountKey(recs)
 	g.lv.opened(broken, opened, nil, g.now())
 	g.auditBroken(ctx, p, broken)
-	h = &reqHolder{oid: p.OID, request: r.ID, secrets: map[string][]byte{}, meta: map[string]vault.Meta{}, target: map[string]string{}}
+	h = newHolder(p, r, r.ID)
 	for _, k := range jit {
 		rec, ok := recs[k.name]
 		if !ok || len(rec.Value) == 0 {

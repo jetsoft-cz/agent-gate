@@ -46,6 +46,9 @@ type Server struct {
 	// of those sent one by one (GET /secrets/resource/<id>.json).
 	secretsSent int
 	secretNames []string
+	// beforeSecret, if set, runs before a secret is sent one by one (tests
+	// hold the fetch there, SetBeforeSecret).
+	beforeSecret func()
 }
 
 // New starts a fake Passbolt server with a fresh account key.
@@ -225,6 +228,12 @@ func (s *Server) listing(folder string, withSecrets bool) []map[string]any {
 // encrypted to the account's key.
 func (s *Server) secret(w http.ResponseWriter, path, id string) {
 	s.mu.Lock()
+	hook := s.beforeSecret
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	s.mu.Lock()
 	var found *Resource
 	for i := range s.resources {
 		if resourceID(i) == id {
@@ -243,6 +252,14 @@ func (s *Server) secret(w http.ResponseWriter, path, id string) {
 	msg, _ := enc.Encrypt([]byte(found.Secret))
 	armored, _ := msg.Armor()
 	s.answer(w, http.StatusOK, path, "", map[string]any{"resource_id": id, "data": armored})
+}
+
+// SetBeforeSecret makes f run before each secret sent one by one (nil: none),
+// outside the server's lock: a test can hold a fetch in flight there.
+func (s *Server) SetBeforeSecret(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.beforeSecret = f
 }
 
 // SecretsSent returns how many encrypted secrets the server has sent (in

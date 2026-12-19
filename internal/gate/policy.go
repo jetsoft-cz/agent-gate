@@ -301,6 +301,10 @@ func (g *Gate) applyLocked(a *access.Assignments) *config.Config {
 	}
 	g.installConfig(cfg)
 	g.access.Store().Replace(a)
+	// rights may have gone with the change (a person's rw on a target):
+	// tokens minted under the old policy go, whoever still may is served a
+	// new one
+	g.mint.Wipe()
 	return cfg
 }
 
@@ -593,6 +597,7 @@ func (g *Gate) definitionsChangedLocked(ctx context.Context, p access.Principal,
 		g.rejectPendingOn(ctx, p, name)
 		g.bumpRevisionLocked(name)
 	}
+	g.dropStalePairs(changed, next)
 	return changed
 }
 

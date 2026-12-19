@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jetsoft-cz/agent-gate/internal/access"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
@@ -78,6 +79,39 @@ func (g *Gate) needSet(p access.Principal, level Level) vault.Need {
 		}
 	}
 	return need
+}
+
+// dropStalePairs narrows every live activation after the definitions of the
+// changed targets were replaced by next's: a (credential, target) pair that
+// the target in next no longer loads with an activation – the target is
+// gone, its credential renamed, or its write key is now loaded by the
+// approval (approval_passkey = "required" without put_file, 0007 §3.3) – is
+// dropped, and a name nobody needs any more is wiped at once. A policy change
+// never adds anything (the person unlocks again for that).
+func (g *Gate) dropStalePairs(changed []string, next *config.Config) {
+	if len(changed) == 0 {
+		return
+	}
+	allowed := map[string][]string{} // target → names an activation may hold for it
+	for _, name := range changed {
+		t, ok := next.Targets[name]
+		if !ok {
+			allowed[name] = nil
+			continue
+		}
+		var names []string
+		if t.RO != nil && t.RO.Credential != "" {
+			names = append(names, fullName(credentialName(t, t.RO)))
+		}
+		if t.RW != nil && t.RW.Credential != "" && (!jitWrite(t) || g.lv == nil) {
+			names = append(names, fullName(credentialName(t, t.RW)))
+		}
+		allowed[name] = names
+	}
+	g.vault.Drop(func(_, name, target string) bool {
+		names, ok := allowed[target]
+		return ok && !slices.Contains(names, name)
+	})
 }
 
 // ErrReadOnly marks the refusal of a write because the person's access
@@ -153,15 +187,57 @@ func (g *Gate) Downgrade(ctx context.Context, p access.Principal) error {
 type reqHolder struct {
 	oid     string
 	request string
+	targets []string // the request's targets (closing one of them wipes the holder)
 
 	mu      sync.Mutex
 	secrets map[string][]byte     // "kind:name" → value
 	meta    map[string]vault.Meta // "kind:name" → metadata of the record
 	target  map[string]string     // "kind:name" → the target it was loaded for
-	mint    *mint.Cache           // tokens minted from a key here (nil until the first)
+	mint    *mint.Cache           // tokens minted here (nil until the first)
 	minted  []string              // minter keys used with mint (for masking)
 	wiped   bool
+	// until is when the person's access to the first of the request's
+	// targets ends (zero: not set); past it the holder is wiped – by timer,
+	// and on the next use with the gate's clock (now).
+	until time.Time
+	now   func() time.Time
+	timer *time.Timer
 }
+
+// newHolder is an empty holder for request r of p.
+func newHolder(p access.Principal, r interface{ Targets() []string }, request string) *reqHolder {
+	return &reqHolder{oid: p.OID, request: request, targets: slices.Clone(r.Targets()),
+		secrets: map[string][]byte{}, meta: map[string]vault.Meta{}, target: map[string]string{}}
+}
+
+// expireAt makes the holder end at until (the end of the person's access to
+// the request's targets): a timer wipes it then, and every use after it
+// (by now) finds it wiped.
+func (h *reqHolder) expireAt(until time.Time, now func() time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.until, h.now = until, now
+	if h.wiped {
+		return
+	}
+	d := until.Sub(now())
+	if d <= 0 {
+		d = 0
+	}
+	h.timer = time.AfterFunc(d, h.wipe)
+}
+
+// expiredLocked wipes the holder if its time is over; it reports whether
+// the holder is wiped. Hold h.mu.
+func (h *reqHolder) expiredLocked() bool {
+	if !h.wiped && h.now != nil && !h.until.IsZero() && !h.now().Before(h.until) {
+		h.wipeLocked()
+	}
+	return h.wiped
+}
+
+// serves reports whether the holder belongs to a request on target.
+func (h *reqHolder) serves(target string) bool { return slices.Contains(h.targets, target) }
 
 // get returns a copy of name's value for target; ok is false if the holder
 // does not have it for that target, and err ErrLocked once it was wiped.
@@ -174,7 +250,7 @@ func (h *reqHolder) get(target, name string) (val []byte, meta vault.Meta, ok bo
 	if h.target[name] != target {
 		return nil, vault.Meta{}, false, nil
 	}
-	if h.wiped {
+	if h.expiredLocked() {
 		return nil, vault.Meta{}, true, vault.ErrLocked
 	}
 	return append([]byte(nil), h.secrets[name]...), h.meta[name], true, nil
@@ -198,11 +274,13 @@ func (h *reqHolder) mintCache(minterKey string) *mint.Cache {
 	if !slices.Contains(h.minted, minterKey) {
 		h.minted = append(h.minted, minterKey)
 	}
+	if h.expiredLocked() {
+		c := mint.NewCache(mint.CacheOptions{})
+		c.Close() // every mint answers mint.ErrWiped
+		return c
+	}
 	if h.mint == nil {
 		h.mint = mint.NewCache(mint.CacheOptions{})
-		if h.wiped {
-			h.mint.Close()
-		}
 	}
 	return h.mint
 }
@@ -211,7 +289,7 @@ func (h *reqHolder) mintCache(minterKey string) *mint.Cache {
 func (h *reqHolder) values() [][]byte {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.wiped {
+	if h.expiredLocked() {
 		return nil
 	}
 	var out [][]byte
@@ -227,17 +305,30 @@ func (h *reqHolder) values() [][]byte {
 	return out
 }
 
-// wipe zeroes everything the holder has; further gets answer ErrLocked.
+// wipe zeroes everything the holder has; further gets answer ErrLocked. It
+// may run under the vault's lock (vault.OnShrink), so it does not wait for
+// the mints in flight: their tokens are refused by the wipe (mint.ErrWiped),
+// and the cache is closed in the background; a later mintCache gets a closed
+// one.
 func (h *reqHolder) wipe() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.wipeLocked()
+}
+
+func (h *reqHolder) wipeLocked() {
 	h.wiped = true
 	for k, s := range h.secrets {
 		vault.Wipe(s)
 		delete(h.secrets, k)
 	}
-	if h.mint != nil {
-		h.mint.Close()
+	if h.timer != nil {
+		h.timer.Stop()
+	}
+	if c := h.mint; c != nil {
+		h.mint = nil
+		c.Wipe()
+		go c.Close()
 	}
 }
 

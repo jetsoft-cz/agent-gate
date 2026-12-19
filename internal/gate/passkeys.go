@@ -618,6 +618,7 @@ func (g *Gate) RemovePersonPasskeys(ctx context.Context, p access.Principal, oid
 	if len(removed) > 0 {
 		g.vaultForget(ctx, p, oid, nil)
 		g.vault.Lock(oid)
+		g.wipeHolders(func(h *reqHolder) bool { return h.oid == oid }) // also with no activation left (0007 §3.3)
 		var parts []string
 		for _, c := range removed {
 			parts = append(parts, fmt.Sprintf("%q (%s)", c.Label, shortID(c.IDString())))

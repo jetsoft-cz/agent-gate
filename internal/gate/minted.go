@@ -14,9 +14,15 @@ package gate
 // Tokens live only in one process-wide mint.Cache. It is wiped whenever the
 // vault wipes or replaces a key: record (vault.OnWipe: nobody needs it any
 // more – an expiry, a Lock, LockAll, a narrower unlock –, or a reload on
-// activation). A write key that an approval gesture loaded for one request
-// (0007 §3.3) mints into that request's own cache instead, which is wiped
-// with the request; its tokens never reach the process-wide cache. The cache
+// activation), and whenever what any person may use shrinks, even where the
+// key: record stays loaded for somebody else (vault.OnShrink: an activation
+// ends, is narrowed by Downgrade or a policy change, or replaced, or one of
+// its (credential, target) pairs runs out of time) – so a write-scoped token
+// minted from a key the ro side shares does not outlive the read + write
+// reach it was minted for. A write key that an approval gesture loaded for
+// one request (0007 §3.3), and the rw side of every passkey target, mint
+// into that request's own cache instead, which is wiped with the request;
+// their tokens never reach the process-wide cache. The cache
 // generation is taken before the key is read from the vault, so a mint for a
 // key read before a wipe is refused (mint.ErrWiped → locked), and a mint in
 // flight during a wipe never repopulates the cache.
@@ -107,6 +113,23 @@ func (g *Gate) mintWiped(names []string) {
 	g.mintMu.Unlock()
 }
 
+// reachShrunk runs under the vault's lock whenever what a person may use
+// shrank (vault.OnShrink: an activation ended by expiry, Lock or LockAll, was
+// narrowed by Downgrade or a policy change, replaced, or one of its
+// (credential, target) pairs ran out of time). A key: record shared by the
+// ro and the rw side of a target (a GitHub App with contents:read and
+// contents:write) stays loaded while anybody still reads with it, so
+// mintWiped alone would keep a write-scoped token cached for a person who
+// can no longer write: the whole cache goes here too (0007 D5 – tokens are
+// minted again). Where the person's read + write reach ended, the write keys
+// of their running requests go with it (0007 §3.3).
+func (g *Gate) reachShrunk(oid string, writeEnds bool) {
+	g.mint.Wipe()
+	if writeEnds {
+		g.wipeHolders(func(h *reqHolder) bool { return h.oid == oid })
+	}
+}
+
 // minted returns the minter keys of target's minted accesses.
 func (g *Gate) mintedKeys(target string) []string {
 	var keys []string
@@ -138,8 +161,11 @@ func (l *lease) httpCredential(ctx context.Context, a *config.Access, side strin
 		return nil, "", "", errNoCredential()
 	}
 	cache := l.g.mint
-	if l.jit.has(l.name, fullName(vault.KindKey, a.Credential)) {
-		cache = l.jit.mintCache(m.Key()) // the request's own: wiped with it
+	if l.jit != nil && (l.jit.has(l.name, fullName(vault.KindKey, a.Credential)) || (side == sideRW && jitWrite(l.target))) {
+		// the request's own: wiped with it – for a key the approval loaded,
+		// and for the rw side of a passkey target whose key the activation
+		// serves (0007 D3): its write token never reaches the gate's cache
+		cache = l.jit.mintCache(m.Key())
 	}
 	gen := cache.Generation() // before the key is read: a wipe in between refuses the mint
 	key, err := l.secret(ctx, vault.KindKey, a.Credential)

@@ -120,6 +120,13 @@ func (g *Gate) SetTargetOpen(ctx context.Context, p access.Principal, target str
 		return errf(CodeLocked, "your access is not active – unlock it first")
 	}
 	g.sel.set(p.OID, target, open)
+	if !open {
+		// what was derived for the closed target goes at once: the write
+		// keys of p's running requests on it (0007 §3.3) and the minted
+		// tokens (minted again by whoever still uses them)
+		g.wipeHolders(func(h *reqHolder) bool { return h.oid == p.OID && h.serves(target) })
+		g.mint.Wipe()
+	}
 	e := audit.Event{Type: audit.TypeLock, Target: target, Message: "target closed"}
 	if open {
 		e.Type, e.Message = audit.TypeActivate, "target opened"

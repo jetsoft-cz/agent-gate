@@ -252,12 +252,17 @@ func TestPasskeyApprovalBypasses(t *testing.T) {
 	e.mustRefuse(t, "reuse after a failure", alice, r1,
 		&PasskeyProof{Pending: pend, Response: a.Assert(t, opts, []byte(alice.OID), passkeytest.Tweak{}), PRF: a.PRF(t, opts)}, CodePasskeyFailed)
 
-	// reuse after a successful verification: the passkey verified, but the
-	// approval failed later (the hash the person saw differs); the request
-	// stays pending and the ceremony is spent
+	// a stale hash (the person saw something else) is refused before the
+	// gesture is looked at (0007 §3.3: nothing is loaded for a refusal)
 	p = e.proof(t, alice, r1.ID, a)
 	if _, err := e.g.ApproveWithPasskey(context.Background(), alice, r1.ID, strings.Repeat("f", 64), p); code(err) != CodeBadRequest {
 		t.Fatalf("stale hash: %v", err)
+	}
+	// reuse after a successful verification: the passkey verified, but the
+	// approval did not go through; the request stays pending and the
+	// ceremony is spent
+	if _, err := e.g.verifyPasskey(context.Background(), alice, r1, p); err != nil {
+		t.Fatalf("verification: %v", err)
 	}
 	e.mustRefuse(t, "reuse after a successful verification", alice, r1, p, CodePasskeyFailed)
 

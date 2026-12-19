@@ -290,12 +290,17 @@ func TestMintedWipe(t *testing.T) {
 	mustRO(t, e, mAlice, "arm", "/x")
 	mints(3, "after a reload")
 
-	// one of two locks: nothing is wiped
+	// one of two locks: the key stays loaded for the other, but the tokens
+	// go (0007 D5: a token minted from a key shared by ro and rw must not
+	// outlive the reach it was minted for – the cache is not tracked per
+	// person, it is wiped whole)
 	if err := e.Gate.Lock(ctx, mCarol); err != nil {
 		t.Fatal(err)
 	}
 	mustRO(t, e, mAlice, "arm", "/x")
-	mints(3, "after Lock of one of two")
+	mints(4, "after Lock of one of two")
+	mustRO(t, e, mAlice, "arm", "/x")
+	mints(4, "cached again")
 
 	// LockAll
 	admin := access.Principal{OID: "oid-admin", Name: "Admin", Roles: []string{access.RoleAdmin}}
@@ -307,7 +312,7 @@ func TestMintedWipe(t *testing.T) {
 	}
 	e.Activate(t, mAlice)
 	mustRO(t, e, mAlice, "arm", "/x")
-	mints(4, "after LockAll")
+	mints(5, "after LockAll")
 
 	// expiry of the last activation
 	e.Clock.Add(2 * time.Hour)
@@ -316,7 +321,7 @@ func TestMintedWipe(t *testing.T) {
 	}
 	e.Activate(t, mAlice)
 	mustRO(t, e, mAlice, "arm", "/x")
-	mints(5, "after expiry")
+	mints(6, "after expiry")
 	// the masker no longer knows wiped tokens (nothing stale is kept)
 	old := e.Entra.Issued()[0]
 	if got := e.Gate.Mask("x" + old + "x"); got != "x"+old+"x" {
@@ -609,5 +614,75 @@ func TestMintedShutdownEndsMintInFlight(t *testing.T) {
 	}
 	if err := <-done; errCode(err) != gate.CodeLocked {
 		t.Fatalf("in-flight call after shutdown: %v", err)
+	}
+}
+
+// A key: record that mints both sides of a target (the GitHub App with
+// contents:read and contents:write) stays loaded while anybody reads with
+// it; the write-scoped token minted from it must not stay cached once its
+// person cannot write any more – after Back to read-only, and after a Lock
+// while a colleague still holds the key at read-only (0007 D5).
+func TestMintedSharedKeyWriteTokenGoes(t *testing.T) {
+	e := gatetest.NewMinted(t, nil)
+	ctx := context.Background()
+	// only gh: no other key of theirs is wiped (which would empty the cache
+	// for another reason)
+	dan := access.Principal{OID: "oid-dan", Name: "Dan", Roles: []string{access.RoleMember, "agent-gate-scope-ghw"}}
+	erin := access.Principal{OID: "oid-erin", Name: "Erin", Roles: []string{access.RoleMember, "agent-gate-scope-ghw"}}
+	if _, err := e.Store.Set(e.Config.AccessTargets(), "agent-gate-scope-ghw", "gh", access.RW); err != nil {
+		t.Fatal(err)
+	}
+	write := func() string {
+		t.Helper()
+		r, err := e.Gate.RWRequest(ctx, dan, "gh", []approval.Step{{HTTP: &httpexec.Request{Method: "PUT", Path: "/w", Body: `{"x":1}`}}}, "write")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done, err := gatetest.Approve(t, e.Gate, ctx, dan, r.ID, r.Hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if st, err := e.Gate.RWStatus(ctx, dan, r.ID, 0); err != nil || st.State != approval.Done {
+			t.Fatalf("write: %+v %v", st, err)
+		}
+		req := e.GitHub.Requested()
+		if req[len(req)-1]["contents"] != "write" {
+			t.Fatalf("last mint %v", req[len(req)-1])
+		}
+		issued := e.GitHub.Issued()
+		return issued[len(issued)-1]
+	}
+	cached := func(tok string) bool { return e.Gate.Mask("x"+tok+"x") != "x"+tok+"x" }
+
+	// Back to read-only: the key stays (dan reads with it), the token goes
+	e.Activate(t, dan)
+	tok := write()
+	if !cached(tok) {
+		t.Fatal("the write token is not cached after the write (the test proves nothing)")
+	}
+	if err := e.Gate.Downgrade(ctx, dan); err != nil {
+		t.Fatal(err)
+	}
+	mustRO(t, e, dan, "gh", "/r") // the shared key is still served for reading
+	if cached(tok) {
+		t.Fatal("the write token outlived Back to read-only")
+	}
+
+	// Lock while erin holds the same key at read-only
+	e.Activate(t, dan)
+	if _, err := e.Gate.ActivateLevel(ctx, erin, gatetest.OTP, 0, gate.OpenAll, gate.LevelRO); err != nil {
+		t.Fatal(err)
+	}
+	tok = write()
+	if !cached(tok) {
+		t.Fatal("the write token is not cached after the write")
+	}
+	if err := e.Gate.Lock(ctx, dan); err != nil {
+		t.Fatal(err)
+	}
+	mustRO(t, e, erin, "gh", "/r")
+	if cached(tok) {
+		t.Fatal("the write token outlived its person's Lock")
 	}
 }

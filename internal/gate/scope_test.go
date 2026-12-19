@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -247,11 +248,62 @@ func TestScopeJITFailuresLoadNothing(t *testing.T) {
 	if _, err := e.g.ApproveWithPasskey(ctx, root, r.ID, r.Hash, proof); err == nil {
 		t.Fatal("a wrong PRF output approved")
 	}
-	if _, err := e.g.ApproveWithPasskey(ctx, root, r.ID, strings.Repeat("0", 64), e.proof(t, root, r.ID, e.rootKey)); err == nil {
-		t.Fatal("a wrong hash approved")
+	if _, err := e.g.ApproveWithPasskey(ctx, root, r.ID, strings.Repeat("0", 64), e.proof(t, root, r.ID, e.rootKey)); err != errHashMismatch {
+		t.Fatalf("a wrong hash: %v", err)
 	}
 	if e.state(t, r.ID) != approval.Pending || e.holders() != 0 || e.loadedHas("token:wr-write") {
 		t.Fatal("a failed approval left something")
+	}
+	// refused before the gesture opened anything: the record was not opened
+	v, err := e.g.Secrets(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := v.Record("token:wr-write"); rec == nil || !rec.OpenedAt.IsZero() {
+		t.Fatalf("a refused approval opened the write key: %+v", rec)
+	}
+}
+
+// With the write key in Passbolt, a wrong hash is refused before the OTP is
+// used and before Passbolt is asked for anything.
+func TestScopeJITPassboltWrongHashFetchesNothing(t *testing.T) {
+	e, pb := newScopeEnv(t, true)
+	ctx := context.Background()
+	e.unlockAt(t, root, e.rootKey, passbolttest.TOTP, LevelRW)
+	e.clock.add(31 * time.Second) // a new OTP window
+	r := e.submitWR(t, "on")
+	logins, _, _ := pb.Counts()
+	proof := e.proof(t, root, r.ID, e.rootKey)
+	proof.OTP = passbolttest.TOTP
+	if _, err := e.g.ApproveWithPasskey(ctx, root, r.ID, strings.Repeat("0", 64), proof); err != errHashMismatch {
+		t.Fatalf("a wrong hash: %v", err)
+	}
+	if n, names := pb.SecretsSent(); n != 0 {
+		t.Fatalf("Passbolt sent secrets for a refused approval: %v", names)
+	}
+	if l, _, _ := pb.Counts(); l != logins {
+		t.Fatal("a refused approval logged in to Passbolt")
+	}
+	if e.state(t, r.ID) != approval.Pending || e.holders() != 0 {
+		t.Fatal("a refused approval left something")
+	}
+	v, err := e.g.Secrets(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := v.Record(vault.PassboltRecord); rec != nil && !rec.OpenedAt.IsZero() && rec.OpenedAt.After(e.clock.now().Add(-time.Second)) {
+		t.Fatalf("a refused approval opened the Passbolt account key: %+v", rec)
+	}
+	// the same OTP window still works for the right hash
+	proof = e.proof(t, root, r.ID, e.rootKey)
+	proof.OTP = passbolttest.TOTP
+	ch, err := e.g.ApproveWithPasskey(ctx, root, r.ID, r.Hash, proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-ch
+	if n, _ := pb.SecretsSent(); n != 1 {
+		t.Fatalf("Passbolt sent %d secrets", n)
 	}
 }
 
@@ -420,5 +472,135 @@ func TestScopeRightsAfterUnlock(t *testing.T) {
 	activate(t, e.g, bob)
 	if _, err := e.g.ROHTTP(ctx, bob, "short", httpexec.Request{Method: "GET", Path: "/x"}); err != nil {
 		t.Fatalf("after the next unlock: %v", err)
+	}
+}
+
+// A request-scoped write key ends with the person's access, also when
+// nobody locks: the activation's expiry, a target's own TTL, closing the
+// target, and the end of the activation by an administrator (vault.Lock, as
+// removing a person's passkeys does) – 0007 §3.3.
+func TestScopeHolderEndsWithAccess(t *testing.T) {
+	e, _ := newScopeEnv(t, false)
+	ctx := context.Background()
+	hold := func(id string, targets ...string) *reqHolder {
+		h := newHolder(root, &approval.Request{Target: targets[0]}, id)
+		h.targets = targets
+		h.secrets["token:wr-write"], h.target["token:wr-write"] = []byte(wrWrite), targets[0]
+		e.g.addHolder(h)
+		e.g.armHolder(h, root)
+		return h
+	}
+	wiped := func(h *reqHolder) bool {
+		_, _, ok, err := h.get(h.targets[0], "token:wr-write")
+		return ok && errors.Is(err, vault.ErrLocked)
+	}
+
+	// the activation expires by itself
+	e.unlockAt(t, root, e.rootKey, "", LevelRW)
+	h := hold("r1", "wr")
+	if wiped(h) {
+		t.Fatal("wiped at once")
+	}
+	_, _, until := e.g.vault.Status(root.OID)
+	e.clock.add(until.Sub(e.clock.now()))
+	e.g.vault.Loaded() // anything that looks at the vault (or its timer)
+	if !wiped(h) {
+		t.Fatal("the request's write key outlived the activation")
+	}
+
+	// a target's own, shorter TTL ("short": 10 minutes) while the activation
+	// goes on
+	e.unlockAt(t, root, e.rootKey, "", LevelRW)
+	short, long := hold("r2", "short"), hold("r3", "wr")
+	e.clock.add(10 * time.Minute)
+	if !wiped(short) {
+		t.Fatal("the request's write key outlived its target's TTL")
+	}
+	if wiped(long) {
+		t.Fatal("a key of another target went with the short one")
+	}
+	if len(short.values()) != 0 {
+		t.Fatal("an expired holder is still masked from (it still has values)")
+	}
+
+	// closing the target
+	other := hold("r4", "api")
+	if err := e.g.SetTargetOpen(ctx, root, "wr", false); err != nil {
+		t.Fatal(err)
+	}
+	if !wiped(long) || wiped(other) {
+		t.Fatalf("closing wr: wr wiped %v, api wiped %v", wiped(long), wiped(other))
+	}
+
+	// the activation ended by an administrator (passkeys removed)
+	e.g.vault.Lock(root.OID)
+	if !wiped(other) {
+		t.Fatal("the request's write key outlived the end of the activation")
+	}
+	for _, id := range []string{"r1", "r2", "r3", "r4"} {
+		e.g.dropHolder(id)
+	}
+}
+
+// Approving with Passbolt does not hold defMu across the network: unlocks
+// and policy changes go on meanwhile; a definition changed in between is
+// caught after the fetch, and what was fetched is wiped (0007 §3.3).
+func TestScopeJITFetchOutsideDefLock(t *testing.T) {
+	e, pb := newScopeEnv(t, true)
+	ctx := context.Background()
+	e.unlockAt(t, root, e.rootKey, passbolttest.TOTP, LevelRW)
+	e.clock.add(31 * time.Second) // a new OTP window
+	r := e.submitWR(t, "on")
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	pb.SetBeforeSecret(func() {
+		once.Do(func() { close(started) })
+		<-release
+	})
+	proof := e.proof(t, root, r.ID, e.rootKey)
+	proof.OTP = passbolttest.TOTP
+	errc := make(chan error, 1)
+	go func() {
+		_, err := e.g.ApproveWithPasskey(ctx, root, r.ID, r.Hash, proof)
+		errc <- err
+	}()
+	<-started // the write key is being fetched from Passbolt
+	if !e.g.defMu.TryLock() {
+		close(release)
+		t.Fatal("defMu is held while the approval fetches from Passbolt")
+	}
+	e.g.bumpRevisionLocked("wr") // the target's definition changes meanwhile
+	e.g.defMu.Unlock()
+	close(release)
+	if err := <-errc; code(err) != CodeConflict {
+		t.Fatalf("approval across a definition change: %v", err)
+	}
+	if e.state(t, r.ID) != approval.Pending || e.holders() != 0 || e.loadedHas("token:wr-write") {
+		t.Fatal("a refused approval left something")
+	}
+	pb.SetBeforeSecret(nil)
+}
+
+// A target switched to approval_passkey = "required" while people are
+// unlocked: its write key leaves their activations at once (it is loaded by
+// each approval from now on), and nothing else goes (0007 §3.3).
+func TestScopePolicyChangeToJITDropsWriteKey(t *testing.T) {
+	e := newPolicyEnv(t)
+	e.putSecret(t, SecretForm{Op: SecretPut, Name: "token:pw-write", URI: e.base, Secret: []byte("PW-WRITE-SECRET")})
+	body := fmt.Sprintf("kind = \"http\"\nbase_url = %q\nallow_plain_http = true\nro = { mode = \"http-get\", credential = \"api\", auth = \"bearer\" }\nrw = { credential = \"pw-write\", auth = \"bearer\" }\n", e.base)
+	e.must(t, "pw", e.item(t, config.KindTarget, "pw", body))
+	e.must(t, "assign pw", func() (*PolicyChange, error) {
+		return e.g.PrepareAssignment(context.Background(), root, adminAddr, "agent-gate-scope-ops", "pw", access.Grant{Right: access.RW}, access.Grant{})
+	})
+	e.unlockRoot(t) // read + write
+	if !e.loadedHas("token:pw-write") || !e.g.vault.Serves(root.OID, "pw", vault.KindToken, "pw-write") {
+		t.Fatalf("the write key of a click target is not loaded: %v", e.g.vault.LoadedNames())
+	}
+	e.must(t, "pw with a passkey", e.item(t, config.KindTarget, "pw", "approval_passkey = \"required\"\n"+body))
+	if e.loadedHas("token:pw-write") || e.g.vault.Serves(root.OID, "pw", vault.KindToken, "pw-write") {
+		t.Fatalf("the write key stayed in the activation after the target went to per-approval loading: %v", e.g.vault.LoadedNames())
+	}
+	if !e.loadedHas("token:api") || !e.g.vault.Serves(root.OID, "pw", vault.KindToken, "api") {
+		t.Fatal("the read key went too")
 	}
 }
