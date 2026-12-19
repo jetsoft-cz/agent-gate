@@ -15,6 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
+	"github.com/jetsoft-cz/agent-gate/internal/entra"
 )
 
 type memAudit struct {
@@ -187,7 +188,18 @@ func TestUnauthenticatedFloodBounded(t *testing.T) {
 	})
 	mem := &memAudit{}
 	e.Gate.Audit = mem
-	h := Handler(Options{Gate: e.Gate, Verifier: e.verifier, OnReject: func(*http.Request, error) { logMu.Lock(); logLines++; logMu.Unlock() }})
+	// One window of the audit budget and of the key-download interval (30 s
+	// each) for the whole flood, however slow the machine: on a slow runner
+	// (GOARCH=386 in CI) the 20000 requests took longer than a window and the
+	// budget, then the key download, was granted twice.
+	frozen := time.Now()
+	stopped := func() time.Time { return frozen }
+	e.Gate.SetClock(stopped)
+	v, err := entra.NewVerifier(context.Background(), e.issuer.Config(mcpURL), e.issuer.Option(), entra.WithClock(stopped))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Handler(Options{Gate: e.Gate, Verifier: v, OnReject: func(*http.Request, error) { logMu.Lock(); logLines++; logMu.Unlock() }})
 	fetches := e.issuer.KeyFetches()
 	for i := 0; i < 20000; i++ {
 		var auth string

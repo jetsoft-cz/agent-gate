@@ -14,7 +14,8 @@ them by hand – a manual tag starts nothing, but a higher PATCH would shift the
 
 ## What a release contains
 
-- **Binaries** `agent-gate_<version>_<os>_<arch>[.exe]` (linux and windows, amd64 and arm64) and `SHA256SUMS`.
+- **Binaries** `agent-gate_<version>_<os>_<arch>[.exe]` (linux and windows, amd64 and arm64; linux also
+  32-bit ARMv7 as `linux_armv7`) and `SHA256SUMS`.
 - **The container image** `ghcr.io/jetsoft-cz/agent-gate:<version>` (linux/amd64); `:latest` points to the newest
   release for convenience – never deploy it, deploy the digest.
 - **`deploy.json`**: `version`, `image`, `digest`, `ref` (`image@digest`) and `commit` – what a deployment pins.

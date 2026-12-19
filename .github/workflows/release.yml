@@ -1,6 +1,6 @@
 # Release: every push to main (a squash-merged pull request) is a release vMAJOR.MINOR.PATCH.
 # MAJOR.MINOR comes from VERSION, PATCH is the highest existing tag of that line + 1 (0 for a new line).
-# Builds binaries for four platforms and the container image, attests both, and publishes a GitHub Release
+# Builds binaries for five platforms (32-bit arm as ARMv7) and the container image, attests both, and publishes a GitHub Release
 # with the binaries, SHA256SUMS and deploy.json (image + digest). Deploying stays manual. See docs/releasing.md.
 # No vet or tests here: they ran in pr-gate, the required check of the pull request that made this commit.
 name: release
@@ -55,14 +55,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
-            os="${target%/*}"
-            arch="${target#*/}"
+          # os/arch[/GOARM]: 32-bit arm is built for ARMv7 only and named armv7 (a runner on a router, say).
+          for target in linux/amd64 linux/arm64 linux/arm/7 windows/amd64 windows/arm64; do
+            IFS=/ read -r os arch goarm <<< "$target"
+            name="$arch"
+            if [ -n "$goarm" ]; then name="${arch}v${goarm}"; fi
             ext=""
             if [ "$os" = "windows" ]; then ext=".exe"; fi
-            GOOS="$os" GOARCH="$arch" go build -trimpath \
+            GOOS="$os" GOARCH="$arch" GOARM="$goarm" go build -trimpath \
               -ldflags "-s -w -X main.version=${VERSION}" \
-              -o "dist/agent-gate_${VERSION}_${os}_${arch}${ext}" ./cmd/agent-gate
+              -o "dist/agent-gate_${VERSION}_${os}_${name}${ext}" ./cmd/agent-gate
           done
           (cd dist && sha256sum agent-gate_* > SHA256SUMS && cat SHA256SUMS)
 
