@@ -184,8 +184,9 @@ func NewMinted(t testing.TB, bundle []byte) *MintedEnv {
 		"key:azure-reader": bundle, "key:azure-writer": bundle, "key:short-reader": bundle, "key:short-writer": bundle,
 		"key:gh-app": minttest.KeyPEM(),
 	}}
-	// the records allow what the targets do (every credential is bound, 0006)
-	pinned := vault.Resource{URI: tg.Server.URL, Description: "agent-gate:read-only\nagent-gate:tls-fingerprint " + hex.EncodeToString(fp[:])}
+	// the records name the targets' address (every credential is bound, 0006);
+	// the pin is the targets' own (tls_fingerprint), not repeated here (§12.7)
+	pinned := vault.Resource{URI: tg.Server.URL}
 	s.Meta = map[string]vault.Resource{
 		"key:azure-reader": pinned, "key:azure-writer": pinned, "key:short-reader": pinned, "key:short-writer": pinned, "key:gh-app": pinned,
 	}

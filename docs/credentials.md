@@ -9,7 +9,7 @@ unlock (0006 §5.5). Both sources use the same names and fields.
 **Settings → Secrets** (administrators only). Every change is reviewed and confirmed with a passkey that holds the
 store, and audited – name, binding and public fingerprints, never the secret.
 
-- **Add a secret** – name, username, URI, description, the read-only mark, optionally a pinned TLS certificate, and
+- **Add a secret** – name, username, URI, description, the read-only label, optionally a noted TLS certificate, and
   the secret. The secret is sent once, sealed to the store at once and never shown again (not on the page, not
   after a mistake in the form, not in the audit log). **Replace** takes the binding and the secret together:
   changing the URI or username means entering the secret again.
@@ -67,11 +67,15 @@ The gate masks the secret – and for `basic` / `digest` also `user:password` �
 |---|---|
 | Username | `basic` / `digest`: the account. ssh: must equal the access's `user` |
 | URI | where the credential may be sent: `ssh://host[:port]`, or scheme, host and port of the http `base_url` (a target with `tls_server_name` uses that name); a GitHub App's `api_base` host |
-| Read-only | the account cannot write – required for trusted reads (`ssh-trusted`, `http-trusted`) and `http-get` with `extra_routes`; such a record is never used for rw |
-| Pinned certificate | a target with `tls_fingerprint` needs the same SHA-256 in its record |
 
-In Passbolt the read-only mark and the pin are lines of the description: `agent-gate:read-only` and
-`agent-gate:tls-fingerprint <sha256 hex>`.
+Nothing else of the record is checked. Since 1.2.2 a trusted read (`ssh-trusted`, `http-trusted`), `http-get` with
+`extra_routes`, any `ro.prefix` and a target's `tls_fingerprint` need no mark in the record: they are part of the sealed
+policy, which only an administrator changes, with a passkey per change ([0006 §12.7](enhancements/0006-hosted-gate-and-runners.md#127-the-former-rules-of-ui-targets)).
+The certificate pin of `tls_fingerprint` still verifies the server; the record need not repeat it.
+
+The *Read-only account* box and the *TLS certificate* field of the form are labels for people (the Secrets page and the
+audit show them). In Passbolt they are lines of the description, `agent-gate:read-only` and
+`agent-gate:tls-fingerprint <sha256 hex>`; existing lines do no harm and may stay or go.
 
 ## Two sources
 

@@ -8,7 +8,6 @@ import (
 
 	"github.com/jetsoft-cz/agent-gate/internal/access"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
-	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/exec/httpexec"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey/passkeytest"
@@ -42,7 +41,7 @@ func newLocalVaultEnv(t *testing.T) *lvEnv {
 	if e.recovery, err = local.ParseRecoveryKey(res.RecoveryKey); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.store.Put(local.Entry{Name: "token:api", Secret: []byte("SECRET-TOKEN"), URI: e.g.conf().Targets["api"].BaseURL, Description: config.ReadOnlyMarker}, time.Now()); err != nil {
+	if _, err := e.store.Put(local.Entry{Name: "token:api", Secret: []byte("SECRET-TOKEN"), URI: e.g.conf().Targets["api"].BaseURL, Description: vault.ReadOnlyMarker}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	return e

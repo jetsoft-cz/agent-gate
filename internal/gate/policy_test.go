@@ -74,7 +74,7 @@ func newPolicyEnv(t *testing.T) *polEnv {
 	if _, err := os.Stat(filepath.Join(dir, SealFileName)); err != nil {
 		t.Fatalf("creating the store must seal the empty policy: %v", err)
 	}
-	if _, err := store.Put(local.Entry{Name: "token:api", Secret: []byte("SECRET-TOKEN"), URI: srv.URL, Description: config.ReadOnlyMarker}, time.Now()); err != nil {
+	if _, err := store.Put(local.Entry{Name: "token:api", Secret: []byte("SECRET-TOKEN"), URI: srv.URL, Description: vault.ReadOnlyMarker}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	e.unlockRoot(t)

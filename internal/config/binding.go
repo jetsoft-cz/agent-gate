@@ -4,34 +4,25 @@ package config
 //
 // A target's credentials are used only where their records in the gate's
 // secret store (or its Passbolt folder) allow it (CheckBinding): the
-// record's URI must name the target's address, its username the access's
-// user (ssh), and reads whose guarantee rests on the account – a trusted
-// read, extra routes, a free ro prefix – need a record marked read-only. So
-// what a target can reach with a credential is decided by whoever stores
-// the credential; the policy only connects names. Since 0006 every target
-// is policy edited in the UI (with a passkey per change, sealed), and the
-// binding applies to all of them alike.
+// record's URI must name the target's address and its username the
+// access's user (ssh). So a credential is sent only to the address it was
+// stored for; the policy only connects names. Since 0006 every target is
+// policy edited in the UI (with a passkey per change, sealed), and the
+// binding applies to all of them alike. What a read may do with the
+// credential (a trusted read, extra routes, an ro prefix) and which
+// certificate a target pins are decided by that sealed policy alone; the
+// record does not repeat them (0006 §12.7).
 
 import (
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 )
-
-// ReadOnlyMarker is the line in a record's description that declares its
-// account or token unable to write (see vault.MetaOf).
-const ReadOnlyMarker = "agent-gate:read-only"
-
-// PinMarker starts the line in a record's description that names the one
-// certificate a target with tls_fingerprint may present when it gets the
-// credential ("agent-gate:tls-fingerprint <sha-256 hex>", see vault.MetaOf).
-const PinMarker = "agent-gate:tls-fingerprint"
 
 // MaxTargetText bounds the TOML text of one policy item (bytes).
 const MaxTargetText = 16 << 10
@@ -98,10 +89,6 @@ func checkKeyCase(md toml.MetaData) error {
 type Binding struct {
 	URI      string // where the credential may be sent
 	Username string // as which account (ssh)
-	ReadOnly bool   // the record carries ReadOnlyMarker
-	// Pins are the certificate fingerprints the record names (PinMarker
-	// lines), normalised (NormalizePin).
-	Pins []string
 }
 
 // NormalizePin is a SHA-256 fingerprint in lower-case hex without colons.
@@ -109,17 +96,8 @@ func NormalizePin(s string) string {
 	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(s), ":", ""))
 }
 
-// reSafePrefix is the ro.prefix a read may have with a credential that is
-// not marked read-only: sourcing a file on the target under /etc (".
-// /etc/profile.d/homeassistant.sh;"), optionally with its stderr discarded.
-// Any other prefix runs whatever it says before every allowlisted command,
-// so it rests on the account as a trusted read does; /etc keeps it away
-// from files an approved put_file may have placed (no path segment starts
-// with ".", so no "..").
-var reSafePrefix = regexp.MustCompile(`^\. /etc(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+( 2>/dev/null)?;$`)
-
 // CheckBinding reports whether a credential may be used by access a of target
-// t (ro: a is t's ro access), given what its record says (b):
+// t, given what its record says (b):
 //
 //   - ssh: the URI is ssh://host[:port] or host[:port] and names t's host and
 //     port (default 22); the record's username is a's user;
@@ -128,21 +106,18 @@ var reSafePrefix = regexp.MustCompile(`^\. /etc(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+( 
 //     not matter) – where every request, and every minted token, is sent;
 //     with tls_server_name its host is that name, the identity the server's
 //     certificate is verified for, instead of base_url's host;
-//   - with tls_fingerprint, which replaces the verification of the server's
-//     identity by a pinned certificate, the record must name that pin
-//     (PinMarker), so whoever stored the credential also chose the
-//     certificate it may be sent to;
 //   - github-app: the host of api_base (default api.github.com), where the
-//     App's signed token requests go, is the host the URI names;
-//   - reads whose guarantee rests on the account need b.ReadOnly: a trusted
-//     read (ssh-trusted, http-trusted; not a GitHub App's, whose read-only
-//     token is enforced by its permission set), an http-get read with
-//     extra_routes, an ssh-allowlist read with a prefix other than sourcing
-//     a file under /etc.
+//     App's signed token requests go, is the host the URI names.
+//
+// The record is not asked to repeat the policy: a trusted read, an http-get
+// read with extra_routes, an ro.prefix and a tls_fingerprint (whose pin still
+// verifies the server's certificate) need no marker line in its description.
+// They are part of the sealed policy, which only an administrator changes,
+// with a passkey per change (0006 §12.7).
 //
 // Hosts are compared case-insensitively and literally: a name and its IP
 // address are different hosts.
-func CheckBinding(t Target, a *Access, ro bool, b Binding) error {
+func CheckBinding(t Target, a *Access, b Binding) error {
 	if a == nil {
 		return errors.New("no access")
 	}
@@ -181,9 +156,6 @@ func CheckBinding(t Target, a *Access, ro bool, b Binding) error {
 		if got != want {
 			return fmt.Errorf("the record's URI %q names %s, the target is %s", uri, got, want)
 		}
-		if t.TLSFingerprint != "" && !containsPin(b.Pins, NormalizePin(t.TLSFingerprint)) {
-			return fmt.Errorf("the target pins a certificate (tls_fingerprint); the record must name the same one – a line \"%s %s\" in its description", PinMarker, NormalizePin(t.TLSFingerprint))
-		}
 		if a.Auth == AuthGitHubApp {
 			api := a.APIBase
 			if api == "" {
@@ -198,26 +170,7 @@ func CheckBinding(t Target, a *Access, ro bool, b Binding) error {
 	default:
 		return fmt.Errorf("unknown kind %q", t.Kind)
 	}
-	if ro && !b.ReadOnly {
-		switch {
-		case (a.Mode == ModeSSHTrusted || a.Mode == ModeHTTPTrusted) && a.Auth != AuthGitHubApp:
-			return fmt.Errorf("a %s read needs a record marked read-only (a line \"%s\" in its description)", a.Mode, ReadOnlyMarker)
-		case len(a.ExtraRoutes) > 0:
-			return fmt.Errorf("ro.extra_routes need a record marked read-only (a line \"%s\" in its description)", ReadOnlyMarker)
-		case a.Prefix != "" && !reSafePrefix.MatchString(a.Prefix):
-			return fmt.Errorf("ro.prefix other than sourcing a file under /etc (like %q) needs a record marked read-only (a line \"%s\" in its description)", ". /etc/profile.d/homeassistant.sh;", ReadOnlyMarker)
-		}
-	}
 	return nil
-}
-
-func containsPin(pins []string, want string) bool {
-	for _, p := range pins {
-		if p == want {
-			return true
-		}
-	}
-	return false
 }
 
 // parseSSHURI reads ssh://host[:port] (a user part is ignored – the username

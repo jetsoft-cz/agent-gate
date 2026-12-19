@@ -432,11 +432,25 @@ in the UI, the decisions are:
 
 - **Credential binding applies to every target** (`config.CheckBinding`): the record's URI must name the target's
   address (http: scheme, host, port of `base_url`, or the `tls_server_name` host; ssh: `ssh://host[:port]`), an ssh
-  record's username must be the access's user, and trusted reads, `extra_routes` and an `ro.prefix` other than sourcing
-  a file under `/etc` need the record's `agent-gate:read-only` line.
-- **`tls_fingerprint` is allowed** when the record carries the same pin (`agent-gate:tls-fingerprint <sha256 hex>` in
-  its description). Before, it was refused for UI targets, since it disables the CA check for whatever host the
-  target names; the pin in the record ties it to the credential's owner instead.
+  record's username must be the access's user. That much stays: a credential goes only to the address and account it
+  was stored for.
+- **`tls_fingerprint` is allowed.** Before, it was refused for UI targets, since it disables the CA check for whatever
+  host the target names. The pin in the target verifies the server's certificate.
+- **The record does not repeat the policy (since 1.2.2, 2026-12-20).** Until then trusted reads, `extra_routes` and an
+  `ro.prefix` other than sourcing a file under `/etc` needed an `agent-gate:read-only` line in the record's description,
+  and a target with `tls_fingerprint` needed the same pin in it (`agent-gate:tls-fingerprint <sha256 hex>`). That came
+  from 0002, where whoever stored a credential in Passbolt and whoever defined a target could be different people, and
+  the record was the storer's say over what the target did with it. With 0006 every target is sealed policy, each
+  change confirmed with an administrator's passkey and audited old → new. The lines were a second, manual copy of a
+  decision the same administrators had already made, with nothing to stop them writing both. In practice they only
+  caused `credential_binding` failures after a correct target was set up. So `config.CheckBinding` checks the URI (and,
+  for a GitHub App, the host of `api_base`) and the ssh username only. This applies to both sources. A record in the
+  gate's own store is sealed with a passkey just like the policy. A Passbolt record can be changed outside the gate,
+  so asking it for more than the store would be backwards. Existing lines are harmless: they are labels the Secrets
+  page and the audit show. What is given up: a person who can store credentials but cannot change the policy no longer
+  vetoes a trusted read with their record. In a gate whose administrators also hold the secrets (the usual and the
+  only supported setup, §13.3: an administrator confirms both), that veto never separated anybody. Where the account
+  matters, give a trusted read an account that cannot write; that is the guarantee, the label never was.
 - **Minted credentials are allowed**; a GitHub App's `api_base` host must match the record's URI host.
 - **`approval_passkey`** is gone (approval always needs a passkey).
 - An ro access still may not name an allowlist that an rw filter uses as its `ssh_allowlist`.
@@ -479,7 +493,7 @@ key, `info = "agent-gate local v3 record\x00"`, with associated data
 ```
 
 `kind` is the name's prefix; the description carries the `agent-gate:read-only` and `agent-gate:tls-fingerprint`
-lines, so both are bound; `public` is the public half of a generated key (authorized_keys line, certificate PEM).
+lines, so both are bound (since 1.2.2 they are labels only, §12.7); `public` is the public half of a generated key (authorized_keys line, certificate PEM).
 Length prefixes make the encoding unambiguous. The plaintext is the secret alone. The file's `version` is 3;
 versions 1 and 2 are refused with a message naming the version – no migration (the secrets are entered again on
 the Secrets page; nothing was in production).

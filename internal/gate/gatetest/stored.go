@@ -76,7 +76,7 @@ func (e *StoredEnv) ImportRecords(t testing.TB, base string) {
 	t.Helper()
 	for _, en := range []local.Entry{
 		{Name: "token:api", Secret: []byte(Secret), URI: base},
-		{Name: "ssh:box", Secret: []byte("not-a-real-key"), URI: "ssh://127.0.0.1:1", Username: "root", Description: config.ReadOnlyMarker},
+		{Name: "ssh:box", Secret: []byte("not-a-real-key"), URI: "ssh://127.0.0.1:1", Username: "root", Description: vault.ReadOnlyMarker},
 	} {
 		if _, err := e.Local.Put(en, time.Now()); err != nil {
 			t.Fatal(err)

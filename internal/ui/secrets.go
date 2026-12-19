@@ -44,8 +44,8 @@ const secretBinding = `{{define "secretbinding"}}<dl class="facts">
 <div><dt>Name</dt><dd class="mono">{{.Name}}</dd></div><div><dt>Kind</dt><dd>{{.Kind}}</dd></div>
 {{if .Username}}<div><dt>Username</dt><dd class="mono">{{.Username}}</dd></div>{{end}}
 {{if .URI}}<div><dt>URI</dt><dd class="mono">{{.URI}}</dd></div>{{end}}
-<div><dt>Use</dt><dd>{{if .ReadOnly}}{{template "badge" (badgeText "info" "eye" "read-only")}}{{else}}ro and rw{{end}}</dd></div>
-{{range .Pins}}<div class="full"><dt>Pinned certificate (sha256)</dt><dd class="mono small">{{.}}</dd></div>{{end}}
+{{if .ReadOnly}}<div><dt>Account</dt><dd>{{template "badge" (badgeText "info" "eye" "read-only")}}</dd></div>{{end}}
+{{range .Pins}}<div class="full"><dt>Noted certificate (sha256)</dt><dd class="mono small">{{.}}</dd></div>{{end}}
 {{if .Note}}<div class="full"><dt>Description</dt><dd>{{.Note}}</dd></div>{{end}}
 {{if .PublicFingerprint}}<div class="full"><dt>Public key fingerprint</dt><dd class="mono small">{{.PublicFingerprint}}</dd></div>{{end}}
 {{if not .CertExpires.IsZero}}<div><dt>Certificate expires</dt><dd>{{ts .CertExpires}}</dd></div>{{end}}
@@ -155,9 +155,9 @@ The gate checks that the passphrase opens the key, then seals both in the store 
 <div class="field"><label for="s-uri">URI</label><input id="s-uri" name="uri" value="{{$f.URI}}" size="60" maxlength="1024" autocomplete="off" spellcheck="false">
 <p class="help">Where the credential belongs (shown to approvers). A target refuses a record whose URI does not match its host, when it has one.</p></div>
 <div class="field"><label for="s-desc">Description</label><textarea id="s-desc" name="description" rows="3" maxlength="1024" autocomplete="off">{{$f.Description}}</textarea></div>
-<div class="field"><input id="s-ro" type="checkbox" name="read_only" value="1"{{if $f.ReadOnly}} checked{{end}}> <label for="s-ro">Read-only: never used for a write (rw)</label></div>
-{{if ne $f.Op "generate-ssh"}}<div class="field"><label for="s-pin">Pinned TLS certificate (sha256, optional)</label><input id="s-pin" name="pin" value="{{$f.Pin}}" size="72" maxlength="100" autocomplete="off" spellcheck="false">
-<p class="help">For a device with a self-signed certificate: the SHA-256 of its certificate, hex (colons allowed).</p></div>{{end}}
+<div class="field"><input id="s-ro" type="checkbox" name="read_only" value="1"{{if $f.ReadOnly}} checked{{end}}> <label for="s-ro">Read-only account</label><p class="help">A label for people (this page, the audit). The gate does not check it: what a target reads or writes is set in its definition.</p></div>
+{{if ne $f.Op "generate-ssh"}}<div class="field"><label for="s-pin">TLS certificate (sha256, optional)</label><input id="s-pin" name="pin" value="{{$f.Pin}}" size="72" maxlength="100" autocomplete="off" spellcheck="false">
+<p class="help">A note of the certificate a device with a self-signed certificate presents: its SHA-256, hex (colons allowed). The certificate is checked by the target's <code>tls_fingerprint</code>, not by this field.</p></div>{{end}}
 {{if eq $f.Op "generate-cert"}}<div class="field"><label for="s-years">Validity</label><select id="s-years" name="cert_years">{{range .CertYears}}<option value="{{.}}"{{if eq . $.Years}} selected{{end}}>{{.}} year{{if ne . 1}}s{{end}}</option>{{end}}</select>
 <p class="help">How long the certificate is valid. A longer validity keeps a leaked key usable longer; an Entra app-management policy may refuse a long-lived credential.</p></div>{{end}}
 {{if eq $f.Op "put"}}<div class="field"><label for="s-secret">Secret</label><textarea id="s-secret" name="secret" class="code-input" rows="8" required autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true"></textarea>

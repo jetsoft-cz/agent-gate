@@ -657,10 +657,9 @@ func (g *Gate) admit(p access.Principal, target string, need access.Right) (*lea
 // missing credential is reported to the caller generically; the Passbolt
 // resource name goes only to the audit log.
 //
-// For a target defined in the UI the credential's Passbolt resource must
-// also allow this use (config.CheckBinding: its URI names the target's
-// address, its username the access's user, and for a trusted read it is
-// marked read-only); otherwise the credential is not handed out, the
+// The credential's record must also allow this use (config.CheckBinding:
+// its URI names the target's address, its username the access's user);
+// otherwise the credential is not handed out, the
 // refusal is audited (credential_binding) and the caller gets the same
 // generic error as for a missing credential.
 func (l *lease) secret(ctx context.Context, kind vault.Kind, name string) ([]byte, error) {
@@ -703,7 +702,7 @@ func (l *lease) bound(name string, meta vault.Meta) error {
 			continue
 		}
 		used = true
-		if err := config.CheckBinding(l.target, a, a == l.target.RO, meta.Binding()); err != nil {
+		if err := config.CheckBinding(l.target, a, meta.Binding()); err != nil {
 			return err
 		}
 	}

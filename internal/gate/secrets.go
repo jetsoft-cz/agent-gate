@@ -109,8 +109,8 @@ var CertYears = []int{1, 2, 3, 5, 10}
 type SecretRecord struct {
 	local.Record
 	Kind     string
-	ReadOnly bool     // the binding carries agent-gate:read-only
-	Pins     []string // agent-gate:tls-fingerprint lines
+	ReadOnly bool     // the description carries agent-gate:read-only (a label)
+	Pins     []string // agent-gate:tls-fingerprint lines (labels)
 	Note     string   // the description without the marker lines
 	// PublicFingerprint is the SHA-256 fingerprint of the public half (an SSH
 	// key: SHA256:…; a certificate: the hex SHA-256 of its DER).
@@ -552,14 +552,14 @@ func description(form SecretForm) (string, error) {
 		lines = append(lines, note)
 	}
 	if form.ReadOnly {
-		lines = append(lines, config.ReadOnlyMarker)
+		lines = append(lines, vault.ReadOnlyMarker)
 	}
 	if pin := strings.TrimSpace(form.Pin); pin != "" {
 		n := config.NormalizePin(pin)
 		if !rePin.MatchString(n) {
 			return "", errf(CodeBadRequest, "the certificate pin must be a SHA-256 fingerprint: 64 hex digits (colons allowed)")
 		}
-		lines = append(lines, config.PinMarker+" "+n)
+		lines = append(lines, vault.PinMarker+" "+n)
 	}
 	return strings.Join(lines, "\n"), nil
 }

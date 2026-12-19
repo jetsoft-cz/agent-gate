@@ -65,7 +65,7 @@ rw = { credential = "wr-write", auth = "bearer" }
 	put := func(name, secret string, ro bool) {
 		en := local.Entry{Name: name, Secret: []byte(secret), URI: srv.URL}
 		if ro {
-			en.Description = config.ReadOnlyMarker
+			en.Description = vault.ReadOnlyMarker
 		}
 		if _, err := store.Put(en, time.Now()); err != nil {
 			t.Fatal(err)
