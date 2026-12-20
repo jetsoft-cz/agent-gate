@@ -5,6 +5,7 @@
 //	"exit N"    → exits with N (stderr "failed")
 //	"big N"     → prints N bytes
 //	"sleep"     → never answers
+//	"no-status" → prints "partial" and closes the channel without an exit status
 //	anything else → prints "ran: <command>"
 //
 // StartWith replaces the built-in commands by a Handler (and passes it
@@ -166,6 +167,9 @@ func (s *Server) handle(nc net.Conn, cfg *ssh.ServerConfig) {
 					ch.Write([]byte(strings.Repeat("x", size)))
 				case cmd == "sleep":
 					time.Sleep(5 * time.Second)
+					return
+				case cmd == "no-status":
+					ch.Write([]byte("partial"))
 					return
 				default:
 					ch.Write([]byte("ran: " + cmd))

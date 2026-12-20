@@ -80,6 +80,8 @@ type Runner struct {
 	sem      chan struct{}
 	streams  sync.WaitGroup
 	nStreams atomic.Int64
+	active   atomic.Int64 // opens being served (dial, stream, pipe)
+	stopping atomic.Bool  // Run's ctx ended: drain, open nothing new
 
 	mu        sync.Mutex
 	admission bool
@@ -171,17 +173,30 @@ func (r *Runner) State() string {
 	return r.state
 }
 
-// Run keeps the connections until ctx ends; then every stream is closed and
-// the state is stopped.
+// Run keeps the connections until ctx ends. Then it drains: new opens are
+// refused (proto.ReasonStopping), the connections already open may finish
+// for up to DrainTimeout – the control connections stay up meanwhile, as
+// the gate closes a runner's streams when its last control connection ends
+// – and then every stream is closed and the state is stopped.
 func (r *Runner) Run(ctx context.Context) error {
 	r.log.printf("runner %s starting: gate %s, %d connections, %d destinations", r.id, r.cfg.gateURL, r.cfg.Connections, len(r.cfg.dests))
 	r.writeStatus()
 	var wg sync.WaitGroup
 	sctx, stopStatus := context.WithCancel(context.Background())
 	wg.Go(func() { r.statusLoop(sctx) })
+	life, stopLife := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopLife()
+	wg.Go(func() {
+		select {
+		case <-ctx.Done():
+			r.drain()
+			stopLife()
+		case <-life.Done():
+		}
+	})
 	var slots sync.WaitGroup
 	for i := range r.cfg.Connections {
-		slots.Go(func() { r.slot(ctx, i) })
+		slots.Go(func() { r.slot(life, i) })
 	}
 	slots.Wait()
 	r.streams.Wait()
@@ -194,6 +209,31 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.log.printf("runner %s stopped", r.id)
 	r.log.close()
 	return nil
+}
+
+// drainPoll is how often drain looks whether the open connections are done.
+const drainPoll = 50 * time.Millisecond
+
+// drain refuses new opens and waits until no open is being served, at most
+// DrainTimeout.
+func (r *Runner) drain() {
+	r.stopping.Store(true)
+	n := r.active.Load()
+	if n == 0 {
+		r.log.printf("stopping: no open connections")
+		return
+	}
+	limit := r.cfg.DrainTimeout.Duration
+	r.log.printf("stopping: waiting up to %s for %d open connection(s) to finish; no new ones are opened", limit, n)
+	start := time.Now()
+	for r.active.Load() > 0 {
+		if time.Since(start) >= limit {
+			r.log.printf("stopping: %d connection(s) still open after %s – closing them (a command running on one has an unknown result at the gate)", r.active.Load(), limit)
+			return
+		}
+		time.Sleep(drainPoll)
+	}
+	r.log.printf("stopping: open connections finished after %s", time.Since(start).Round(time.Millisecond))
 }
 
 // ── admission and state ─────────────────────────────────────────────────────
@@ -530,6 +570,8 @@ func (c *ctrl) refuse(ctx context.Context, id, reason string) {
 
 // open serves one open of the gate.
 func (r *Runner) open(ctx context.Context, c *ctrl, m *proto.Msg) {
+	r.active.Add(1)
+	defer r.active.Add(-1)
 	dest := proto.FormatDest(m.Host, m.Port)
 	if m.Host == "" || m.Port < 1 || m.Port > 65535 || len(m.ID) == 0 || len(m.ID) > 64 {
 		r.log.printf("refused %s: malformed open", clip(dest))
@@ -554,6 +596,10 @@ func (r *Runner) open(ctx context.Context, c *ctrl, m *proto.Msg) {
 	}
 	if !r.cfg.Allowed(m.Host, m.Port) {
 		refuse(proto.ReasonNotAllowed, "not on the destination list")
+		return
+	}
+	if r.stopping.Load() {
+		refuse(proto.ReasonStopping, "the runner is stopping")
 		return
 	}
 	select {

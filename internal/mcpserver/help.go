@@ -151,7 +151,7 @@ func describeROExec(d docData) string {
 Parameters: target – an ssh target from list_targets; command – one line, at most %d bytes. On ssh-allowlist targets: one allowlisted program with literal arguments, no pipes, redirects or other shell syntax (refused: %s) – filter the output yourself. On ssh-trusted targets: any single-line command; the account cannot write.
 Example: ro_exec {"target": "<name>", "command": "<program> <arguments>"} – the target sheet (gate_help(target="<name>")) has a worked example and the allowed programs.
 Returns: stdout, stderr, exit_code, truncated (each stream is cut at %s). Known secrets appear as %s.
-Errors: locked (ask your human to activate), denied (not a read this target allows), bad_request, not_found, target_error.`,
+Errors: locked (ask your human to activate), denied (not a read this target allows), bad_request, not_found, target_error, outcome_unknown (the connection was lost after the command was sent – read again). A connection that breaks is opened again by the gate first.`,
 		d.lim.MaxCommand, strings.Join(strings.Split(policy.ForbiddenChars, ""), " "), gate.Bytes(d.lim.MaxOutput), gate.Masked)
 }
 
@@ -160,7 +160,7 @@ func describeROHTTP(d docData) string {
 Parameters: target – an http target from list_targets; method – GET or HEAD, other methods only where the target allows them (http-get: its listed read routes; http-trusted: any); path – relative to the target, starts with one '/', may include a query, at most %d bytes; body – optional text, at most %s; headers – optional, at most %d, never Authorization, Cookie or other credential headers.
 Example: ro_http {"target": "<name>", "method": "GET", "path": "/"}
 Returns: status, headers (sensitive ones removed), body (cut at %s, then truncated is true), note (a remark of the gate). Known secrets appear as %s.
-Errors: locked, denied (not a read on this target), bad_request, not_found, target_error, unavailable, credential_rejected. Cloud APIs: gate_help("cloud").`,
+Errors: locked, denied (not a read on this target), bad_request, not_found, target_error, outcome_unknown (the connection was lost after the request was sent – read again), unavailable, credential_rejected. Cloud APIs: gate_help("cloud").`,
 		d.lim.MaxPath, gate.Bytes(d.lim.MaxBody), d.lim.MaxHeaders, gate.Bytes(d.lim.MaxOutput), gate.Masked)
 }
 
@@ -175,7 +175,7 @@ Errors: forbidden (read access only), rw_filter (outside your filters), bad_requ
 }
 
 func describeRWStatus(d docData) string {
-	return fmt.Sprintf(`Returns the state of one of your write requests – pending, running, done, failed, rejected or expired – with per-step results (ok, exit_code or status, output (masked, cut at %s), error) and your human's rejection note.
+	return fmt.Sprintf(`Returns the state of one of your write requests – pending, running, done, failed, unknown, rejected or expired – with per-step results (ok, exit_code or status, output (masked, cut at %s), error, outcome) and your human's rejection note. State unknown (a step with outcome "unknown"): the step was sent but its result did not arrive – it may have run; read the state on the target, never resubmit blindly.
 Parameters: id – from rw_request; wait_seconds – optional, at most %d: waits while the request is pending or running.
 Example: rw_status {"id": "<id>", "wait_seconds": 30}
 Poll with wait_seconds rather than quickly; stop at a final state. While the request is pending the result carries next – if you have not told your human yet, do it now. A put_file step that found the file on the target changed since approval fails with target_changed (nothing written).
@@ -325,7 +325,7 @@ func topicWriting(d docData) string {
 	pf("# Writing: rw_request → your human approves → rw_status\n\n")
 	pf("1. Call `rw_request` with the target, a reason and 1 to %d steps. The gate validates the request and queues it; nothing runs yet.\n", d.lim.MaxSteps)
 	pf("2. Before anything else, write your human a message: the request waits for their approval, the `url` from the result, and a sentence on what you asked for. A tool call alone shows them nothing – if you only poll `rw_status`, they do not know there is something to approve. The result field `next` says the same. They review the exact content in the agent-gate UI and approve or reject it.\n")
-	pf("3. Call `rw_status` with the `id` (use `wait_seconds`, at most %d) until the state is final: `done`, `failed`, `rejected` or `expired`. A rejection may carry a note from your human – read it.\n", int(d.lim.MaxWait.Seconds()))
+	pf("3. Call `rw_status` with the `id` (use `wait_seconds`, at most %d) until the state is final: `done`, `failed`, `unknown`, `rejected` or `expired`. A rejection may carry a note from your human – read it.\n", int(d.lim.MaxWait.Seconds()))
 
 	pf("\n## Who approves, and what they see\n\n")
 	pf("- Only your human – the person who submitted the request through you – can approve it; an administrator can only reject. Approving needs their activation to be live for the target.\n")
@@ -337,6 +337,11 @@ func topicWriting(d docData) string {
 
 	pf("\n## Batches\n\n")
 	pf("One request is one change: 1 to %d steps, approved as a whole, run in order, stopping at the first failure – later steps do not run. Each step has its own timeout of %s. An ssh step succeeds with exit code 0, an http step with a status below 400. Rights, activation and rw filters are checked again before every step.\n", d.lim.MaxSteps, gate.Duration(d.lim.StepTimeout))
+
+	pf("\n## Lost connections: failed or unknown\n\n")
+	pf("- If the connection to the target breaks *before* a step is sent (connect, handshake, login), nothing ran: the gate opens it again by itself (a few attempts within the step's timeout); only if that keeps failing does the step fail with a normal error.\n")
+	pf("- If it breaks (or the timeout runs out) *after* the step was sent and before its result arrived, the gate cannot know whether it ran. That is not a failure: the step's result has `outcome: \"unknown\"`, the request ends in state `unknown`, later steps do not run, and the gate never sends it again.\n")
+	pf("- Then read the state on the target (the file, the service, the entity) to find out whether the change happened, tell your human what you found, and submit only what is still missing. Never resubmit the same request blindly.\n")
 
 	pf("\n## Steps\n\n")
 	pf("- ssh targets: `{\"exec\": \"<command>\"}` – sent to the target's shell exactly as written (at most %s; several lines allowed). Under rw filters: one program with literal arguments, checked like an `ssh-allowlist` read and stored with every argument quoted; a fixed prefix from the configuration may be added in front – never include it yourself.\n", gate.Bytes(d.lim.MaxCommand))

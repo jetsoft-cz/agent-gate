@@ -235,6 +235,7 @@ var badgeTable = map[string]map[string]badgeView{
 		approval.Running:  {toneInfo, "play", "running"},
 		approval.Done:     {toneSuccess, "check-circle", "done"},
 		approval.Failed:   {toneDanger, "x-circle", "failed"},
+		approval.Unknown:  {toneWarning, "alert-triangle", "result unknown"},
 		approval.Rejected: {toneNeutral, "ban", "rejected"},
 		approval.Expired:  {toneNeutral, "hourglass", "expired"},
 	},
@@ -292,8 +293,9 @@ var badgeTable = map[string]map[string]badgeView{
 		"unusable": {toneWarning, "filter", "unusable filter"},
 	},
 	"result": {
-		"ok":     {toneSuccess, "check-circle", "succeeded"},
-		"failed": {toneDanger, "x-circle", "failed"},
+		"ok":      {toneSuccess, "check-circle", "succeeded"},
+		"failed":  {toneDanger, "x-circle", "failed"},
+		"unknown": {toneWarning, "alert-triangle", "result unknown – may have run"},
 	},
 	"event": {
 		audit.TypeDenied:            {toneDanger, "ban", audit.TypeDenied},

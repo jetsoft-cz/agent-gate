@@ -55,6 +55,11 @@ type Config struct {
 	// IdleTimeout closes a stream without traffic in either direction for
 	// that long (default 10m).
 	IdleTimeout duration `toml:"idle_timeout,omitempty"`
+	// DrainTimeout is how long a stopping runner (SIGTERM, a service or
+	// container stop) waits for its open connections to finish before it
+	// closes them; meanwhile it opens no new ones (default 15s, at most 5m).
+	// A connection cut while a command runs leaves its result unknown.
+	DrainTimeout duration `toml:"drain_timeout,omitempty"`
 
 	path    string
 	gateURL string
@@ -85,6 +90,11 @@ const (
 	DefaultConnections = 2
 	DefaultMaxStreams  = 16
 	DefaultIdleTimeout = 10 * time.Minute
+	// the gate's write steps have a 60s timeout by default, its reads 30s:
+	// 15s lets the usual command finish, and stays well inside the stop
+	// timeouts of systemd (90s) and lxc-stop (60s)
+	DefaultDrainTimeout = 15 * time.Second
+	MaxDrainTimeout     = 5 * time.Minute
 )
 
 // LoadConfig reads and checks the runner's file.
@@ -141,6 +151,12 @@ func (c *Config) check() error {
 	}
 	if c.IdleTimeout.Duration < 10*time.Second {
 		add("idle_timeout must be at least 10s")
+	}
+	if c.DrainTimeout.Duration == 0 {
+		c.DrainTimeout.Duration = DefaultDrainTimeout
+	}
+	if c.DrainTimeout.Duration < 0 || c.DrainTimeout.Duration > MaxDrainTimeout {
+		add("drain_timeout must be positive and at most 5m")
 	}
 	if len(c.Destinations) > proto.MaxDestinations {
 		add("at most %d destinations", proto.MaxDestinations)

@@ -439,6 +439,13 @@ func (e *OpenError) Detail() string {
 
 func (e *OpenError) Unwrap() error { return e.Err }
 
+// Transient reports whether another open may succeed at once: the control
+// connection or the stream broke while the open was under way (a restarted
+// runner, a dropped proxy connection). exec.IsTransient asks it.
+func (e *OpenError) Transient() bool {
+	return e.Reason == ReasonConnLost || e.Reason == proto.ReasonStream || e.Reason == proto.ReasonStopping
+}
+
 // Reasons of a failed open beyond the runner's (proto.Reason*).
 const (
 	ReasonGateLocked   = "gate_locked"      // nobody is activated: the open cannot be signed

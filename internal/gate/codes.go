@@ -12,6 +12,7 @@ const (
 	CodeDenied             = "denied"              // policy refused the request
 	CodeBadRequest         = "bad_request"         // malformed input
 	CodeTarget             = "target_error"        // connection / protocol failure, credential missing on the gate
+	CodeOutcomeUnknown     = "outcome_unknown"     // the connection was lost after the call was sent: it may have run
 	CodeUnavailable        = "unavailable"         // a service the gate depends on is unavailable; try again later
 	CodeCredentialRejected = "credential_rejected" // the provider refused the target's long-lived credential
 	CodeRWFilter           = "rw_filter"           // a write does not fit the rw filters of the person's roles
@@ -72,6 +73,11 @@ var Codes = []CodeInfo{
 		Meaning: "The call could not be completed on the target (connection, TLS, host key, protocol), or the target's credential is missing or misconfigured on the gate.",
 		Retry:   "Once, if it looks transient; not if the message says to tell the operator.",
 		Action:  "If it persists or the message says so, tell the human (the operator has to look at the gate or the target). Do not retry in a loop."},
+	{Code: CodeOutcomeUnknown, Agent: true,
+		Meaning: "The command or request was sent to the target, but the connection was lost (or the time limit ran out) before its result arrived. It may have run – completely, in part or not at all. This is not a failure of the call; its result is unknown. (A connection that breaks before anything is sent is opened again by the gate itself; a read whose connection broke is also sent again before you see this.)",
+		Retry:   "A read: yes, once. A write: never as it is – read the state first.",
+		Action:  "For a read, read again. For a write (a step in rw_status, request state \"unknown\"), do not submit it again blindly: read the state on the target to find out whether the change was made, tell your human what you found, and submit only what is still missing.",
+		Topic:   "writing"},
 	{Code: CodeUnavailable, Agent: true,
 		Meaning: "A service the gate depends on (the token provider of a cloud target) is unavailable or did not answer in time.",
 		Retry:   "Yes, later – the message may say after how many seconds.",

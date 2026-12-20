@@ -1121,7 +1121,7 @@ func (g *Gate) roExec(ctx context.Context, p access.Principal, targetName, comma
 	m := g.outMask()
 	res, err := sshexec.Run(ctx, sshexec.Spec{
 		Host: t.Host, Port: t.Port, HostKey: t.HostKey, User: t.RO.User, Key: key,
-		Timeout: g.Timeout, MaxOutput: g.MaxOutput, Dial: l.dialer(ctx),
+		Timeout: g.Timeout, MaxOutput: g.MaxOutput, Dial: l.dialer(ctx), Idempotent: true, // a read: sent again if its connection broke
 	}, remote)
 	if err != nil {
 		return nil, targetError(err, m)
@@ -1166,6 +1166,9 @@ func (g *Gate) roHTTP(ctx context.Context, p access.Principal, targetName string
 	res, err := httpexec.Do(ctx, httpexec.Spec{
 		BaseURL: t.BaseURL, Auth: auth, Secret: secret, TLSFingerprint: t.TLSFingerprint, TLSServerName: t.TLSServerName, TLSLegacyRSA: t.TLSLegacyRSA,
 		Timeout: g.Timeout, MaxBody: g.MaxOutput, Dial: l.dialer(ctx),
+		// GET and HEAD may be sent again if the connection broke (a read
+		// route with another method only once: its result is then unknown)
+		Idempotent: strings.EqualFold(req.Method, "GET") || strings.EqualFold(req.Method, "HEAD"),
 	}, req)
 	if err != nil {
 		return nil, targetError(err, m)

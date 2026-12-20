@@ -35,6 +35,7 @@ destinations = [
 # log_file     = "/var/log/agent-gate-runner.log"      # in addition to stdout
 # max_streams  = 16                                    # connections open at once
 # idle_timeout = "10m"                                 # a stream without traffic in either direction is closed
+# drain_timeout = "15s"                                # when stopping: how long open connections may finish
 ```
 
 Unknown keys are refused (there is no "insecure" switch: the gate's certificate is always verified against the
@@ -129,6 +130,12 @@ trust the gate's certificate – a gate with a self-signed certificate is not re
 approved writes). Up to v1.1.1 a stream was sometimes torn down without a WebSocket close, and the gate lost the end of a response
 (`failed to read frame header: EOF`) – also of a write that the destination had carried out; both sides now close streams with a
 close handshake. The lifetime of standing WebSockets on App Service is still not verified ([deploy.md §16](deploy.md#16-what-has-not-been-verified)).
+
+**Stopping** (SIGTERM, a service or container stop, an update): the runner opens no new connections (the gate gets
+`stopping` and tries again briefly), keeps its control connections up and lets the open ones finish for up to
+`drain_timeout` (15 s), then closes the rest. A connection cut while a command runs leaves the gate without its result:
+the gate reports it as `outcome_unknown` (a write ends in state `unknown`), never as a failure, and never repeats a write.
+A connection that breaks before anything was sent is opened again by the gate itself (up to three attempts).
 
 ## 7. Install as a service
 
