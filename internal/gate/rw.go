@@ -926,6 +926,9 @@ func (g *Gate) executeAt(ctx context.Context, p access.Principal, r *approval.Re
 		e.Output, e.Truncated, e.DurationMS = res.Output, res.Truncated, time.Since(start).Milliseconds()
 		if !res.OK {
 			e.Code, e.Message = "failed", res.Error
+			if res.Outcome == approval.OutcomeUnknown {
+				e.Code = CodeOutcomeUnknown
+			}
 		}
 		g.record(ctx, p, e)
 		results = append(results, res)
@@ -964,7 +967,7 @@ func (g *Gate) rwExec(ctx context.Context, l *lease, command string) approval.St
 		Timeout: g.rwTimeout(), MaxOutput: g.MaxOutput, Dial: l.dialer(ctx),
 	}, command)
 	if err != nil {
-		return approval.StepResult{Error: stepError(err, m)}
+		return stepFailure(err, m)
 	}
 	code := res.ExitCode
 	out := approval.StepResult{ExitCode: &code, Output: m.mask(res.Stdout + res.Stderr), Truncated: res.Truncated, OK: code == 0}
@@ -990,7 +993,7 @@ func (g *Gate) rwHTTP(ctx context.Context, l *lease, req httpexec.Request) appro
 		Timeout: g.rwTimeout(), MaxBody: g.MaxOutput, Dial: l.dialer(ctx),
 	}, req)
 	if err != nil {
-		return approval.StepResult{Error: stepError(err, m)}
+		return stepFailure(err, m)
 	}
 	out := approval.StepResult{Status: res.Status, Output: m.mask(res.Body), Truncated: res.Truncated, OK: res.Status < 400}
 	if !out.OK {

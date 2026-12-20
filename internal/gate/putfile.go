@@ -377,7 +377,7 @@ func (g *Gate) fetchSource(ctx context.Context, p access.Principal, n int, pf *a
 	do := func(path, accept string, max int) (*httpexec.Response, error) {
 		req := httpexec.Request{Method: "GET", Path: path, Headers: map[string]string{"Accept": accept, "X-GitHub-Api-Version": "2022-11-28"}}
 		res, err := httpexec.Do(ctx, httpexec.Spec{BaseURL: l.target.BaseURL, Auth: auth, Secret: secret, TLSFingerprint: l.target.TLSFingerprint, TLSServerName: l.target.TLSServerName, TLSLegacyRSA: l.target.TLSLegacyRSA,
-			Timeout: g.callTimeout(), MaxBody: max, Dial: l.dialer(ctx)}, req)
+			Timeout: g.callTimeout(), MaxBody: max, Dial: l.dialer(ctx), Idempotent: true}, req)
 		e := audit.Event{Type: audit.TypeRO, Target: l.name, Method: "GET", Path: path, Message: "put_file: fetch from source " + pf.Source}
 		if err != nil {
 			e.Type, e.Code, e.Message = audit.TypeError, CodeTarget, m.mask(err.Error())
@@ -465,18 +465,18 @@ func escapeSegments(p string) string {
 // target. The rw ssh_prefix of an rw filter is not applied: it prepares a
 // login environment (e.g. for `ha`), and these commands need only POSIX sh
 // and file tools.
-func (g *Gate) putSSH(ctx context.Context, l *lease, key []byte, cmd string, stdin []byte) (*sshexec.Result, error) {
+func (g *Gate) putSSH(ctx context.Context, l *lease, key []byte, cmd string, stdin []byte, idempotent bool) (*sshexec.Result, error) {
 	t := l.target
 	return sshexec.Run(ctx, sshexec.Spec{
 		Host: t.Host, Port: t.Port, HostKey: t.HostKey, User: t.RW.User, Key: key,
-		Timeout: g.rwTimeout(), MaxOutput: MaxPutOld + 64<<10, Stdin: stdin, Dial: l.dialer(ctx),
+		Timeout: g.rwTimeout(), MaxOutput: MaxPutOld + 64<<10, Stdin: stdin, Dial: l.dialer(ctx), Idempotent: idempotent,
 	}, cmd)
 }
 
 // putState reads dest with an already leased key.
 func (g *Gate) putState(ctx context.Context, l *lease, key []byte, dest string) (remoteFile, error) {
 	m := g.outMask()
-	res, err := g.putSSH(ctx, l, key, putStateCmd(dest), nil)
+	res, err := g.putSSH(ctx, l, key, putStateCmd(dest), nil, true)
 	if err != nil {
 		return remoteFile{}, errors.New(stepError(err, m))
 	}
@@ -575,13 +575,13 @@ func (g *Gate) rwPut(ctx context.Context, l *lease, pf *approval.PutFile) approv
 		// a fresh context: the step's may have ended
 		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer ccancel()
-		res, err := g.putSSH(cctx, l, key, putCleanupCmd(tmp), nil)
+		res, err := g.putSSH(cctx, l, key, putCleanupCmd(tmp), nil, true)
 		if err != nil || res.ExitCode != 0 {
 			return fmt.Sprintf(" The temporary file %s could not be removed – remove it on the target.", tmp)
 		}
 		return ""
 	}
-	res, err := g.putSSH(ctx, l, key, putWriteCmd(tmp), pf.Content)
+	res, err := g.putSSH(ctx, l, key, putWriteCmd(tmp), pf.Content, false)
 	if err != nil || res.ExitCode != 0 {
 		why := ""
 		if err != nil {
@@ -591,10 +591,14 @@ func (g *Gate) rwPut(ctx context.Context, l *lease, pf *approval.PutFile) approv
 		}
 		return fail("writing the temporary file next to %q failed (%s); the file on the target is unchanged.%s", pf.Dest, clipText(why, 512), cleanup())
 	}
-	res, err = g.putSSH(ctx, l, key, putInstallCmd(tmp, pf.Dest, pf.Mode, pf.Old.Owner, pf.Old.Exists), nil)
+	res, err = g.putSSH(ctx, l, key, putInstallCmd(tmp, pf.Dest, pf.Mode, pf.Old.Owner, pf.Old.Exists), nil, false)
 	switch {
+	case err != nil && stepOutcome(err) == approval.OutcomeUnknown:
+		res := fail("installing the file was started, but its result did not arrive (%s); the file may or may not have been replaced – read %q before submitting again.%s", clipText(stepError(err, m), 512), pf.Dest, cleanup())
+		res.Outcome = approval.OutcomeUnknown
+		return res
 	case err != nil:
-		return fail("installing the file failed (%s); the outcome is uncertain – read %q before submitting again.%s", clipText(stepError(err, m), 512), pf.Dest, cleanup())
+		return fail("installing the file could not be started (%s); the file on the target is unchanged.%s", clipText(stepError(err, m), 512), cleanup())
 	case res.ExitCode == installChanged:
 		return approval.StepResult{Error: errTargetChanged(pf.Dest, "it appeared, disappeared or changed type while it was written") + cleanup()}
 	case res.ExitCode != 0:

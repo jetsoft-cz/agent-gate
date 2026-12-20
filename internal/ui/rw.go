@@ -21,6 +21,7 @@ import (
 
 type resultView struct {
 	OK        bool
+	Unknown   bool // sent, but its result did not arrive (it may have run)
 	Summary   string
 	Output    string
 	Error     string
@@ -137,7 +138,7 @@ func (s *Server) view(ss *session, r *approval.Request) rwView {
 		}
 		if i < len(r.Results) {
 			res := r.Results[i]
-			rv := &resultView{OK: res.OK, Output: res.Output, Error: res.Error, Truncated: res.Truncated}
+			rv := &resultView{OK: res.OK, Unknown: res.Outcome == approval.OutcomeUnknown, Output: res.Output, Error: res.Error, Truncated: res.Truncated}
 			switch {
 			case res.ExitCode != nil:
 				rv.Summary = fmt.Sprintf("exit %d", *res.ExitCode)

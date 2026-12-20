@@ -44,7 +44,7 @@ const rwCard = `{{define "rwtitle"}}{{if eq .Kind "http"}}{{icon "globe"}}{{else
 {{template "longnote" .}}<div class="agent"><div class="agent-label">{{template "steplabel" .}} <span class="note note-wide">– exactly what is sent{{if .Prefix}}; everything not highlighted was written by the agent{{else}}; written by the agent{{end}}</span></div>
 {{if .Long}}<div class="scrollbox" tabindex="0" role="region" aria-label="Content of step {{.N}}, {{.Lines}} lines, scrollable">{{end}}<pre class="code">
 {{if .Prefix}}<span class="fixed" title="fixed by policy (rw filter {{.PrefixFilter}})">{{.Prefix}}</span> {{end}}{{.Text}}</pre>{{if .Long}}</div>{{end}}</div>{{end}}
-{{with .Result}}<div class="result">{{if .OK}}{{template "badge" (badge "result" "ok")}}{{else}}{{template "badge" (badge "result" "failed")}}{{end}}{{if .Summary}} <span class="mono">{{.Summary}}</span>{{end}}{{if .Error}} <span class="wrap">{{.Error}}</span>{{end}}</div>
+{{with .Result}}<div class="result">{{if .OK}}{{template "badge" (badge "result" "ok")}}{{else if .Unknown}}{{template "badge" (badge "result" "unknown")}}{{else}}{{template "badge" (badge "result" "failed")}}{{end}}{{if .Summary}} <span class="mono">{{.Summary}}</span>{{end}}{{if .Error}} <span class="wrap">{{.Error}}</span>{{end}}</div>
 {{if .Output}}<div class="agent"><div class="agent-label">{{icon "file-text"}}Output <span class="note note-wide">– from the target, masked by the gate{{if .Truncated}}; truncated by the gate{{end}}</span></div><div class="output-scroll"><pre class="code">
 {{.Output}}{{if .Truncated}}
 … (truncated){{end}}</pre></div></div>{{end}}{{end}}

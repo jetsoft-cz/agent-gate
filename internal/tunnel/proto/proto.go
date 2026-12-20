@@ -144,6 +144,7 @@ const (
 	ReasonBadSignature = "bad_signature" // the open's signature does not verify
 	ReasonNotProven    = "not_proven"    // the gate has not proven itself on this connection
 	ReasonStream       = "stream_failed" // the stream connection to the gate failed
+	ReasonStopping     = "stopping"      // the runner is stopping: it lets open connections finish, opens no new ones
 )
 
 // Info is what a runner says about itself on a control connection: for the

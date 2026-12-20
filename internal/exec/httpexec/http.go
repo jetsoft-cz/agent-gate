@@ -40,6 +40,9 @@ type Spec struct {
 	// Dial opens the TCP connection (nil: the gate dials itself). TLS –
 	// the CA check, TLSServerName, the pin – runs on top of it in the gate.
 	Dial exec.Dialer
+	// Idempotent: the request only reads (ro_http), so it may be sent again
+	// when the connection broke after it was sent. A write leaves it false.
+	Idempotent bool
 }
 
 type Request struct {
@@ -227,7 +230,13 @@ func Do(ctx context.Context, s Spec, r Request) (*Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
+	resp, err := send(ctx, client, s.Idempotent, req, func() (*http.Request, error) {
+		req, err := newReq()
+		if err == nil && s.Auth != "digest" {
+			err = setAuth(req, s.Auth, s.Secret)
+		}
+		return req, err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: %w", method, u.Redacted(), err)
 	}
@@ -247,7 +256,14 @@ func Do(ctx context.Context, s Spec, r Request) (*Response, error) {
 			return nil, err
 		}
 		req.Header.Set("Authorization", a)
-		if resp, err = client.Do(req); err != nil {
+		authorized := func() (*http.Request, error) {
+			r, err := newReq()
+			if err == nil {
+				r.Header.Set("Authorization", a)
+			}
+			return r, err
+		}
+		if resp, err = send(ctx, client, s.Idempotent, req, authorized); err != nil {
 			return nil, fmt.Errorf("%s %s: %w", method, u.Redacted(), err)
 		}
 	}
@@ -255,7 +271,9 @@ func Do(ctx context.Context, s Spec, r Request) (*Response, error) {
 
 	buf := &exec.LimitedBuffer{Max: max}
 	if _, err := io.Copy(buf, io.LimitReader(resp.Body, int64(max)+1)); err != nil {
-		return nil, fmt.Errorf("reading response: %w", err)
+		// the target answered (it had the request) but the rest of its
+		// answer did not arrive
+		return nil, fmt.Errorf("%w: the connection was lost while the response (HTTP %d) was read; the request may have taken effect: reading response: %w", exec.ErrOutcomeUnknown, resp.StatusCode, err)
 	}
 	out := &Response{Status: resp.StatusCode, Headers: map[string]string{}, Body: buf.String(), Truncated: buf.Truncated}
 	for k, v := range resp.Header {

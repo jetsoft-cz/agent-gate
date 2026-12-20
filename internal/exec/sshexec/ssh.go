@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -33,6 +34,10 @@ type Spec struct {
 	// Dial opens the TCP connection (nil: the gate dials itself). The host
 	// key is verified on whatever connection it returns.
 	Dial exec.Dialer
+	// Idempotent: the command only reads (the gate's policy guarantees it),
+	// so it may run again when its connection broke while it ran. A write
+	// leaves it false: its unknown outcome is reported, never repeated.
+	Idempotent bool
 }
 
 type Result struct {
@@ -40,6 +45,9 @@ type Result struct {
 	Stderr    string `json:"stderr"`
 	ExitCode  int    `json:"exit_code"` // -1 if the target did not report one
 	Truncated bool   `json:"truncated"`
+	// Attempts is how many connections it took (more than 1 when a
+	// connection broke before the command was sent); not shown to agents.
+	Attempts int `json:"-"`
 }
 
 // ErrHostKey means the target presented a different host key than pinned.
@@ -78,14 +86,21 @@ func ParsePrivateKey(key []byte) (ssh.Signer, error) {
 // Run executes command exactly as given (the caller has already built it from
 // policy) and returns its output and exit code. A non-zero exit code is not an
 // error.
+//
+// Every error wraps exec.ErrNotStarted (the command was not sent: nothing
+// ran) or exec.ErrOutcomeUnknown (the connection was lost or the time ran
+// out after the command was sent: it may have run). A connection that breaks
+// before the command is sent – a dropped tunnel, a restarted runner – is
+// opened again, up to len(exec.RetryDelays)+1 times within the timeout. The
+// command itself is sent again only when s.Idempotent (a read).
 func Run(ctx context.Context, s Spec, command string) (*Result, error) {
 	pinned, _, _, _, err := ssh.ParseAuthorizedKey([]byte(s.HostKey))
 	if err != nil {
-		return nil, fmt.Errorf("pinned host key: %w", err)
+		return nil, notStarted(fmt.Errorf("pinned host key: %w", err))
 	}
 	signer, err := ParsePrivateKey(s.Key)
 	if err != nil {
-		return nil, fmt.Errorf("private key: %w", err)
+		return nil, notStarted(fmt.Errorf("private key: %w", err))
 	}
 	timeout := s.Timeout
 	if timeout <= 0 {
@@ -102,15 +117,63 @@ func Run(ctx context.Context, s Spec, command string) (*Result, error) {
 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-
 	addr := net.JoinHostPort(s.Host, strconv.Itoa(port))
-	conn, err := exec.DialerOr(s.Dial).DialContext(ctx, "tcp", addr)
+
+	for attempts := 1; ; attempts++ {
+		c, retry, err := connect(ctx, s, addr, pinned, signer, timeout)
+		if err == nil {
+			res, rerr := c.run(ctx, command, s.Stdin, max)
+			c.close()
+			if res != nil {
+				res.Attempts = attempts
+			}
+			// Only a read (Idempotent) whose connection broke while it ran
+			// may run again; a write's unknown outcome is final.
+			if rerr == nil || !s.Idempotent || !errors.Is(rerr, exec.ErrOutcomeUnknown) || ctx.Err() != nil {
+				return res, rerr
+			}
+			retry, err = true, rerr
+		}
+		if !retry || attempts > len(exec.RetryDelays) || !exec.Pause(ctx, exec.RetryDelays[attempts-1]) {
+			if attempts > 1 {
+				err = fmt.Errorf("%w (%d attempts)", err, attempts)
+			}
+			if errors.Is(err, exec.ErrOutcomeUnknown) {
+				return nil, err
+			}
+			return nil, notStarted(err)
+		}
+	}
+}
+
+// conn is an SSH connection with one session open, nothing sent on it yet.
+type conn struct {
+	nc     net.Conn
+	stop   func() bool
+	client *ssh.Client
+	sess   *ssh.Session
+}
+
+func (c *conn) close() {
+	if c.sess != nil {
+		c.sess.Close()
+	}
+	c.client.Close()
+	c.stop()
+}
+
+// connect dials, verifies the host key, authenticates and opens a session.
+// retry reports a transient failure: the connection broke on the way.
+func connect(ctx context.Context, s Spec, addr string, pinned ssh.PublicKey, signer ssh.Signer, timeout time.Duration) (_ *conn, retry bool, _ error) {
+	nc, err := exec.DialerOr(s.Dial).DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("connect %s: %w", addr, err)
+		if ctx.Err() != nil {
+			return nil, false, fmt.Errorf("connect %s: %w", addr, ctx.Err())
+		}
+		return nil, exec.IsTransient(err), fmt.Errorf("connect %s: %w", addr, err)
 	}
 	// Closing the connection aborts the handshake or the running command.
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stop()
+	stop := context.AfterFunc(ctx, func() { nc.Close() })
 
 	hostKeyErr := false
 	cfg := &ssh.ClientConfig{
@@ -128,37 +191,55 @@ func Run(ctx context.Context, s Spec, command string) (*Result, error) {
 		HostKeyAlgorithms: hostKeyAlgorithms(pinned.Type()),
 		Timeout:           timeout,
 	}
-	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	cc, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
 	if err != nil {
-		conn.Close()
-		if hostKeyErr {
-			return nil, fmt.Errorf("%s: %w", addr, ErrHostKey)
+		nc.Close()
+		stop()
+		switch {
+		case hostKeyErr:
+			return nil, false, fmt.Errorf("%s: %w", addr, ErrHostKey)
+		case ctx.Err() != nil:
+			return nil, false, fmt.Errorf("%s: %w", addr, ctx.Err())
 		}
+		return nil, exec.IsTransient(err), fmt.Errorf("ssh %s: %w", addr, err)
+	}
+	c := &conn{nc: nc, stop: stop, client: ssh.NewClient(cc, chans, reqs)}
+	c.sess, err = c.client.NewSession()
+	if err != nil {
+		c.close()
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("%s: %w", addr, ctx.Err())
+			return nil, false, fmt.Errorf("ssh session: %w", ctx.Err())
 		}
-		return nil, fmt.Errorf("ssh %s: %w", addr, err)
+		return nil, exec.IsTransient(err), fmt.Errorf("ssh session: %w", err)
 	}
-	client := ssh.NewClient(c, chans, reqs)
-	defer client.Close()
+	return c, false, nil
+}
 
-	sess, err := client.NewSession()
-	if err != nil {
-		return nil, fmt.Errorf("ssh session: %w", err)
-	}
-	defer sess.Close()
-
+// run sends the command on the session and collects its result.
+func (c *conn) run(ctx context.Context, command string, stdin []byte, max int) (*Result, error) {
 	stdout := &exec.LimitedBuffer{Max: max}
 	stderr := &exec.LimitedBuffer{Max: max}
-	sess.Stdout, sess.Stderr = stdout, stderr
-	if s.Stdin != nil {
-		sess.Stdin = bytes.NewReader(s.Stdin)
+	c.sess.Stdout, c.sess.Stderr = stdout, stderr
+	if stdin != nil {
+		c.sess.Stdin = bytes.NewReader(stdin)
+	}
+	res := &Result{ExitCode: 0}
+	collect := func() {
+		res.Stdout, res.Stderr = stdout.String(), stderr.String()
+		res.Truncated = stdout.Truncated || stderr.Truncated
 	}
 
-	res := &Result{ExitCode: 0}
-	err = sess.Run(command)
-	res.Stdout, res.Stderr = stdout.String(), stderr.String()
-	res.Truncated = stdout.Truncated || stderr.Truncated
+	if err := c.sess.Start(command); err != nil {
+		// x/crypto: the target answered the exec request with "no" – it
+		// refused to start the command. Anything else is a transport error
+		// after the request was (possibly) sent.
+		if strings.HasPrefix(err.Error(), "ssh: command ") && strings.HasSuffix(err.Error(), " failed") && ctx.Err() == nil {
+			return nil, notStarted(errors.New("ssh: the target refused to start the command"))
+		}
+		return nil, c.lost(ctx, err)
+	}
+	err := c.sess.Wait()
+	collect()
 
 	var exitErr *ssh.ExitError
 	var missing *ssh.ExitMissingError
@@ -167,11 +248,56 @@ func Run(ctx context.Context, s Spec, command string) (*Result, error) {
 	case errors.As(err, &exitErr):
 		res.ExitCode = exitErr.ExitStatus()
 	case ctx.Err() != nil:
-		return res, fmt.Errorf("command aborted: %w", ctx.Err())
+		return res, c.lost(ctx, err)
 	case errors.As(err, &missing):
+		// x/crypto reports a connection lost while the command ran exactly
+		// like a target that closed the channel without an exit status
+		// (allowed, some devices do it). Only a live connection tells them
+		// apart.
+		if !c.alive(ctx) {
+			return res, c.lost(ctx, errors.New("connection lost"))
+		}
 		res.ExitCode = -1
 	default:
-		return res, fmt.Errorf("ssh run: %w", err)
+		return res, c.lost(ctx, err)
 	}
 	return res, nil
+}
+
+// lost is the error of a command whose result did not arrive.
+func (c *conn) lost(ctx context.Context, err error) error {
+	if ctx.Err() == context.DeadlineExceeded {
+		return fmt.Errorf("%w: the time limit ran out after the command was sent; it may have run (completely or in part): %w", exec.ErrOutcomeUnknown, ctx.Err())
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	return fmt.Errorf("%w: the connection was lost after the command was sent; it may have run (completely or in part): %w", exec.ErrOutcomeUnknown, err)
+}
+
+// aliveTimeout bounds the keepalive that checks the connection.
+const aliveTimeout = 5 * time.Second
+
+// alive reports whether the connection still answers a keepalive (every SSH
+// server must answer a global request that wants a reply, if only with "no").
+func (c *conn) alive(ctx context.Context) bool {
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.client.SendRequest("keepalive@openssh.com", true, nil)
+		done <- err
+	}()
+	t := time.NewTimer(aliveTimeout)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err == nil
+	case <-t.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func notStarted(err error) error {
+	return fmt.Errorf("%w: %w", exec.ErrNotStarted, err)
 }

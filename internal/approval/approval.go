@@ -31,9 +31,14 @@ const (
 	Running  = "running"  // approved, being executed
 	Done     = "done"     // every step succeeded
 	Failed   = "failed"   // a step failed; later steps were not run
+	Unknown  = "unknown"  // a step's result is unknown (connection lost after it was sent); later steps were not run
 	Rejected = "rejected" // a human said no
 	Expired  = "expired"  // nobody decided in time
 )
+
+// OutcomeUnknown is StepResult.Outcome of a step that was sent to the target
+// but whose result did not arrive: it may have run.
+const OutcomeUnknown = "unknown"
 
 // Step is one write: an SSH command (sent as is) or an HTTP request.
 //
@@ -118,6 +123,9 @@ type StepResult struct {
 	Truncated bool   `json:"truncated,omitempty"`
 	Error     string `json:"error,omitempty"`
 	OK        bool   `json:"ok"`
+	// Outcome is OutcomeUnknown when the step was sent but its result did
+	// not arrive (OK is false then, and Error says so); "" otherwise.
+	Outcome string `json:"outcome,omitempty"`
 }
 
 // Request is a snapshot of a request; the queue hands out copies only.
@@ -143,7 +151,7 @@ type Request struct {
 
 // Final reports whether the request can no longer change.
 func (r *Request) Final() bool {
-	return r.State == Done || r.State == Failed || r.State == Rejected || r.State == Expired
+	return r.State == Done || r.State == Failed || r.State == Unknown || r.State == Rejected || r.State == Expired
 }
 
 var (
@@ -561,6 +569,9 @@ func (q *Queue) Finish(id string, results []StepResult) (*Request, error) {
 	for _, res := range results {
 		if !res.OK {
 			r.State = Failed
+			if res.Outcome == OutcomeUnknown {
+				r.State = Unknown
+			}
 		}
 	}
 	release(r)

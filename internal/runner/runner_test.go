@@ -99,6 +99,8 @@ type env struct {
 	r     *Runner
 	log   *syncBuf
 	dials chan string
+	stop  context.CancelFunc // ends Run's ctx (the runner then drains)
+	done  chan struct{}     // closed when Run returned
 }
 
 func start(t *testing.T, mutate func(*Config), control func(*ctlSide)) *env {
@@ -129,6 +131,7 @@ func start(t *testing.T, mutate func(*Config), control func(*ctlSide)) *env {
 	e.r = r
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	e.stop, e.done = cancel, done
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 	return e
@@ -362,4 +365,96 @@ func (c *closeConn) Close() error {
 	err := c.Conn.Close()
 	c.once.Do(func() { close(c.done) })
 	return err
+}
+
+// waitLog waits until the runner's log contains want.
+func (e *env) waitLog(t *testing.T, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(e.log.String(), want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("log lacks %q:\n%s", want, e.log.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A stopping runner lets an open connection finish (it still passes bytes),
+// refuses new opens with "stopping", and stops once the connection ends.
+func TestStopDrainsOpenConnections(t *testing.T) {
+	var ctl *ctlSide
+	ready := make(chan struct{})
+	e := start(t, nil, func(c *ctlSide) {
+		ctl = c
+		c.proof(c.g.key)
+		c.open(c.g.key, "o1", "echo.lan", 7)
+		close(ready)
+	})
+	<-ready
+	nc := <-e.g.streams
+	e.stop()
+	e.waitLog(t, "stopping: waiting up to 15s for 1 open connection(s)")
+
+	ctl.open(ctl.g.key, "o2", "echo.lan", 7)
+	if r := e.refusal(t, "o2"); r != proto.ReasonStopping {
+		t.Fatalf("open while stopping: %q", r)
+	}
+	nc.Write([]byte("hi"))
+	b := make([]byte, 2)
+	nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := nc.Read(b); err != nil || string(b) != "hi" {
+		t.Fatalf("echo while stopping %q %v", b, err)
+	}
+	select {
+	case <-e.done:
+		t.Fatal("the runner stopped with a connection still open")
+	default:
+	}
+	nc.Close()
+	select {
+	case <-e.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the runner did not stop after the connection ended")
+	}
+	if !strings.Contains(e.log.String(), "stopping: open connections finished") {
+		t.Fatalf("log:\n%s", e.log.String())
+	}
+}
+
+// After DrainTimeout the remaining connections are closed.
+func TestStopDrainTimeout(t *testing.T) {
+	e := start(t, func(c *Config) { c.DrainTimeout = duration{200 * time.Millisecond} }, func(c *ctlSide) {
+		c.proof(c.g.key)
+		c.open(c.g.key, "o1", "echo.lan", 7)
+	})
+	nc := <-e.g.streams
+	defer nc.Close()
+	start := time.Now()
+	e.stop()
+	select {
+	case <-e.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the runner did not stop after the drain timeout")
+	}
+	if d := time.Since(start); d < 200*time.Millisecond {
+		t.Fatalf("stopped after %s, before the drain timeout", d)
+	}
+	if !strings.Contains(e.log.String(), "still open after 200ms – closing them") {
+		t.Fatalf("log:\n%s", e.log.String())
+	}
+}
+
+// Without open connections a runner stops at once.
+func TestStopWithoutConnections(t *testing.T) {
+	e := start(t, nil, func(c *ctlSide) { c.proof(c.g.key) })
+	e.waitLog(t, "starting")
+	start := time.Now()
+	e.stop()
+	<-e.done
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("took %s", d)
+	}
+	if !strings.Contains(e.log.String(), "stopping: no open connections") {
+		t.Fatalf("log:\n%s", e.log.String())
+	}
 }

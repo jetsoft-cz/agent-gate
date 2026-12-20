@@ -47,6 +47,7 @@ import (
 	"time"
 
 	"github.com/jetsoft-cz/agent-gate/internal/access"
+	"github.com/jetsoft-cz/agent-gate/internal/approval"
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
 	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/exec"
@@ -125,11 +126,26 @@ func errUnreachable(err error) *Error {
 // targetError maps an executor's error for the caller: a failed open of a
 // runner is "unavailable" (neutral), anything else a target error (masked).
 func targetError(err error, m outMask) *Error {
+	if errors.Is(err, exec.ErrOutcomeUnknown) {
+		return errf(CodeOutcomeUnknown, "the result is unknown, this is not a failure – %s. Read again (for a read), or read the state on the target before doing anything else", m.mask(err.Error()))
+	}
 	var oe *tunnel.OpenError
 	if errors.As(err, &oe) {
 		return errUnreachable(err)
 	}
 	return errf(CodeTarget, "%s", m.mask(err.Error()))
+}
+
+// outcomeUnknownNote ends the error of a step whose result is unknown.
+const outcomeUnknownNote = " – the result is unknown, this is not a failure: read the state on the target before submitting anything again"
+
+// stepOutcome is the outcome of a step that failed with err: "unknown" when
+// the command or request was sent and its result did not arrive.
+func stepOutcome(err error) string {
+	if errors.Is(err, exec.ErrOutcomeUnknown) {
+		return approval.OutcomeUnknown
+	}
+	return ""
 }
 
 // viaOf is the runner of a target in effect ("" internal or unknown).
@@ -446,6 +462,17 @@ func stepError(err error, m outMask) string {
 		return oe.Error()
 	}
 	return m.mask(err.Error())
+}
+
+// stepFailure is the result of a write step whose executor failed: a step
+// that was sent but whose result did not arrive is marked unknown (not a
+// failure; the request ends in state "unknown"), anything else failed.
+func stepFailure(err error, m outMask) approval.StepResult {
+	res := approval.StepResult{Error: stepError(err, m), Outcome: stepOutcome(err)}
+	if res.Outcome == approval.OutcomeUnknown {
+		res.Error += outcomeUnknownNote
+	}
+	return res
 }
 
 // callType reports whether records of type t are about a call to a target
