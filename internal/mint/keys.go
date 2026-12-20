@@ -10,7 +10,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
+
+	"github.com/jetsoft-cz/agent-gate/internal/pemtext"
 )
 
 // minRSABits is the smallest RSA key accepted for signing.
@@ -71,9 +74,29 @@ func (k *keyMaterial) wipe() {
 // parseKeyPEM parses a PEM secret holding exactly one RSA private key (PKCS#1
 // "RSA PRIVATE KEY" or PKCS#8 "PRIVATE KEY") and, if wantCert, the certificate
 // for that key ("CERTIFICATE"; with several, the one whose public key matches
-// is chosen). Blocks may come in any order. Error descriptions never contain
-// key material. secret is not modified.
+// is chosen). Blocks may come in any order. A secret pasted into a single-line
+// vault field (Passbolt's web UI) loses its line breaks or gets spaces instead;
+// when no PEM block is found, the blocks are rebuilt (pemtext) and parsed
+// again. Error descriptions never contain key material. secret is not
+// modified.
 func parseKeyPEM(provider string, secret []byte, wantCert bool) (*keyMaterial, error) {
+	km, err := parseKeyBlocks(provider, secret, wantCert)
+	var e *Error
+	if err == nil || !errors.As(err, &e) || e.Description != descNoBlocks {
+		return km, err
+	}
+	fixed, ok := pemtext.Rewrap(secret)
+	if !ok {
+		return nil, err
+	}
+	defer Wipe(fixed)
+	return parseKeyBlocks(provider, fixed, wantCert)
+}
+
+const descNoBlocks = "the secret contains no PEM blocks"
+
+// parseKeyBlocks is parseKeyPEM without the rebuilding of lost line breaks.
+func parseKeyBlocks(provider string, secret []byte, wantCert bool) (*keyMaterial, error) {
 	bad := func(desc string) error { return newErr(ErrInvalidSecret, provider, desc) }
 	var (
 		km     keyMaterial
@@ -133,7 +156,7 @@ func parseKeyPEM(provider string, secret []byte, wantCert bool) (*keyMaterial, e
 		}
 	}
 	if blocks == 0 {
-		return fail("the secret contains no PEM blocks")
+		return fail(descNoBlocks)
 	}
 	if km.key == nil {
 		return fail("the PEM secret contains no private key")

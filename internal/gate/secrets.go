@@ -72,6 +72,7 @@ import (
 	"github.com/jetsoft-cz/agent-gate/internal/config"
 	"github.com/jetsoft-cz/agent-gate/internal/mint"
 	"github.com/jetsoft-cz/agent-gate/internal/passkey"
+	"github.com/jetsoft-cz/agent-gate/internal/pemtext"
 	"github.com/jetsoft-cz/agent-gate/internal/vault"
 	"github.com/jetsoft-cz/agent-gate/internal/vault/local"
 )
@@ -580,6 +581,9 @@ func checkTyped(kind vault.Kind, short string, secret []byte) (value []byte, pub
 		vault.Wipe(value)
 		return nil, "", errf(CodeBadRequest, "a token or password is one line")
 	}
+	if kind == vault.KindSSH || kind == vault.KindKey {
+		value = restoreLineBreaks(value)
+	}
 	switch kind {
 	case vault.KindSSH:
 		raw, err := ssh.ParseRawPrivateKey(value)
@@ -612,6 +616,28 @@ func checkTyped(kind vault.Kind, short string, secret []byte) (value []byte, pub
 		}
 	}
 	return value, public, nil
+}
+
+// restoreLineBreaks returns value with its PEM blocks rebuilt (pemtext) when it
+// holds none that encoding/pem can read – a key copied from a single-line
+// field (Passbolt's web UI) with its line breaks lost – so the record keeps a
+// normal PEM. Otherwise, or when the rebuilt text would be too long, value
+// itself. The value replaced is wiped.
+func restoreLineBreaks(value []byte) []byte {
+	if b, _ := pem.Decode(value); b != nil {
+		vault.Wipe(b.Bytes)
+		return value
+	}
+	fixed, ok := pemtext.Rewrap(value)
+	if !ok {
+		return value
+	}
+	if len(fixed) > local.MaxSecretSize {
+		vault.Wipe(fixed)
+		return value
+	}
+	vault.Wipe(value)
+	return fixed
 }
 
 // certificateOf is the first certificate of a PEM bundle, in PEM.

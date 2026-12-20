@@ -48,6 +48,10 @@ runners with, [runner.md](runner.md) §5).
 | `token:<name>` | http targets | depends on `auth`, see below |
 | `key:<name>` | minted credentials (Entra, GitHub App) | Entra – private key **and** its certificate in one PEM bundle, or generated in the gate; GitHub App – the App's private key (RSA, PKCS#1) |
 
+A PEM secret (`ssh:` key, `key:` key and certificate) may be pasted into Passbolt's password field even though its web
+UI drops the line breaks (or turns them into spaces): the gate rebuilds the PEM blocks before reading them, and a key
+pasted that way into the gate is stored as a normal PEM.
+
 In the Passbolt folder, records of any other kind (`wg:…`, `admin:…`) are ignored, so the folder may hold notes for
 humans. A common naming scheme is `<network>-<device>[-ro|-rw]`, one record per account.
 
