@@ -10,13 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"regexp"
 	"strconv"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"github.com/jetsoft-cz/agent-gate/internal/exec"
+	"github.com/jetsoft-cz/agent-gate/internal/pemtext"
 )
 
 type Spec struct {
@@ -54,36 +54,21 @@ func hostKeyAlgorithms(keyType string) []string {
 	return []string{keyType}
 }
 
-var pemBlock = regexp.MustCompile(`-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END ([A-Z0-9 ]+)-----`)
-
 // ParsePrivateKey parses an OpenSSH / PEM private key. A vault's password field
 // is often single-line, so a pasted key arrives with its line breaks lost or
-// turned into spaces ("ssh: no key found"); such a key is rebuilt – header,
-// base64 body re-wrapped at 70 characters, footer – and parsed again.
+// turned into spaces ("ssh: no key found"); such a key is rebuilt (pemtext)
+// and parsed again.
 func ParsePrivateKey(key []byte) (ssh.Signer, error) {
 	signer, err := ssh.ParsePrivateKey(key)
 	if err == nil {
 		return signer, nil
 	}
-	m := pemBlock.FindSubmatch(key)
-	if m == nil || !bytes.Equal(m[1], m[3]) {
+	fixed, ok := pemtext.Rewrap(key)
+	if !ok {
 		return nil, err
 	}
-	body := bytes.Join(bytes.Fields(m[2]), nil)
-	if len(body) == 0 {
-		return nil, err
-	}
-	var b bytes.Buffer
-	fmt.Fprintf(&b, "-----BEGIN %s-----\n", m[1])
-	for len(body) > 70 {
-		b.Write(body[:70])
-		b.WriteByte('\n')
-		body = body[70:]
-	}
-	b.Write(body)
-	fmt.Fprintf(&b, "\n-----END %s-----\n", m[1])
-	signer, err2 := ssh.ParsePrivateKey(b.Bytes())
-	clear(b.Bytes())
+	signer, err2 := ssh.ParsePrivateKey(fixed)
+	clear(fixed)
 	if err2 != nil {
 		return nil, err // the original error explains more than one about the rebuilt key
 	}
