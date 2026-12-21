@@ -1002,6 +1002,17 @@ func (s *Store) HolderOpen(ctx context.Context, oid string, credentialID, prf []
 // a new host name that invalidated every passkey). It runs offline, on a
 // copy of the file (agent-gate recover, docs/enhancements/0006 §5.4).
 func (s *Store) GrantWithRecovery(recoveryPriv []byte, toOID string, now time.Time) (n int, err error) {
+	return s.GrantWithRecoveryTo(recoveryPriv, toOID, nil, now)
+}
+
+// GrantWithRecoveryTo is GrantWithRecovery to only the waiting passkeys of
+// toOID whose credential ids are in only (nil: every waiting passkey). A
+// named passkey that is not waiting is not granted; if none of them is,
+// the error is ErrNothingToGrant.
+func (s *Store) GrantWithRecoveryTo(recoveryPriv []byte, toOID string, only [][]byte, now time.Time) (n int, err error) {
+	if only != nil && len(only) == 0 {
+		return 0, fmt.Errorf("%w: %s (no passkey chosen)", ErrNothingToGrant, toOID)
+	}
 	if err := checkOID(toOID); err != nil {
 		return 0, err
 	}
@@ -1023,7 +1034,16 @@ func (s *Store) GrantWithRecovery(recoveryPriv []byte, toOID string, now time.Ti
 		if err := checkStoreKey(d, sPriv); err != nil {
 			return err
 		}
-		n, err = grant(d, sPriv, toOID, GrantedByRecovery, nil, nil, now)
+		var pick func(credential, publicKey string) bool
+		if only != nil {
+			pick = func(credential, _ string) bool {
+				return slices.ContainsFunc(only, func(c []byte) bool { return credential == b64(c) })
+			}
+		}
+		n, err = grant(d, sPriv, toOID, GrantedByRecovery, nil, pick, now)
+		if errors.Is(err, ErrUnconfirmed) {
+			err = fmt.Errorf("%w: %s (none of the chosen passkeys is waiting)", ErrNothingToGrant, toOID)
+		}
 		return err
 	})
 	return n, err

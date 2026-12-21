@@ -97,6 +97,10 @@ func (s *Server) renderTargets(w http.ResponseWriter, ss *session, status int, m
 		adminOnly(w)
 		return
 	}
+	if s.singleUser && add.Role == "" {
+		// the owner's one permission role (0008): nothing else ever applies
+		add.Role = access.OwnerRole
+	}
 	d := targetsPageData{header: s.header(ss, "Settings", "settings"), Targets: defs, Problem: a.Problem, Error: msg, Add: add,
 		AddOptions: []option{{"ro", "ro"}, {"rw", "rw"}}}
 	if v, err := s.gate.Policy(ss.p); err == nil && v.Stored {

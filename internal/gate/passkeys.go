@@ -70,6 +70,8 @@ type passkeys struct {
 	dir  string           // state directory of passkeys.json
 	svc  *passkey.Service // nil until opened successfully
 	used map[string]time.Time
+	// lastSetupProblem is the last single-user setup problem logged (0008)
+	lastSetupProblem string
 }
 
 // maxUsedCeremonies bounds the used-ceremony set; beyond it new ceremonies
@@ -472,6 +474,9 @@ func (g *Gate) RemovePasskey(ctx context.Context, p access.Principal, credential
 // PasskeyRemovalNeedsGesture reports whether removing p's passkey
 // credentialID needs the gesture (it holds the secret store).
 func (g *Gate) PasskeyRemovalNeedsGesture(p access.Principal, credentialID string) bool {
+	if g.single {
+		return true // 0008: every removal, with one of the owner's passkeys
+	}
 	id, err := passkey.ParseCredentialID(credentialID)
 	return err == nil && g.holdsStore(p.OID, id)
 }
@@ -497,15 +502,31 @@ func removePasskeyBinding(oid, credentialID string) passkey.Binding {
 // holds the secret store.
 func (g *Gate) BeginRemovePasskey(ctx context.Context, p access.Principal, credentialID string) (options, pending []byte, err error) {
 	id, err := passkey.ParseCredentialID(credentialID)
+	plain := g.single && err == nil && !g.holdsStore(p.OID, id)
 	switch {
 	case !access.MaySignIn(p):
 		err = errSignIn()
+	case plain:
+		// single-user gate (0008): a passkey that does not hold the store is
+		// removed with an assertion of any passkey of the owner's
+		err = nil
 	case err != nil || !g.holdsStore(p.OID, id):
 		err = errf(CodeBadRequest, "this passkey does not hold the secret store – remove it without a gesture")
 	default:
 		err = g.lastHolderCheck(p.OID, id, false)
 	}
 	if err == nil {
+		err = g.ownerKeepsAPasskey(p.OID, 1) // single-user gate (0008); decided again at the removal
+	}
+	switch {
+	case err == nil && plain:
+		var svc *passkey.Service
+		if svc, err = g.passkeyService(); err != nil {
+			err = errPasskeyUnavailable(err)
+		} else if options, pending, err = svc.BeginApproval(p.OID, removePasskeyBinding(p.OID, credentialID)); err != nil {
+			err = g.passkeyError(err)
+		}
+	case err == nil:
 		options, pending, err = g.beginHolder(p, removePasskeyBinding(p.OID, credentialID))
 	}
 	if err != nil {
@@ -517,6 +538,15 @@ func (g *Gate) BeginRemovePasskey(ctx context.Context, p access.Principal, crede
 func (g *Gate) removePasskey(ctx context.Context, p access.Principal, credentialID string, proof *PasskeyProof) error {
 	if !access.MaySignIn(p) {
 		return errSignIn()
+	}
+	if g.single {
+		// the check and the removal under one lock: two removals in flight
+		// cannot both find one more passkey left
+		g.setupMu.Lock()
+		defer g.setupMu.Unlock()
+		if err := g.ownerKeepsAPasskey(p.OID, 1); err != nil {
+			return err
+		}
 	}
 	svc, err := g.passkeyService()
 	if err != nil {
@@ -532,6 +562,14 @@ func (g *Gate) removePasskey(ctx context.Context, p access.Principal, credential
 			return err
 		}
 		use, _, err := g.verifyHolder(ctx, p, removePasskeyBinding(p.OID, credentialID), "", "", proof)
+		if err != nil {
+			return err
+		}
+		how = fmt.Sprintf(", confirmed with passkey %q (%s)", use.Label, shortID(use.CredentialID))
+	} else if g.single {
+		// single-user gate (0008): no removal on the strength of a session
+		// alone (it lasts 30 days)
+		use, err := g.verifyCeremony(ctx, p, removePasskeyBinding(p.OID, credentialID), "", "", proof)
 		if err != nil {
 			return err
 		}
@@ -654,6 +692,13 @@ func (g *Gate) mayRemovePersonPasskeys(ctx context.Context, p access.Principal, 
 	if !access.IsAdmin(p) {
 		g.denied(ctx, p, "passkey_remove_person", "", "", CodeForbidden)
 		return errf(CodeForbidden, "administrators only")
+	}
+	if g.single && oid == access.OwnerOID {
+		// single-user gate (0008): the owner keeps a passkey – they remove
+		// theirs one by one, never the last (ownerKeepsAPasskey)
+		err := errf(CodeBadRequest, "this would remove every passkey of the owner, and nobody could sign in to this gate any more – remove passkeys one by one on My passkeys")
+		g.record(ctx, p, audit.Event{Type: audit.TypeDenied, Code: err.Code, Message: "passkey_remove_person: the owner's passkeys"})
+		return err
 	}
 	if err := g.lastHolderCheck(oid, nil, recoveryAtHand); err != nil {
 		g.record(ctx, p, audit.Event{Type: audit.TypeDenied, Code: denialCode(err), Message: "passkey_remove_person: the last holder of the secret store"})

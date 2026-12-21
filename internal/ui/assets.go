@@ -99,6 +99,10 @@ func scripts() template.HTML {
 // 'self' alone it drops that navigation silently and the button does nothing.
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self' " + entra.DefaultAuthorityBase + "; frame-ancestors 'none'; base-uri 'none'"
 
+// cspSingleUser is csp of a single-user gate (0008): nothing is signed in
+// elsewhere, so forms go to the gate itself only.
+const cspSingleUser = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+
 // staticFile is a file served under /admin/static/.
 type staticFile struct {
 	path, contentType, content string
@@ -464,6 +468,9 @@ type header struct {
 	Name, CSRF       string
 	Flash, FlashTone string
 	Admin            bool
+	// SingleUser: the gate has no identity provider (0008) – texts about
+	// Entra sign-in and roles read differently.
+	SingleUser bool
 	// Live names a page with live updates (live.go: dashboard, request):
 	// the live script and the connection indicator are
 	// included, and LiveSince is the cursor the page was rendered at.

@@ -20,7 +20,7 @@ import (
 
 // header returns the shell data of a signed-in page (and takes the flash).
 func (s *Server) header(ss *session, title, nav string) header {
-	h := header{Title: title, Nav: nav, Name: ss.p.Name, CSRF: ss.csrf, Admin: access.IsAdmin(ss.p)}
+	h := header{Title: title, Nav: nav, Name: ss.p.Name, CSRF: ss.csrf, Admin: access.IsAdmin(ss.p), SingleUser: s.singleUser}
 	h.Flash, h.FlashTone = s.takeFlash(ss)
 	return h
 }
@@ -30,7 +30,7 @@ func (s *Server) header(ss *session, title, nav string) header {
 // change in between is announced again rather than missed. A fragment
 // request leaves the flash for the next full page.
 func (s *Server) liveHeader(r *http.Request, ss *session, title, nav, live string) header {
-	h := header{Title: title, Nav: nav, Name: ss.p.Name, CSRF: ss.csrf, Admin: access.IsAdmin(ss.p),
+	h := header{Title: title, Nav: nav, Name: ss.p.Name, CSRF: ss.csrf, Admin: access.IsAdmin(ss.p), SingleUser: s.singleUser,
 		Live: live, LiveSince: s.live.cursor(ss.p)}
 	if !isFragment(r) {
 		h.Flash, h.FlashTone = s.takeFlash(ss)

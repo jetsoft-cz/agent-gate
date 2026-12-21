@@ -153,7 +153,7 @@ func (g *Gate) rwRequest(ctx context.Context, p access.Principal, targetName str
 		return nil, errf(CodeConflict, "the definition of target %q was changed while the request was prepared – submit it again", targetName)
 	}
 	r, err := g.Queue.Add(approval.Request{
-		Requester: p.OID, RequesterName: p.Name, Session: CallerFrom(ctx).Session,
+		Requester: p.OID, RequesterName: p.Name, Session: CallerFrom(ctx).Session, Source: CallerFrom(ctx).Source,
 		Target: targetName, Kind: t.Kind, Steps: clean, Reason: reason,
 	})
 	if errors.Is(err, approval.ErrQueueFull) {
@@ -650,7 +650,7 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 		if h != nil {
 			defer g.dropHolder(r.ID) // finished, failed or panicked: the key goes
 		}
-		g.executeAt(WithCaller(context.Background(), Caller{Session: r.Session}), p, r, revs, h)
+		g.executeAt(WithCaller(context.Background(), Caller{Session: r.Session, Source: r.Source}), p, r, revs, h)
 	}()
 	return ch, r.Target, nil
 }

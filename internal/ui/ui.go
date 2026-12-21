@@ -57,6 +57,15 @@ const (
 	// effect in the UI at the latest after this time (or at the next
 	// sign-in). The value of the pre-Entra UI is kept.
 	sessionTTL = 12 * time.Hour
+	// ownerSessionTTL is the absolute lifetime of a UI session on a
+	// single-user gate (0008): the owner signs in with a passkey, there are
+	// no roles that could change, and the session is in effect a binding of
+	// this browser to the owner. Sessions live in this process's memory only
+	// – a restart ends them. A stolen session cookie is UI access for up to
+	// this long, but nothing that needs a passkey: no unlock, no approval of
+	// a write, no policy or secret change, no new passkey (the step-up asks
+	// for a passkey whatever the session's age).
+	ownerSessionTTL = 30 * 24 * time.Hour
 	// loginTTL is how long a started sign-in (the sealed login cookie) stays
 	// valid.
 	loginTTL = 10 * time.Minute
@@ -199,6 +208,20 @@ type Server struct {
 	exchanges *ratelimit.Counter[netip.Prefix] // token endpoint calls, per source
 	loginAEAD cipher.AEAD                      // seals the login cookie; key random per process
 
+	// sessionTTL is the lifetime of a session of this mode: sessionTTL with
+	// Entra, ownerSessionTTL on a single-user gate.
+	sessionTTL time.Duration
+
+	// A single-user gate (0008, singleuser.go): the owner signs in with a
+	// passkey; owner is the gate's side of that. signIns are the passkey
+	// sign-ins in flight and setups the first-setup sessions – both apart
+	// from sessions, so neither can ever reach a page or an action.
+	singleUser bool
+	owner      OwnerGate
+	signIns    map[string]*pendingSignIn
+	setups     map[string]*setupSession
+	own        ownerState // rate limits, device key, page cache (singleuser.go)
+
 	mu       sync.Mutex
 	sessions map[string]*session
 	// activating marks persons with an activation in flight (by oid).
@@ -235,6 +258,7 @@ type session struct {
 	recoveryShown bool
 	registration  []byte // pending blob of the registration ceremony in flight
 	stepUp        string // token of a started step-up sign-in (in the sealed login cookie)
+	stepUpPending []byte // single-user (0008): the pending blob of the step-up passkey ceremony
 	stepUpExpires time.Time
 	mayRegister   time.Time // until when one registration may begin (after a fresh sign-in)
 }
@@ -249,13 +273,13 @@ type ceremony struct {
 // clearCeremonies drops every passkey ceremony state of the session (caller
 // holds s.mu).
 func (ss *session) clearCeremonies() {
-	ss.approval, ss.registration, ss.stepUp = nil, nil, ""
+	ss.approval, ss.registration, ss.stepUp, ss.stepUpPending = nil, nil, "", nil
 	ss.stepUpExpires, ss.mayRegister = time.Time{}, time.Time{}
 }
 
 func New(g Gate, events Events, auth Authenticator) *Server {
 	s := &Server{
-		gate: g, events: events, auth: auth, now: time.Now,
+		gate: g, events: events, auth: auth, now: time.Now, sessionTTL: sessionTTL,
 		sessions: map[string]*session{}, activating: map[string]bool{}, progress: map[string]*actProgress{},
 	}
 	s.loginRate = ratelimit.NewCounter[netip.Prefix](loginWindow, loginTrack, func() time.Time { return s.now() })
@@ -309,8 +333,6 @@ type route struct {
 func (s *Server) routes() []route {
 	rs := []route{
 		{"GET " + path("/{$}"), s.withPage(s.index)},
-		{"GET " + path("/login"), s.login},
-		{"GET " + config.CallbackPath, s.callback},
 		{"GET " + path("/activate/progress"), s.activateProgress},
 		{"POST " + path("/target-access"), s.withSession(s.targetAccess)},
 		{"POST " + path("/lock"), s.withSession(s.lock)},
@@ -341,13 +363,22 @@ func (s *Server) routes() []route {
 		{"POST " + path("/settings/change/{id}/apply"), s.withSession(s.policyChangeApply)},
 		{"POST " + path("/settings/change/{id}/cancel"), s.withSession(s.policyChangeCancel)},
 		{"GET " + path("/passkeys"), s.withPage(s.passkeysPage)},
-		{"POST " + path("/passkeys/step-up"), s.withSession(s.passkeyStepUp)},
 		{"POST " + path("/passkeys/register/begin"), s.withSession(s.passkeyRegisterBegin)},
 		{"POST " + path("/passkeys/register"), s.withSession(s.passkeyRegister)},
 		{"POST " + path("/passkeys/remove/begin"), s.withSession(s.passkeyRemoveBegin)},
 		{"POST " + path("/passkeys/remove"), s.withSession(s.passkeyRemove)},
 		{"POST " + path("/passkeys/people/remove/begin"), s.withSession(s.passkeyPeopleRemoveBegin)},
 		{"POST " + path("/passkeys/people/remove"), s.withSession(s.passkeyPeopleRemove)},
+	}
+	if s.singleUser {
+		// passkey sign-in, first setup, step-up by passkey (singleuser.go);
+		// no Entra routes at all
+		rs = append(rs, s.singleUserRoutes()...)
+	} else {
+		rs = append(rs,
+			route{"GET " + path("/login"), s.login},
+			route{"GET " + config.CallbackPath, s.callback},
+			route{"POST " + path("/passkeys/step-up"), s.withSession(s.passkeyStepUp)})
 	}
 	rs = append(rs, s.vaultRoutes()...)
 	rs = append(rs, s.secretRoutes()...)
@@ -365,15 +396,21 @@ func (s *Server) Handler() http.Handler {
 	for _, r := range s.routes() {
 		mux.HandleFunc(r.pattern, r.h)
 	}
+	if s.singleUser {
+		return securityHeadersCSP(cspSingleUser, mux)
+	}
 	return securityHeaders(mux)
 }
 
-func securityHeaders(h http.Handler) http.Handler {
+func securityHeaders(h http.Handler) http.Handler { return securityHeadersCSP(csp, h) }
+
+// securityHeadersCSP is securityHeaders with the given Content-Security-Policy.
+func securityHeadersCSP(policy string, h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hd := w.Header()
 		// Scripts only from our own static files (no inline script, no eval);
 		// fetch only to ourselves (the passkey begin routes).
-		hd.Set("Content-Security-Policy", csp)
+		hd.Set("Content-Security-Policy", policy)
 		hd.Set("X-Frame-Options", "DENY")
 		hd.Set("X-Content-Type-Options", "nosniff")
 		// same-origin, not no-referrer: with no-referrer browsers send "Origin: null" on
@@ -519,6 +556,19 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		renderMessage(w, http.StatusForbidden, refusedMessage)
 		return
 	}
+	s.startSession(w, p)
+	s.events.Record(audit.Event{Type: audit.TypeLogin, Principal: p.OID, PrincipalName: p.Name})
+
+	// A Strict cookie is not sent on a redirect chain that started at Entra,
+	// so continue with a same-site navigation.
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write([]byte(`<!doctype html><meta http-equiv="refresh" content="0;url=` + path("/") + `"><a href="` + path("/") + `">continue</a>`))
+}
+
+// startSession creates a session of p for this mode's lifetime
+// (s.sessionTTL), forgets expired ones and sets the session cookie: __Host-,
+// Secure, HttpOnly, SameSite=Strict, kept for as long as the session lasts.
+func (s *Server) startSession(w http.ResponseWriter, p access.Principal) *session {
 	id := randomToken()
 	s.mu.Lock()
 	now := s.now()
@@ -527,16 +577,12 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 			delete(s.sessions, k)
 		}
 	}
-	s.sessions[id] = &session{p: p, csrf: randomToken(), expires: now.Add(sessionTTL)}
+	ss := &session{p: p, csrf: randomToken(), expires: now.Add(s.sessionTTL)}
+	s.sessions[id] = ss
 	s.mu.Unlock()
-	s.events.Record(audit.Event{Type: audit.TypeLogin, Principal: p.OID, PrincipalName: p.Name})
-
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: id, Path: "/", Secure: true, HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
-	// A Strict cookie is not sent on a redirect chain that started at Entra,
-	// so continue with a same-site navigation.
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(`<!doctype html><meta http-equiv="refresh" content="0;url=` + path("/") + `"><a href="` + path("/") + `">continue</a>`))
+		SameSite: http.SameSiteStrictMode, MaxAge: int(s.sessionTTL.Seconds())})
+	return ss
 }
 
 func (s *Server) currentSession(r *http.Request) *session {
@@ -565,7 +611,7 @@ func (s *Server) withPage(h func(http.ResponseWriter, *http.Request, *session)) 
 				errorPage(w, http.StatusUnauthorized, "not signed in")
 				return
 			}
-			loginPage.Execute(w, nil)
+			s.signInPage(w)
 			return
 		}
 		h(w, r, ss)

@@ -1,5 +1,7 @@
 // Package mcpserver exposes the gate to agents as an MCP server (Streamable
-// HTTP) protected by Microsoft Entra ID.
+// HTTP) protected by Microsoft Entra ID – or, on a single-user gate (0008,
+// Options.SingleUser), without any authentication: every request acts as
+// the owner, identified to the audit by its source address (identity.go).
 //
 // The gate is only an OAuth resource server: every request carries an Entra
 // access token for the gate's application (Bearer), validated statelessly by
@@ -27,14 +29,12 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/jetsoft-cz/agent-gate/internal/access"
@@ -56,10 +56,16 @@ const (
 	rejectTrack  = 10000 // sources tracked at most; beyond, the least active is evicted
 )
 
-// Options configures the MCP handler.
+// Options configures the MCP handler. Exactly one of Verifier and
+// SingleUser says who a request acts as (identity.go).
 type Options struct {
-	Gate     *gate.Gate
+	Gate *gate.Gate
+	// Verifier: Entra mode – every request carries an Entra access token for
+	// the gate.
 	Verifier *entra.Verifier
+	// SingleUser: a single-user gate (0008) – no token; every request acts as
+	// the owner (access.Owner) and is attributed by its client address.
+	SingleUser bool
 	// OnReject receives the detailed reason of every rejected token, for the
 	// server log (never sent to the client).
 	OnReject func(r *http.Request, err error)
@@ -69,45 +75,24 @@ type Options struct {
 
 const principalKey = "agent-gate/principal"
 
-// Handler returns the handler of the MCP side: the RFC 9728 metadata and the
-// MCP endpoint at the path of the configured MCP URL (/mcp). internal/router
-// sends exactly these paths here.
+// Handler returns the handler of the MCP side: the MCP endpoint at the path
+// of the configured MCP URL (/mcp) and, in Entra mode, the RFC 9728
+// metadata. internal/router sends exactly these paths here.
 func Handler(o Options) http.Handler {
-	if o.Gate == nil || o.Verifier == nil {
-		panic("mcpserver: Gate and Verifier are required")
+	if o.Gate == nil || (o.Verifier == nil) == !o.SingleUser {
+		panic("mcpserver: Gate and either Verifier or SingleUser are required")
 	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	mcpPath := "/mcp"
-	if u, err := url.Parse(o.Verifier.Config().MCPURL); err == nil && u.Path != "" {
-		mcpPath = u.Path
-	}
-
-	server := newServer(o.Gate)
+	id := newIdentity(o)
+	server := newServer(o.Gate, id.caller)
 	streamable := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{SessionTimeout: sessionIdle})
-	sessions := &sessionCap{server: server, byOID: map[string][]capEntry{}}
-	// The SDK binds a session to TokenInfo.UserID when it is created and
-	// refuses the session to any other user (403). The token was verified by
-	// authenticate just before; this only hands the result to the SDK.
-	bindUser := auth.RequireBearerToken(func(ctx context.Context, _ string, r *http.Request) (*auth.TokenInfo, error) {
-		ep, ok := entra.FromContext(r.Context())
-		if !ok {
-			return nil, auth.ErrInvalidToken
-		}
-		return &auth.TokenInfo{
-			UserID: ep.OID,
-			// Already checked by the verifier; the SDK insists on a value.
-			Expiration: time.Now().Add(time.Minute),
-			Extra:      map[string]any{principalKey: gate.Principal(ep)},
-		}, nil
-	}, nil)
-
-	lim := newLimiter(o.Now)
+	sessions := &sessionCap{server: server, byKey: map[string][]capEntry{}}
 	mux := http.NewServeMux()
-	o.Verifier.RegisterMetadata(mux)
-	mux.Handle(mcpPath, authenticate(o, lim, bindUser(sessions.wrap(streamable))))
+	id.register(mux)
+	mux.Handle(id.path(), id.authenticate(sessions.wrap(id.sessionKey, streamable)))
 	return mux
 }
 
@@ -115,7 +100,10 @@ func Handler(o Options) http.Handler {
 // re-initialize transparently), and a person has at most
 // maxSessionsPerPerson sessions – opening another closes their oldest, so a
 // leaking client (or a stolen sign-in) cannot pile up sessions, and nobody
-// else's sessions are affected.
+// else's sessions are affected. On a single-user gate (0008) every client is
+// the owner: there the cap is per exact client address (identity.sessionKey),
+// so a client cannot close the sessions of another address (clients behind
+// one shared address can).
 const (
 	sessionIdle          = time.Hour
 	maxSessionsPerPerson = 20
@@ -132,7 +120,7 @@ type sessionCap struct {
 	server *mcp.Server
 	mu     sync.Mutex
 	seq    uint64                // registration counter
-	byOID  map[string][]capEntry // oldest first
+	byKey  map[string][]capEntry // per person (single-user: per source); oldest first
 }
 
 type capEntry struct {
@@ -142,19 +130,22 @@ type capEntry struct {
 
 const sessionIDHeader = "Mcp-Session-Id"
 
-func (c *sessionCap) wrap(next http.Handler) http.Handler {
+// wrap counts every session next creates under key(r): the person's oid, or
+// on a single-user gate the client's source (the identity decides; its
+// authenticate ran before).
+func (c *sessionCap) wrap(key func(*http.Request) string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ep, _ := entra.FromContext(r.Context()) // set by authenticate
+		k := key(r)
 		create := r.Method == http.MethodPost && r.Header.Get(sessionIDHeader) == ""
 		next.ServeHTTP(w, r)
 		if id := w.Header().Get(sessionIDHeader); create && id != "" {
-			c.add(ep.OID, id)
+			c.add(k, id)
 		}
 	})
 }
 
-// add registers a new session of oid, forgets ended sessions (of everybody)
-// and closes the oldest sessions of oid above the cap.
+// add registers a new session of oid (the cap's key), forgets ended sessions
+// (of everybody) and closes the oldest sessions of oid above the cap.
 func (c *sessionCap) add(oid, id string) {
 	c.mu.Lock()
 	before := c.seq
@@ -168,20 +159,20 @@ func (c *sessionCap) add(oid, id string) {
 	var victims []string
 	c.mu.Lock()
 	c.seq++
-	for who, list := range c.byOID {
+	for who, list := range c.byKey {
 		list = slices.DeleteFunc(list, func(e capEntry) bool { return e.seq <= before && !live[e.id] })
 		if len(list) == 0 {
-			delete(c.byOID, who)
+			delete(c.byKey, who)
 		} else {
-			c.byOID[who] = list
+			c.byKey[who] = list
 		}
 	}
-	list := append(c.byOID[oid], capEntry{id: id, seq: c.seq})
+	list := append(c.byKey[oid], capEntry{id: id, seq: c.seq})
 	for len(list) > maxSessionsPerPerson {
 		victims = append(victims, list[0].id)
 		list = list[1:]
 	}
-	c.byOID[oid] = list
+	c.byKey[oid] = list
 	c.mu.Unlock()
 	if len(victims) == 0 {
 		return
@@ -365,8 +356,9 @@ func nextPending(url string, first bool) string {
 	return "Still waiting for your human's approval " + link + ". If you have not told them in a message yet, do it now; then keep waiting with wait_seconds."
 }
 
-// principal returns the person of the HTTP request carrying this tool call.
-func principal(req *mcp.CallToolRequest) (access.Principal, error) {
+// tokenPrincipal returns the person of the verified token of the HTTP
+// request carrying this tool call (Entra mode).
+func tokenPrincipal(req *mcp.CallToolRequest) (access.Principal, error) {
 	if req.Extra != nil && req.Extra.TokenInfo != nil {
 		if p, ok := req.Extra.TokenInfo.Extra[principalKey].(access.Principal); ok && p.OID != "" {
 			return p, nil
@@ -375,9 +367,13 @@ func principal(req *mcp.CallToolRequest) (access.Principal, error) {
 	return access.Principal{}, &gate.Error{Code: gate.CodeForbidden, Msg: "not authenticated"}
 }
 
-func newServer(g *gate.Gate) *mcp.Server {
+// callerFunc says who a tool call acts as and how the audit records of the
+// call name it (identity.go).
+type callerFunc func(*mcp.CallToolRequest) (access.Principal, gate.Caller, error)
+
+func newServer(g *gate.Gate, who callerFunc) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "agent-gate", Version: "0.4.0"}, &mcp.ServerOptions{Instructions: instructions})
-	h := &helpSource{g: g}
+	h := &helpSource{g: g, who: who}
 	out := func(r *approval.Request) *rwOut {
 		if r == nil {
 			return nil
@@ -389,41 +385,49 @@ func newServer(g *gate.Gate) *mcp.Server {
 		return o
 	}
 
-	ctxFor := func(ctx context.Context, req *mcp.CallToolRequest) context.Context {
-		return gate.WithCaller(ctx, gate.Caller{Session: req.Session.ID()})
-	}
-
 	mcp.AddTool(s, h.tool("list_targets"), func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, *gate.Status, error) {
-		p, err := principal(req)
+		p, _, err := who(req)
 		if err != nil {
 			return nil, nil, err
+		}
+		if g.OwnerLocked() { // single-user (0008): a locked gate shows nothing of the policy
+			return nil, nil, toolErr(gate.ErrOwnerLocked())
 		}
 		st, err := g.Status(p)
 		return nil, st, toolErr(err)
 	})
 
 	mcp.AddTool(s, h.tool("ro_exec"), func(ctx context.Context, req *mcp.CallToolRequest, in execIn) (*mcp.CallToolResult, *sshexec.Result, error) {
-		p, err := principal(req)
+		p, c, err := who(req)
 		if err != nil {
 			return nil, nil, err
 		}
-		res, err := g.ROExec(ctxFor(ctx, req), p, in.Target, in.Command)
+		if g.OwnerLocked() { // single-user (0008): a locked gate shows nothing of the policy
+			return nil, nil, toolErr(gate.ErrOwnerLocked())
+		}
+		res, err := g.ROExec(gate.WithCaller(ctx, c), p, in.Target, in.Command)
 		return nil, res, toolErr(err)
 	})
 
 	mcp.AddTool(s, h.tool("ro_http"), func(ctx context.Context, req *mcp.CallToolRequest, in httpIn) (*mcp.CallToolResult, *httpexec.Response, error) {
-		p, err := principal(req)
+		p, c, err := who(req)
 		if err != nil {
 			return nil, nil, err
 		}
-		res, err := g.ROHTTP(ctxFor(ctx, req), p, in.Target, httpexec.Request{Method: in.Method, Path: in.Path, Body: in.Body, Headers: in.Headers})
+		if g.OwnerLocked() { // single-user (0008): a locked gate shows nothing of the policy
+			return nil, nil, toolErr(gate.ErrOwnerLocked())
+		}
+		res, err := g.ROHTTP(gate.WithCaller(ctx, c), p, in.Target, httpexec.Request{Method: in.Method, Path: in.Path, Body: in.Body, Headers: in.Headers})
 		return nil, res, toolErr(err)
 	})
 
 	mcp.AddTool(s, h.tool("rw_request"), func(ctx context.Context, req *mcp.CallToolRequest, in rwIn) (*mcp.CallToolResult, *rwOut, error) {
-		p, err := principal(req)
+		p, c, err := who(req)
 		if err != nil {
 			return nil, nil, err
+		}
+		if g.OwnerLocked() { // single-user (0008): a locked gate shows nothing of the policy
+			return nil, nil, toolErr(gate.ErrOwnerLocked())
 		}
 		steps := make([]approval.Step, len(in.Steps))
 		for i, st := range in.Steps {
@@ -433,13 +437,13 @@ func newServer(g *gate.Gate) *mcp.Server {
 			steps[i].Exec = st.Exec
 			if st.PutFile != nil {
 				pf := &approval.PutFile{Source: st.PutFile.Source, Commit: st.PutFile.Commit, Path: st.PutFile.Path, Dest: st.PutFile.Dest}
-				if c := st.PutFile.Content; c != nil {
-					pf.Inline, pf.Content = true, append(make([]byte, 0, len(*c)), *c...)
+				if content := st.PutFile.Content; content != nil {
+					pf.Inline, pf.Content = true, append(make([]byte, 0, len(*content)), *content...)
 				}
 				steps[i].Put = pf
 			}
 		}
-		r, err := g.RWRequest(ctxFor(ctx, req), p, in.Target, steps, in.Reason)
+		r, err := g.RWRequest(gate.WithCaller(ctx, c), p, in.Target, steps, in.Reason)
 		o := out(r)
 		if o != nil && o.State == approval.Pending {
 			o.Next = nextPending(o.URL, true)
@@ -451,9 +455,15 @@ func newServer(g *gate.Gate) *mcp.Server {
 	})
 
 	mcp.AddTool(s, h.tool("rw_status"), func(ctx context.Context, req *mcp.CallToolRequest, in statusIn) (*mcp.CallToolResult, *rwOut, error) {
-		p, err := principal(req)
+		p, c, err := who(req)
 		if err != nil {
 			return nil, nil, err
+		}
+		if g.OwnerLocked() { // single-user (0008): a locked gate shows nothing of the policy
+			return nil, nil, toolErr(gate.ErrOwnerLocked())
+		}
+		if c.Source != "" { // single-user (0008): every record of a call names its source
+			ctx = gate.WithCaller(ctx, c)
 		}
 		r, err := g.RWStatus(ctx, p, in.ID, time.Duration(in.WaitSeconds)*time.Second)
 		o := out(r)

@@ -12,6 +12,7 @@ import (
 const (
 	EnvConfig          = "AGENT_GATE_CONFIG" // path of the file (read by the commands, not by ApplyEnv)
 	EnvURL             = "AGENT_GATE_URL"
+	EnvAuth            = "AGENT_GATE_AUTH" // entra | single-user (0008)
 	EnvEntraTenantID   = "AGENT_GATE_ENTRA_TENANT_ID"
 	EnvEntraClientID   = "AGENT_GATE_ENTRA_CLIENT_ID"
 	EnvMCPClientIDs    = "AGENT_GATE_MCP_CLIENT_IDS" // comma-separated
@@ -38,6 +39,7 @@ func ApplyEnv(c *Config, getenv func(string) string) error {
 		}
 	}
 	set(EnvURL, &c.Server.URL)
+	set(EnvAuth, &c.Server.Auth)
 	set(EnvEntraTenantID, &c.Entra.TenantID)
 	set(EnvEntraClientID, &c.Entra.ClientID)
 	set(EnvListen, &c.Server.Listen)

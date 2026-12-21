@@ -208,6 +208,15 @@ type Gate struct {
 	// sec holds the prepared changes of secrets (secrets.go).
 	sec secretState
 
+	// single: a single-user gate (0008, singleuser.go); setupMu serialises
+	// the setup path and removals of the owner's passkeys.
+	single  bool
+	setupMu sync.Mutex
+	permits permitState // guarded by setupMu
+	// Logf receives operator-facing problems that must not reach anonymous
+	// visitors (single-user setup state); nil = dropped (tests).
+	Logf func(format string, a ...any)
+
 	// Passkeys at approval (passkeys.go).
 	pk      passkeys
 	namesMu sync.Mutex
@@ -363,9 +372,13 @@ func Principal(p entra.Principal) access.Principal {
 	return access.Principal{OID: p.OID, Name: name, Roles: slices.Clone(p.Roles)}
 }
 
-// Caller carries the MCP session for the audit log.
+// Caller carries the MCP session for the audit log and, on a single-user
+// gate (0008), the client address of the MCP request: there every caller is
+// the owner, and the source is the only attribution of a call. Empty in Entra
+// mode, where the person is the attribution (the records stay as they were).
 type Caller struct {
 	Session string
+	Source  string
 }
 
 type callerKey struct{}
@@ -390,7 +403,11 @@ func (g *Gate) record(ctx context.Context, p access.Principal, e audit.Event) {
 		return
 	}
 	e.Principal, e.PrincipalName = p.OID, p.Name
-	e.Session = CallerFrom(ctx).Session
+	c := CallerFrom(ctx)
+	e.Session = c.Session
+	if e.Source == "" {
+		e.Source = c.Source
+	}
 	if e.Via == "" && e.Target != "" && callType(e.Type) {
 		e.Via = g.viaOf(e.Target) // which runner a call went through (never shown to agents)
 	}

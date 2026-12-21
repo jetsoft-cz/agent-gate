@@ -37,7 +37,8 @@ func configDefault() string {
 const usage = `usage:
   agent-gate serve [--config /etc/agent-gate/agent-gate.toml]   (default: $AGENT_GATE_CONFIG)
       serve MCP at <url>/mcp (Entra access tokens) and the UI at <url>/admin (Entra sign-in)
-      on one address. The bootstrap (URL, Entra, listen, directories) comes from the file,
+      on one address – or, with auth = "single-user", without an identity provider: the
+      owner signs in with a passkey and /mcp takes no token (docs/enhancements/0008). The bootstrap (URL, Entra, listen, directories) comes from the file,
       if there is one, and the environment (AGENT_GATE_*); the policy – targets, allowlists,
       rw filters, sources, settings, assignments – is kept sealed in <state_dir> and changed
       only on the settings page, with an administrator's passkey
@@ -54,9 +55,15 @@ const usage = `usage:
   agent-gate runner status [--config /etc/agent-gate/runner.toml]
       the state of the runner of that file (exit 0 connected, 1 otherwise, 3 not running)
 
-  agent-gate recover <secrets.json> <oid>
-      offline, on a copy of secrets.json: give the store to a person's enrolled passkeys
-      with the recovery key (asked for) – when no passkey that unlocks is left
+  agent-gate recover [--credential <id>]... [--all] [--passkeys <dir>] <secrets.json> <oid>
+      offline, on a copy of secrets.json: give the store to the person's enrolled passkeys you
+      choose (listed; asked at a terminal, else --credential or --all) with the recovery key
+      (asked for) – when no passkey that unlocks is left
+
+  agent-gate allow-passkey [--config /etc/agent-gate/agent-gate.toml] [--ttl 15m]
+      single-user gate only, on its host: let one passkey be registered for the owner without
+      signing in (a one-time permit in <state_dir> and a printed code, valid at most 1h) – when
+      every passkey is lost
 
   agent-gate service install|uninstall|start|stop|status --mode gate|runner [--name n] [--config file]
                 [--data dir] [--account a] [--env KEY=VALUE]... [--env-file f] [--no-start]
@@ -92,6 +99,8 @@ func main() {
 		fail(2, "agent-gate secrets is no longer used: secrets are entered, generated and removed on the settings page (Settings → Secrets), confirmed with an administrator's passkey; people are granted and removed on the passkeys page")
 	case "recover":
 		recoverCmd(os.Args[2:])
+	case "allow-passkey":
+		allowPasskeyCmd(os.Args[2:])
 	case "serve":
 		serve(os.Args[2:])
 	case "runner":

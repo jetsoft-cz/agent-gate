@@ -354,7 +354,7 @@ func ExportTOML(c *Config, assignments map[string]map[string]string) (string, er
 // The bootstrap keys of a file: what LoadBootstrap reads and ParseImport
 // ignores.
 var bootstrapKeys = map[string]bool{
-	"version": true, "server.listen": true, "server.url": true, "server.tls": true, "server.tls_cert": true, "server.acme_directory": true, "server.acme_email": true,
+	"version": true, "server.auth": true, "server.listen": true, "server.url": true, "server.tls": true, "server.tls_cert": true, "server.acme_directory": true, "server.acme_email": true,
 	"server.tls_key": true, "server.trusted_proxy_hops": true, "server.state_dir": true, "server.audit_dir": true,
 	"entra.tenant_id": true, "entra.client_id": true, "entra.mcp_scope": true, "entra.mcp_client_ids": true,
 }

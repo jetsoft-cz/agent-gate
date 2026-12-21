@@ -97,6 +97,30 @@ and add it under *Mobile and desktop applications*.
 This client's ID goes into `AGENT_GATE_MCP_CLIENT_IDS` – **required**: the gate accepts MCP tokens only from the client
 applications listed there (the same ID is entered on the Claude side when the connector is added).
 
+### 2.1 Without Entra: a single-user gate
+
+For one person on an **internal network** the gate can run without any identity provider: set `auth = "single-user"` in
+`[server]` (or `AGENT_GATE_AUTH=single-user`) and leave every Entra setting out – no app registrations, nothing is fetched from
+Microsoft. The owner signs in to the UI with a passkey; `/mcp` takes **no token** and whoever reaches it acts as the owner while
+the gate is unlocked. What changes, the risks and the way back from lost passkeys: [enhancements/0008](enhancements/0008-single-user.md).
+In short:
+
+- **Set it up at once.** Until the first passkey is registered, whoever reaches `<url>/admin` first becomes the owner (*Set up this
+  gate*); the log warns while it is open.
+- **Restrict `/mcp`.** Set `mcp_allowed_sources` to the agents' addresses (the log warns while it is empty). Never expose a
+  single-user gate on the internet.
+- **A reverse proxy must pass the public `Host` header** (nginx: `proxy_set_header Host $host;`): the gate answers only to the host
+  of `AGENT_GATE_URL` (421 otherwise) and refuses `/mcp` requests from web pages of other origins.
+- **UI sessions last 30 days** (12 hours with Entra), in memory – a restart ends them. A stolen browser profile or session cookie
+  therefore gives UI access for up to 30 days; it still cannot unlock, approve a write that needs a passkey, add or remove a
+  passkey or (once the store exists) change the policy or secrets without the passkey. Removing a passkey ends every other
+  session. Keep `approval_passkey` on targets whose writes matter.
+- **Lost every passkey:** on the host, `agent-gate allow-passkey` (a one-time permit, 15 minutes by default, at most 1 hour)
+  prints a one-time code; whoever enters it on the sign-in page registers one new passkey (5 wrong codes void the permit). That
+  passkey stays registered, and every other UI session ends. Then give it the store with `agent-gate recover <copy of
+  secrets.json> 00000000-0000-0000-0000-000000000000`: it lists the passkeys waiting for the store – grant only the one you just
+  enrolled – and asks for the recovery key (§15). The owner's last passkey cannot be removed.
+
 ## 3. Settings of the container
 
 Only the **bootstrap** comes from the environment (or a small file). The **policy** is stored in the state directory and edited
@@ -653,8 +677,11 @@ service it protects; so it is deliberately not offered there.
 
 1. The person registers and enrols a new passkey in the UI (*My passkeys*; it needs no unlock, it waits for a grant).
 2. Download a fresh copy of `state/secrets.json`.
-3. `agent-gate recover <copy of secrets.json> <the person's Entra object id>` – asks for the recovery key on the terminal or from
-   the first line of stdin, never as an argument – grants the store to that person's waiting passkeys.
+3. `agent-gate recover <copy of secrets.json> <the person's Entra object id>` – lists the person's passkeys waiting for the store
+   (credential id, label – from `passkeys.json` next to the copy or `--passkeys <dir>` – and time of enrolment) and grants it
+   only to those you choose: by number at a terminal, otherwise with `--credential <first characters of the id>` (repeatable)
+   or `--all`; nothing is granted without a choice. It asks for the recovery key on the terminal or reads it from the first
+   line of stdin, never as an argument.
 4. Put the file back as `state/secrets.json`. Do not change the store on the gate in between (that change would be lost).
 
 If the recovery key is lost while somebody can still unlock: nothing is lost yet, but there is no way back; move `secrets.json` away

@@ -52,6 +52,7 @@ func lineCount(s string) int { return strings.Count(s, "\n") + 1 }
 
 type rwView struct {
 	ID, Requester, Target, Kind, Session, Reason, Hash, State string
+	Source                                                    string // the submitting client's address (single-user gates only, 0008)
 	Created, Expires, DecidedBy, DecidedAt, Note              string
 	CSRF                                                      string // of the viewing session, for the forms
 	Detail                                                    bool   // shown on its own page (heading level, everything expanded)
@@ -98,7 +99,7 @@ func stepText(s approval.Step) string {
 
 func (s *Server) view(ss *session, r *approval.Request) rwView {
 	v := rwView{
-		ID: r.ID, Requester: r.RequesterName, Target: r.Target, Kind: r.Kind, Session: r.Session, CSRF: ss.csrf,
+		ID: r.ID, Requester: r.RequesterName, Target: r.Target, Kind: r.Kind, Session: r.Session, Source: r.Source, CSRF: ss.csrf,
 		Reason: r.Reason, Hash: r.Hash, State: r.State, Note: r.Note, DecidedBy: r.DecidedBy,
 		Created: ts(r.Created), Expires: ts(r.Expires),
 		Pending: r.State == approval.Pending, Running: r.State == approval.Running,

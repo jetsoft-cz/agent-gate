@@ -60,6 +60,7 @@ const rwCard = `{{define "rwtitle"}}{{if eq .Kind "http"}}{{icon "globe"}}{{else
 {{if or .Passkey .NeedsPasskey}}<div><dt>Approval</dt><dd>{{template "badge" (badge "passkey" "required")}}</dd></div>{{else if .CanApprove}}<div><dt>Approval</dt><dd>{{template "badge" (badge "passkey" "not-required")}}</dd></div>{{end}}
 <div><dt>Request</dt><dd><a class="rw-id" href="{{path "/rw/"}}{{.ID}}">{{.ID}}</a></dd></div>
 {{if .Session}}<div><dt>Agent session</dt><dd class="mono">{{printf "%.8s" .Session}}</dd></div>{{end}}
+{{if .Source}}<div><dt>Submitted from</dt><dd class="mono">{{.Source}}</dd></div>{{end}}
 <div class="full"><dt>Content hash (sha256)</dt><dd class="mono">{{.Hash}}</dd></div>
 {{if .Note}}<div class="full"><dt>Note with the decision</dt><dd><span class="excerpt">{{.Note}}</span></dd></div>{{end}}
 </dl>

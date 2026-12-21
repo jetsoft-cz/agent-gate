@@ -48,8 +48,9 @@ var adminSettingsPage = parse("adminsettings", `{{template "start" .}}
 (restore the file, or import a policy with an <code>[assignments]</code> section).</p>
 <p class="small">{{.Problem.Message}} (noticed {{ts .Problem.Since}})</p></div></div>{{end}}
 <div class="alert alert-info">{{icon "info"}}<div class="alert-body"><p>A change is reviewed and confirmed with your passkey, then applies <strong>immediately</strong> to every subsequent request of every person holding the role.
-Which people hold a role is decided in <strong>Entra</strong> (the gate's enterprise application → Users and groups), not here.</p>
-<p>Permission roles are the Entra app roles <code>agent-gate-scope-&lt;name&gt;</code>; <code>agent-gate-member</code> and <code>agent-gate-admin</code> grant no target.
+{{if .SingleUser}}This is a single-user gate: its one person, the owner, holds the one permission role <code>agent-gate-scope-owner</code> – assignments on any other role never apply.</p>
+<p>{{else}}Which people hold a role is decided in <strong>Entra</strong> (the gate's enterprise application → Users and groups), not here.</p>
+<p>Permission roles are the Entra app roles <code>agent-gate-scope-&lt;name&gt;</code>; <code>agent-gate-member</code> and <code>agent-gate-admin</code> grant no target.{{end}}
 An <strong>rw filter</strong> narrows what a role may <em>submit</em> for writing; every write is still approved by the person.
 If a person holds several roles with rw on a target, unfiltered rw wins; otherwise any of their filters may be used.</p></div></div>
 
@@ -83,9 +84,10 @@ If a person holds several roles with rw on a target, unfiltered rw wins; otherwi
 
 <section class="card" aria-labelledby="add-h">
 <div class="card-head"><h3 id="add-h">{{icon "plus"}}Add a permission role</h3></div>
-<p class="help">The role must be an app role of the gate's registration in Entra, named <code>agent-gate-scope-&lt;name&gt;</code> – lower case letters,
+{{if .SingleUser}}<p class="help">On a single-user gate the role is <code>agent-gate-scope-owner</code>: the owner holds it, nobody holds any other. Give it a first target here;
+more targets are added in the role's card. An rw filter must have a rule for the target's kind.</p>{{else}}<p class="help">The role must be an app role of the gate's registration in Entra, named <code>agent-gate-scope-&lt;name&gt;</code> – lower case letters,
 digits, <code>.</code>, <code>_</code>, <code>-</code>, at most 63 characters. The gate cannot check that the role exists in Entra. Give it a first target here;
-more targets are added in the role's card. An rw filter must have a rule for the target's kind.</p>
+more targets are added in the role's card. An rw filter must have a rule for the target's kind.</p>{{end}}
 <form class="form-row" method="post" action="{{path "/assignments/set"}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="form" value="add"><input type="hidden" name="expect" value="none">
 <div class="field"><label for="add-role">Permission role</label><input id="add-role" name="role" value="{{.Add.Role}}" placeholder="agent-gate-scope-…" size="32" maxlength="63" required autocomplete="off" spellcheck="false"></div>

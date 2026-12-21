@@ -30,6 +30,10 @@ version = 2
 # bearer tokens; <url>/mcp is the identifier URI of the Entra app), its metadata
 # at <url>/.well-known/oauth-protected-resource[/mcp], and the UI for people at
 # <url>/admin (Entra sign-in, redirect URI <url>/admin/callback).
+# auth = "single-user" instead runs the gate WITHOUT an identity provider: one owner signs in with a passkey, /mcp
+# takes no token (whoever reaches it acts as the owner while the gate is unlocked), and the entra table must be absent –
+# internal networks only (docs/enhancements/0008-single-user.md). Default "entra"; env AGENT_GATE_AUTH.
+# auth       = "entra"
 listen       = "0.0.0.0:443"
 url          = "https://gate.example.net"              # public base URL: https, host[:port], no path
 tls_cert     = "/etc/agent-gate/tls/fullchain.pem"     # one public certificate,

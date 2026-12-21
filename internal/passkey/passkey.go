@@ -374,6 +374,24 @@ func (s *Service) BeginVault(oid string, binding Binding, prfSalt []byte, only [
 	return s.beginAssertion(kindVault, oid, binding, prfSalt, only)
 }
 
+// BeginLogin starts a sign-in ceremony of the person (a single-user gate's
+// owner, 0008): an assertion like an approval's – every passkey of the
+// person offered, user verification required, the challenge derived from a
+// fresh nonce, the person and the binding – of its own kind, with its own
+// challenge label. binding names the purpose in the caller's terms (the
+// sign-in, a step-up before registering a passkey); a sign-in ceremony never
+// finishes as an approval or a vault ceremony, nor they as a sign-in.
+func (s *Service) BeginLogin(oid string, binding Binding) (optionsJSON, pending []byte, err error) {
+	return s.beginAssertion(kindLogin, oid, binding, nil, nil)
+}
+
+// FinishLogin verifies the browser's response to BeginLogin exactly as
+// FinishApproval verifies an approval's, for the same person and binding.
+// One-time use is the caller's job, as for an approval.
+func (s *Service) FinishLogin(oid string, binding Binding, pending, responseJSON []byte, now time.Time) (CredentialUse, error) {
+	return s.finishAssertion(kindLogin, oid, binding, pending, responseJSON, now)
+}
+
 // beginAssertion starts an assertion ceremony of the given kind. prfSalt nil:
 // no PRF. only nil: every passkey of the person.
 func (s *Service) beginAssertion(kind, oid string, binding Binding, prfSalt []byte, only [][]byte) (optionsJSON, pending []byte, err error) {
@@ -520,7 +538,7 @@ func (s *Service) finishAssertion(kind, oid string, binding Binding, pending, re
 // (verifying its MAC), for a caller that keeps a used-set of finished
 // ceremonies.
 func (s *Service) CeremonyID(pending []byte) (string, error) {
-	for _, kind := range []string{kindApprove, kindRegister, kindVault} {
+	for _, kind := range []string{kindApprove, kindRegister, kindVault, kindLogin} {
 		if p, err := openPending(s.key, pending, kind); err == nil {
 			return p.ID, nil
 		}
