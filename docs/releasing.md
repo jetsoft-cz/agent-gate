@@ -4,6 +4,13 @@ Every change reaches `main` through a pull request, squash-merged, after the `pr
 release**: the `release` workflow builds, attests and publishes it. Deploying a release stays a manual step (a restart
 locks the gate until somebody unlocks it with a passkey, so there is nothing to gain from deploying automatically).
 
+**The exception: documentation.** A pull request that changes only `*.md` files and `docs/**` is decided by its
+files, not by a label: `pr-gate` still runs and passes (it is the required check) but skips vet, the tests, the
+cross-build and the image; its merge starts no release and takes no version number. A merge that changes only
+documentation and `.github/**` is not a release either – the workflows are in no binary or image – but its pull
+request runs the whole `pr-gate`. Anything else in the change (code, `examples/`, `Dockerfile`, `VERSION`) makes it
+an ordinary release.
+
 ## Versions
 
 `VERSION` holds `MAJOR.MINOR` and is changed by hand in a pull request when the line changes. The workflow adds the

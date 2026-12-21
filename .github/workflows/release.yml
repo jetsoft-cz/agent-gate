@@ -8,6 +8,12 @@ name: release
 on:
   push:
     branches: [main]
+    # No release for a merge that changes only documentation or the workflows: neither is in a binary or the image
+    # (docs/releasing.md). pr-gate uses the same rule for documentation to skip the build and the tests.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".github/**"
 
 # One release at a time: two quick merges must not compute the same version.
 concurrency:
