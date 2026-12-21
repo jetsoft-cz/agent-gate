@@ -39,6 +39,11 @@ type shellVariant struct {
 }
 
 func shellVariants(t *testing.T) []shellVariant {
+	if runtime.GOOS == "windows" {
+		// the put commands check the mode of their temporary directory, which
+		// an MSYS shell on NTFS does not keep (0700 reads back as 0755)
+		t.Skip("the put commands need a POSIX file system")
+	}
 	var out []shellVariant
 	sh, errSh := exec.LookPath("sh")
 	dash, errDash := exec.LookPath("dash")

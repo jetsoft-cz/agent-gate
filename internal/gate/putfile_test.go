@@ -955,11 +955,18 @@ func TestPutQuoting(t *testing.T) {
 	}
 	// D is dest quoted for the inner script, then the script quoted for the login shell
 	const state = `sh -c 'if test -L '\''/config/it'\''\'\'''\''s a $HOME ` + "`id`" + ` ; x.yaml'\''; then echo agent-gate-state symlink; elif test -d '\''/config/it'\''\'\'''\''s a $HOME ` + "`id`" + ` ; x.yaml'\''; then echo agent-gate-state directory; elif test -f '\''/config/it'\''\'\'''\''s a $HOME ` + "`id`" + ` ; x.yaml'\''; then echo agent-gate-state file && ls -ldn '\''/config/it'\''\'\'''\''s a $HOME ` + "`id`" + ` ; x.yaml'\'' && n=$(wc -c <'\''/config/it'\''\'\'''\''s a $HOME ` + "`id`" + ` ; x.yaml'\'') && echo $n && if test $n -le 1048576; then cat '\''/config/it'\''\'\'''\''s a $HOME ` + "`id`" + ` ; x.yaml'\''; fi; elif test -e '\''/config/it'\''\'\'''\''s a $HOME ` + "`id`" + ` ; x.yaml'\''; then echo agent-gate-state other; else echo agent-gate-state absent; fi'`
+	// the temporary directory and dest as quoted for the inner script, then
+	// the script quoted for the login shell
+	const (
+		qT    = `'\''/config/.agent-gate-R.tmp'\''`
+		qD    = `'\''/config/it'\''\'\'''\''s a $HOME ` + "`id`" + ` ; x.yaml'\''`
+		enter = `cd -P ` + qT + ` && test -O . && case "$(ls -ldn .)" in drwx------*) true;; *) false;; esac`
+	)
 	want := []string{
 		state, // at submission
 		state, // before writing
-		`sh -c 'umask 077 && set -C && cat >'\''/config/.agent-gate-R.tmp'\'''`,
-		`sh -c 'chown 0:0 '\''/config/.agent-gate-R.tmp'\'' 2>/dev/null || echo agent-gate-chown-failed; chmod 0644 '\''/config/.agent-gate-R.tmp'\'' || exit 4; if test -L '\''/config/it'\''\'\'''\''s a $HOME ` + "`id`" + ` ; x.yaml'\'' || test -d '\''/config/it'\''\'\'''\''s a $HOME ` + "`id`" + ` ; x.yaml'\''; then exit 3; fi; test -f '\''/config/it'\''\'\'''\''s a $HOME ` + "`id`" + ` ; x.yaml'\'' || exit 3; mv -f '\''/config/.agent-gate-R.tmp'\'' '\''/config/it'\''\'\'''\''s a $HOME ` + "`id`" + ` ; x.yaml'\'' || exit 5'`,
+		`sh -c 'umask 077 && mkdir ` + qT + ` && ` + enter + ` && set -C && cat >f'`,
+		`sh -c '` + enter + ` || exit 6; if test -L f || ! test -f f; then exit 6; fi; chown -h 0:0 f 2>/dev/null || echo agent-gate-chown-failed; chmod 0644 f || exit 4; if test -L ` + qD + ` || test -d ` + qD + `; then exit 3; fi; test -f ` + qD + ` || exit 3; mv -f f ` + qD + ` || exit 5; cd / && rmdir ` + qT + ` 2>/dev/null; exit 0'`,
 		state, // read back
 	}
 	if len(got) != len(want) {
@@ -971,7 +978,7 @@ func TestPutQuoting(t *testing.T) {
 		}
 	}
 	// the cleanup command
-	if c := putCleanupCmd("/config/a b'c.tmp"); c != `sh -c 'rm -f '\''/config/a b'\''\'\'''\''c.tmp'\'''` {
+	if c := putCleanupCmd("/config/a b'c.tmp"); c != `sh -c 'if cd -P '\''/config/a b'\''\'\'''\''c.tmp'\'' && test -O . && case "$(ls -ldn .)" in drwx------*) true;; *) false;; esac; then rm -f f && cd / && rmdir '\''/config/a b'\''\'\'''\''c.tmp'\''; fi'` {
 		t.Errorf("cleanup %s", c)
 	}
 	// a leading dash inside the path is an ordinary character (paths start with "/")
