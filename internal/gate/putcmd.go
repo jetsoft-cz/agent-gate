@@ -46,6 +46,7 @@ const (
 	installChanged = 3 // the destination is no longer of the pinned type (appeared, disappeared, symlink, directory)
 	installChmod   = 4
 	installMove    = 5
+	installTmp     = 6 // the temporary directory is not the one the gate made (replaced, or opened to others)
 )
 
 // Kinds of a remote path in the state output.
@@ -72,38 +73,64 @@ func putStateCmd(dest string) string {
 		"else echo %[2]sabsent; fi", d, stateMarker, MaxPutOld))
 }
 
-// putWriteCmd creates tmp exclusively with mode 0600 (umask 077, before any
-// byte is written) and writes standard input into it.
-func putWriteCmd(tmp string) string {
-	return shWrap("umask 077 && set -C && cat >" + policy.Quote(tmp))
+// The temporary file of a put is the file putTmpFile inside a directory of
+// its own, tmp (putTmpName), next to dest. The directory is created with mode
+// 0700 and every command that touches the file first enters it (putEnter) and
+// works there with a relative name. Who else can write dest's directory can
+// rename or replace tmp itself, but cannot put anything inside a directory
+// that is the account's own and closed to everybody else – so chown, chmod
+// and mv act on the file the gate wrote, never on a symbolic link somebody
+// put in its place between two commands (review 2026-12-21 A9-1; the write
+// and the install are separate ssh commands).
+const putTmpFile = "f"
+
+// putEnter is a shell condition: change into tmp, resolved physically, and
+// see that it is a directory of the account itself with mode 0700 (not a
+// directory somebody else made or moved there, nor one others can write).
+func putEnter(tmp string) string {
+	return `cd -P ` + policy.Quote(tmp) + ` && test -O . && case "$(ls -ldn .)" in drwx------*) true;; *) false;; esac`
 }
 
-// putInstallCmd gives tmp the owner of the replaced file (where the account
-// can; a failure is reported, not fatal) and its final mode, checks that
-// dest is still of the pinned type, and renames tmp over dest (atomic within
-// one directory).
+// putWriteCmd creates the directory tmp exclusively with mode 0700 and, in
+// it, the temporary file with mode 0600 (umask 077, before any byte is
+// written), and writes standard input into the file.
+func putWriteCmd(tmp string) string {
+	return shWrap("umask 077 && mkdir " + policy.Quote(tmp) + " && " + putEnter(tmp) + " && set -C && cat >" + putTmpFile)
+}
+
+// putInstallCmd enters tmp (or ends with installTmp: it is no longer the
+// directory the gate made), gives the temporary file the owner of the
+// replaced file (where the account can; a failure is reported, not fatal)
+// and its final mode, checks that dest is still of the pinned type, renames
+// the file over dest (atomic within one file system) and removes tmp.
 func putInstallCmd(tmp, dest, mode, owner string, exists bool) string {
 	t, d := policy.Quote(tmp), policy.Quote(dest)
 	var b strings.Builder
+	fmt.Fprintf(&b, "%s || exit %d; ", putEnter(tmp), installTmp)
+	fmt.Fprintf(&b, "if test -L %[1]s || ! test -f %[1]s; then exit %[2]d; fi; ", putTmpFile, installTmp)
 	if owner != "" {
-		fmt.Fprintf(&b, "chown %s %s 2>/dev/null || echo %s; ", owner, t, chownFailed)
+		fmt.Fprintf(&b, "chown -h %s %s 2>/dev/null || echo %s; ", owner, putTmpFile, chownFailed)
 	}
-	fmt.Fprintf(&b, "chmod %s %s || exit %d; ", mode, t, installChmod)
+	fmt.Fprintf(&b, "chmod %s %s || exit %d; ", mode, putTmpFile, installChmod)
 	fmt.Fprintf(&b, "if test -L %[1]s || test -d %[1]s; then exit %[2]d; fi; ", d, installChanged)
 	if exists {
 		fmt.Fprintf(&b, "test -f %s || exit %d; ", d, installChanged)
 	} else {
 		fmt.Fprintf(&b, "if test -e %s; then exit %d; fi; ", d, installChanged)
 	}
-	fmt.Fprintf(&b, "mv -f %s %s || exit %d", t, d, installMove)
+	fmt.Fprintf(&b, "mv -f %s %s || exit %d; ", putTmpFile, d, installMove)
+	fmt.Fprintf(&b, "cd / && rmdir %s 2>/dev/null; exit 0", t)
 	return shWrap(b.String())
 }
 
-// putCleanupCmd removes the temporary file (after any failure).
-func putCleanupCmd(tmp string) string { return shWrap("rm -f " + policy.Quote(tmp)) }
+// putCleanupCmd removes the temporary file and its directory (after any
+// failure). A tmp that is not the gate's directory any more is left alone.
+func putCleanupCmd(tmp string) string {
+	return shWrap("if " + putEnter(tmp) + "; then rm -f " + putTmpFile + " && cd / && rmdir " + policy.Quote(tmp) + "; fi")
+}
 
-// putTmpName returns an unpredictable temporary name next to dest: a hidden
-// file whose name has nothing of the agent's text (and does not end in an
+// putTmpName returns an unpredictable name next to dest for the temporary
+// directory: hidden, with nothing of the agent's text (and not ending in an
 // extension a service might load from the directory).
 func putTmpName(dest string) string {
 	b := make([]byte, 16)

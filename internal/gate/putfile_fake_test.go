@@ -208,7 +208,7 @@ func quotedWords(s string) []string {
 }
 
 var (
-	reChown = regexp.MustCompile(`^chown ([0-9]+:[0-9]+) `)
+	reChown = regexp.MustCompile(`chown -h ([0-9]+:[0-9]+) `)
 	reChmod = regexp.MustCompile(`chmod ([0-7]+) `)
 )
 
@@ -251,15 +251,15 @@ func (f *fakeFS) handle(cmd string, stdin []byte) (string, string, int) {
 			f.t.Errorf("not a state command: %q", cmd)
 			return "", "bad command", 99
 		}
-	case strings.HasPrefix(inner, "umask 077 && set -C && cat >"):
+	case strings.HasPrefix(inner, "umask 077 && mkdir "):
 		kind = "write"
-		if len(words) != 1 || cmd != putWriteCmd(words[0]) {
+		if len(words) != 2 || cmd != putWriteCmd(words[0]) {
 			f.t.Errorf("not a write command: %q", cmd)
 			return "", "bad command", 99
 		}
-	case strings.HasPrefix(inner, "rm -f "):
+	case strings.HasPrefix(inner, "if cd -P "):
 		kind = "cleanup"
-		if len(words) != 1 || cmd != putCleanupCmd(words[0]) {
+		if len(words) != 2 || cmd != putCleanupCmd(words[0]) {
 			f.t.Errorf("not a cleanup command: %q", cmd)
 			return "", "bad command", 99
 		}
@@ -314,11 +314,11 @@ func (f *fakeFS) handle(cmd string, stdin []byte) (string, string, int) {
 		owner = m[1]
 	}
 	mm := reChmod.FindStringSubmatch(inner)
-	if mm == nil || len(words) < 2 {
+	if mm == nil || len(words) < 3 {
 		f.t.Errorf("not an install command: %q", cmd)
 		return "", "bad command", 99
 	}
-	tmp, dest := words[0], words[len(words)-1]
+	tmp, dest := words[0], words[len(words)-2]
 	exists := strings.Contains(inner, "test -f "+policy.Quote(dest)+" || exit")
 	if cmd != putInstallCmd(tmp, dest, mm[1], owner, exists) {
 		f.t.Errorf("install command differs from the template: %q", cmd)

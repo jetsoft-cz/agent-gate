@@ -551,8 +551,9 @@ mode       = "0644"                                           # mode of NEW file
 - **The target's shell tools:** the gate runs `sh -c '…'` with POSIX `test`, `ls -ldn`, `wc -c`, `cat`, `chown`,
   `chmod`, `mv -f` and `rm -f` (GNU coreutils or BusyBox; the account's login shell may be anything that passes one
   single-quoted argument through, as for allowlisted reads). Content travels on standard input. No `sha256sum`, `stat`
-  or `mktemp` is needed. The directory of `dest` must exist and be writable by the account; the temporary file
-  (`.agent-gate-<random>.tmp`) is created next to `dest` and removed on any failure. An `ssh_prefix` of an rw filter is
+  or `mktemp` is needed. The directory of `dest` must exist and be writable by the account; the temporary directory
+  (`.agent-gate-<random>.tmp`, mode 0700, holding the one file being written) is created next to `dest` and removed on any
+  failure. An `ssh_prefix` of an rw filter is
   **not** used for these commands (it prepares a login environment, e.g. for `ha`; file operations do not need it).
 - **Owner:** an existing file keeps its owner only where the account may `chown` (root); otherwise the new file
   belongs to the account and the step result says "owner … NOT kept". For the Home Assistant SSH add-on (root) owners

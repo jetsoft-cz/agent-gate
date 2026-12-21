@@ -577,7 +577,7 @@ func (g *Gate) rwPut(ctx context.Context, l *lease, pf *approval.PutFile) approv
 		defer ccancel()
 		res, err := g.putSSH(cctx, l, key, putCleanupCmd(tmp), nil, true)
 		if err != nil || res.ExitCode != 0 {
-			return fmt.Sprintf(" The temporary file %s could not be removed – remove it on the target.", tmp)
+			return fmt.Sprintf(" The temporary directory %s could not be removed – remove it on the target.", tmp)
 		}
 		return ""
 	}
@@ -599,6 +599,8 @@ func (g *Gate) rwPut(ctx context.Context, l *lease, pf *approval.PutFile) approv
 		return res
 	case err != nil:
 		return fail("installing the file could not be started (%s); the file on the target is unchanged.%s", clipText(stepError(err, m), 512), cleanup())
+	case res.ExitCode == installTmp:
+		return fail("the temporary directory %s was replaced or changed on the target while the file was written – somebody else can write the directory of %q; nothing was installed and the file is unchanged. Check the target.%s", tmp, pf.Dest, cleanup())
 	case res.ExitCode == installChanged:
 		return approval.StepResult{Error: errTargetChanged(pf.Dest, "it appeared, disappeared or changed type while it was written") + cleanup()}
 	case res.ExitCode != 0:

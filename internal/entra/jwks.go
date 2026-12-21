@@ -81,6 +81,9 @@ func newKeySet(url string, client *http.Client) *keySet {
 
 // VerifySignature verifies raw (RS256 only) and returns its payload.
 func (k *keySet) VerifySignature(ctx context.Context, raw string) ([]byte, error) {
+	if err := checkJOSEHeader(raw); err != nil {
+		return nil, fmt.Errorf("malformed jwt: %w", err)
+	}
 	jws, err := jose.ParseSigned(raw, signingJOSEAlgs)
 	if err != nil {
 		return nil, fmt.Errorf("malformed jwt: %w", err)

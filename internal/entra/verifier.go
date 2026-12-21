@@ -160,6 +160,9 @@ func (v *Verifier) VerifyAccessToken(ctx context.Context, raw string) (Principal
 	if raw == "" {
 		return Principal{}, ErrNoToken
 	}
+	if err := checkTokenShape(raw); err != nil {
+		return Principal{}, fmt.Errorf("%w: %v", ErrInvalidToken, err)
+	}
 	idt, err := v.verifier.Verify(ctx, raw)
 	if err != nil {
 		return Principal{}, fmt.Errorf("%w: %v", ErrInvalidToken, err)

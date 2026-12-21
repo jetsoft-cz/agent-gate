@@ -61,6 +61,15 @@ type Limits struct {
 	// upgrade.
 	MaxFailures   int
 	FailureWindow time.Duration
+	// MaxHandshakes bounds the connections that have not sent a valid hello
+	// yet, gate-wide, MaxHandshakesPerSource those of one source, and
+	// MaxHandshakesLimited those of a source over MaxFailures; beyond them a
+	// request gets HTTP 503 before any upgrade. Whoever has not proven a key
+	// can so hold only these, never the server's connections (review
+	// 2026-12-21 A12-1: behind a proxy there is no per-source connection cap).
+	MaxHandshakes          int
+	MaxHandshakesPerSource int
+	MaxHandshakesLimited   int
 	// DismissFor is how long a dismissed key is refused.
 	DismissFor time.Duration
 	// OpenTimeout bounds an open (proto.OpenTimeout).
@@ -73,6 +82,7 @@ var DefaultLimits = Limits{
 	MaxPending: 32, PendingTTL: time.Hour,
 	NewPending: 10, NewPendingWindow: 10 * time.Minute,
 	MaxFailures: 30, FailureWindow: 5 * time.Minute,
+	MaxHandshakes: 256, MaxHandshakesPerSource: 32, MaxHandshakesLimited: 4,
 	DismissFor:  24 * time.Hour,
 	OpenTimeout: proto.OpenTimeout,
 }
@@ -97,6 +107,9 @@ func (l Limits) withDefaults() Limits {
 	set(&l.NewPending, d.NewPending)
 	setD(&l.NewPendingWindow, d.NewPendingWindow)
 	set(&l.MaxFailures, d.MaxFailures)
+	set(&l.MaxHandshakes, d.MaxHandshakes)
+	set(&l.MaxHandshakesPerSource, d.MaxHandshakesPerSource)
+	set(&l.MaxHandshakesLimited, d.MaxHandshakesLimited)
 	setD(&l.FailureWindow, d.FailureWindow)
 	setD(&l.DismissFor, d.DismissFor)
 	setD(&l.OpenTimeout, d.OpenTimeout)
@@ -139,6 +152,8 @@ type Hub struct {
 	dismissed map[string]time.Time
 	opens     map[string]*openReq
 	failures  *ratelimit.Counter[netip.Prefix]
+	shaking   map[netip.Prefix]int // connections before a valid hello, by source
+	shakingN  int
 	newPend   *ratelimit.Counter[struct{}]
 }
 
@@ -665,6 +680,14 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// cannot keep it out. Anybody else is refused after the hello.
 	n, left := h.failures.Count(ratelimit.SourceKey(src))
 	limited := n >= h.lim.MaxFailures
+	done, ok := h.enterHandshake(ratelimit.SourceKey(src), limited)
+	if !ok {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(proto.HandshakeTimeout))
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "too many connections are waiting for their hello", http.StatusServiceUnavailable)
+		return
+	}
+	defer done() // also called as soon as the hello is checked
 	// The server's read and write deadlines of the request would stay on the
 	// hijacked connection: a runner's connection lives for hours. The
 	// handshake has its own deadline (proto.HandshakeTimeout).
@@ -696,6 +719,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key, err := h.checkHello(purpose, gateNonce, hello)
+	done()
 	if err != nil {
 		h.failed(src, purpose, err.Error())
 		ws.Close(proto.CloseInvalid, "invalid hello")
@@ -1058,4 +1082,32 @@ func (h *Hub) String() string {
 	}
 	sort.Strings(names)
 	return fmt.Sprintf("%d runners approved (%s), %d pending", len(h.runners), strings.Join(names, ", "), len(h.pending))
+}
+
+// enterHandshake counts in a connection of src that has not sent a valid
+// hello yet; ok is false when the gate or the source has too many. done
+// counts it out and may be called more than once.
+func (h *Hub) enterHandshake(src netip.Prefix, limited bool) (done func(), ok bool) {
+	per := h.lim.MaxHandshakesPerSource
+	if limited {
+		per = h.lim.MaxHandshakesLimited
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.shakingN >= h.lim.MaxHandshakes || h.shaking[src] >= per {
+		return nil, false
+	}
+	if h.shaking == nil {
+		h.shaking = map[netip.Prefix]int{}
+	}
+	h.shaking[src]++
+	h.shakingN++
+	return sync.OnceFunc(func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.shakingN--
+		if h.shaking[src]--; h.shaking[src] <= 0 {
+			delete(h.shaking, src)
+		}
+	}), true
 }
