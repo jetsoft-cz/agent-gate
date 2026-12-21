@@ -250,7 +250,7 @@ var adminImportPage = parse("adminimport", `{{template "start" .}}
 <div class="alert alert-info">{{icon "info"}}<div class="alert-body">
 <p>Paste or upload a complete <code>agent-gate.toml</code> – or an export of this page. It <strong>replaces the whole policy</strong>: every allowlist, rw filter, source and target,
 the general settings and the Passbolt connection; the assignments only if the document has an <code>[assignments]</code> section.
-Bootstrap settings in it (URL, Entra, listen, directories) are ignored, with a note. You see what is created, replaced and removed and confirm it with your passkey as one change.</p></div></div>
+Bootstrap settings in it (URL, sign-in mode, Entra, listen, directories) are ignored, with a note. You see what is created, replaced and removed and confirm it with your passkey as one change.</p></div></div>
 <section class="card" aria-label="Document">
 <form method="post" action="{{path "/settings/import"}}" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <div class="field"><label for="imp-file">File</label><input id="imp-file" type="file" name="file" accept=".toml,text/plain"></div>

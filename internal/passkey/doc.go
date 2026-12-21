@@ -54,4 +54,10 @@
 //     changed for that record.
 //   - Never send error text to the browser: errors wrap library detail for the
 //     log; show only a generic message chosen by errors.Is.
+//
+// A single-user gate (0008) has no identity provider: BeginLogin/FinishLogin
+// are a third assertion kind ("login", its own challenge label) with which
+// its owner signs in and steps up; they never finish as an approval or a
+// vault ceremony, nor those as a sign-in. There the fresh sign-in before
+// BeginRegistration is a fresh login assertion of the step-up purpose.
 package passkey

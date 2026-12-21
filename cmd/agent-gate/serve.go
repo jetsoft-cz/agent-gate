@@ -116,6 +116,8 @@ func serveRun(ctx context.Context, args []string) error {
 	g.SetLocalVault(secrets)
 	g.Audit = auditLog
 	g.UIURL = cfg.UIURL()
+	g.SetSingleUser(cfg.SingleUser())
+	g.Logf = log.Printf // operator-facing problems of the single-user setup (0008)
 	info, err := secrets.Info()
 	switch {
 	case errors.Is(err, local.ErrNoStore):
@@ -135,7 +137,16 @@ func serveRun(ctx context.Context, args []string) error {
 	fw := &forwarding{log: auditLog}
 	defer fw.close()
 	g.AuditForward = fw
+	// single-user (0008): a warning whenever the policy lets every source
+	// reach the unauthenticated /mcp
+	var mcpWarn *mcpSourcesWarner
+	if cfg.SingleUser() {
+		mcpWarn = &mcpSourcesWarner{logf: log.Printf}
+	}
 	g.SetPolicyHook(func(c *config.Config, st gate.SealState) {
+		if mcpWarn != nil {
+			mcpWarn.policy(c)
+		}
 		if st == gate.SealMismatch {
 			fw.set("", "")
 			return
@@ -184,37 +195,49 @@ func serveRun(ctx context.Context, args []string) error {
 		tlsConfig = cert.TLSConfig()
 	}
 
-	// MCP: Entra access tokens (resource server only). Discovery happens here:
-	// if Entra is unreachable the gate exits and systemd restarts it.
-	verifier, err := entra.NewVerifier(ctx, cfg.EntraConfig())
-	if err != nil {
-		die(err)
-	}
-	mcpHandler := mcpserver.Handler(mcpserver.Options{
-		Gate: g, Verifier: verifier,
-		// the detail never contains the token itself; called within the
-		// unauthenticated budget for rejected tokens
-		OnReject: func(r *http.Request, err error) {
-			ip, _ := ratelimit.RemoteAddr(r)
-			log.Printf("mcp: rejected request from %s: %v", ip, err)
-		},
-	})
+	var (
+		handler  http.Handler
+		uiServer *ui.Server
+	)
+	if cfg.SingleUser() {
+		// No identity provider (0008): nothing of Entra is created and
+		// nothing is fetched from Microsoft. /mcp acts as the owner without
+		// a token; the owner signs in to the UI with a passkey.
+		handler, uiServer = singleUserHandler(cfg, g, auditLog)
+		logSingleUserStart(log.Printf, cfg, g, decider)
+	} else {
+		// MCP: Entra access tokens (resource server only). Discovery happens here:
+		// if Entra is unreachable the gate exits and systemd restarts it.
+		verifier, err := entra.NewVerifier(ctx, cfg.EntraConfig())
+		if err != nil {
+			die(err)
+		}
+		mcpHandler := mcpserver.Handler(mcpserver.Options{
+			Gate: g, Verifier: verifier,
+			// the detail never contains the token itself; called within the
+			// unauthenticated budget for rejected tokens
+			OnReject: func(r *http.Request, err error) {
+				ip, _ := ratelimit.RemoteAddr(r)
+				log.Printf("mcp: rejected request from %s: %v", ip, err)
+			},
+		})
 
-	// UI: Entra sign-in (authorization code + PKCE) as a public client – no
-	// client secret that could expire and silently break the UI.
-	auth, err := entra.NewAuthenticator(ctx, cfg.EntraConfig(), cfg.RedirectURL())
-	if err != nil {
-		die(err)
-	}
+		// UI: Entra sign-in (authorization code + PKCE) as a public client – no
+		// client secret that could expire and silently break the UI.
+		auth, err := entra.NewAuthenticator(ctx, cfg.EntraConfig(), cfg.RedirectURL())
+		if err != nil {
+			die(err)
+		}
+		uiServer = ui.New(g, auditLog, auth)
 
-	// One server: /mcp and the metadata for agents, /admin for people.
-	uiServer := ui.New(g, auditLog, auth)
-	handler := router.New(router.Options{
-		MCP: mcpHandler, UI: uiServer.Handler(),
-		Runner:           g.RunnerHandler(),
-		SourceLimits:     g.SourceLimits,
-		TrustedProxyHops: cfg.Server.TrustedProxyHops,
-	})
+		// One server: /mcp and the metadata for agents, /admin for people.
+		handler = router.New(router.Options{
+			MCP: mcpHandler, UI: uiServer.Handler(),
+			Runner:           g.RunnerHandler(),
+			SourceLimits:     g.SourceLimits,
+			TrustedProxyHops: cfg.Server.TrustedProxyHops,
+		})
+	}
 	// Server messages: noise from clients that are not signed in (TLS
 	// handshake errors, malformed requests) within the unauthenticated budget,
 	// anything else (panics, accept errors) always.

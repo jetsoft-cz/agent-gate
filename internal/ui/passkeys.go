@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -277,6 +278,11 @@ func (s *Server) passkeyRemove(w http.ResponseWriter, r *http.Request, ss *sessi
 	id := r.PostFormValue("id")
 	if err := s.gate.RemovePasskey(r.Context(), ss.p, id, s.gestureProof(r, ss, gestureKey("passkey-remove", id))); err != nil {
 		s.setFlash(ss, toneDanger, "not removed: "+errMsg(err))
+	} else if s.singleUser {
+		// 0008: whoever held another session (a stolen cookie, a forgotten
+		// browser) signs in again – with a passkey that is still registered
+		n := s.endOtherSessions(ss)
+		s.setFlash(ss, toneSuccess, fmt.Sprintf("passkey removed – %d other session(s) ended", n))
 	} else {
 		s.setFlash(ss, toneSuccess, "passkey removed")
 	}
@@ -343,7 +349,8 @@ func (s *Server) passkeysPage(w http.ResponseWriter, r *http.Request, ss *sessio
 		d.Creds = credViews(cs)
 		for i := range d.Creds {
 			d.Creds[i].Vault = d.Vault.Passkeys[d.Creds[i].ID]
-			d.Creds[i].Gesture = d.Creds[i].Vault == gate.VaultPasskeyGranted
+			// single-user (0008): every removal is confirmed with a passkey
+			d.Creds[i].Gesture = d.Creds[i].Vault == gate.VaultPasskeyGranted || s.singleUser
 		}
 	}
 	if d.Admin && d.Vault.Local && !d.Vault.NoStore {

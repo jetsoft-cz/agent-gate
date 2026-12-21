@@ -24,11 +24,13 @@ const (
 	kindRegister = "register"
 	kindApprove  = "approve"
 	kindVault    = "vault"
+	kindLogin    = "login"
 
 	pendingMagic    = "agpk1."
 	pendingMACLabel = "agent-gate passkey pending v1\x00"
 	approvalLabel   = "agent-gate approval v1"
 	vaultLabel      = "agent-gate vault v1"
+	loginLabel      = "agent-gate login v1"
 )
 
 // pendingData is the content of a pending blob.
@@ -131,12 +133,15 @@ func approvalChallenge(nonce []byte, oid string, b Binding) []byte {
 }
 
 // ceremonyChallenge is the challenge of an assertion ceremony of the given
-// kind: an approval's (approvalChallenge) or, with its own label, a vault
-// ceremony's – so an assertion made for one kind never verifies for the
-// other, whatever the binding says.
+// kind: an approval's (approvalChallenge) or, each with its own label, a
+// vault ceremony's or a sign-in's – so an assertion made for one kind never
+// verifies for another, whatever the binding says.
 func ceremonyChallenge(kind string, nonce []byte, oid string, b Binding) []byte {
-	if kind == kindVault {
+	switch kind {
+	case kindVault:
 		return labelledChallenge(vaultLabel, nonce, oid, b)
+	case kindLogin:
+		return labelledChallenge(loginLabel, nonce, oid, b)
 	}
 	return approvalChallenge(nonce, oid, b)
 }

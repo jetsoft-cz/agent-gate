@@ -134,6 +134,7 @@ type Request struct {
 	Requester     string       `json:"requester"`      // Entra oid of the person whose agent submitted it
 	RequesterName string       `json:"requester_name"` // display label
 	Session       string       `json:"session,omitempty"`
+	Source        string       `json:"source,omitempty"` // client address of the submission, single-user gates only (0008)
 	Target        string       `json:"target"`
 	Kind          string       `json:"kind"` // ssh | http
 	Steps         []Step       `json:"steps"`

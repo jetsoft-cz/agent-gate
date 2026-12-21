@@ -55,13 +55,17 @@ type topic struct {
 
 // docData is what generated documentation is built from.
 type docData struct {
-	lim gate.Limits
+	lim    gate.Limits
+	single bool // a single-user gate (0008): no sign-in
 }
 
-func (s *helpSource) data() docData { return docData{lim: s.g.Limits()} }
+func (s *helpSource) data() docData { return docData{lim: s.g.Limits(), single: s.g.SingleUser()} }
 
 // helpSource renders the help of one gate.
-type helpSource struct{ g *gate.Gate }
+type helpSource struct {
+	g   *gate.Gate
+	who callerFunc // who a call acts as (identity.go)
+}
 
 // topics in the order of the index.
 var topics []topic
@@ -206,6 +210,10 @@ func (s *helpSource) help(ctx context.Context, p access.Principal, in helpIn) (s
 	switch {
 	case in.Topic != "" && in.Target != "":
 		return "", &gate.Error{Code: gate.CodeBadRequest, Msg: "give either topic or target, not both", See: "overview"}
+	case in.Target != "" && s.g.OwnerLocked():
+		// single-user (0008): a locked gate shows nothing of the policy –
+		// not even whether a target exists
+		return "", gate.ErrOwnerLocked()
 	case in.Target != "":
 		sh, err := s.g.TargetSheet(ctx, p, in.Target)
 		if err != nil {
@@ -219,22 +227,27 @@ func (s *helpSource) help(ctx context.Context, p access.Principal, in helpIn) (s
 		}
 		return t.render(s.data()), nil
 	}
+	if s.g.OwnerLocked() {
+		return s.index(nil, true), nil
+	}
 	st, err := s.g.Status(p)
 	if err != nil {
 		return "", err
 	}
-	return s.index(st), nil
+	return s.index(st, false), nil
 }
 
 // index is the answer of gate_help(): the topics and the person's targets.
-func (s *helpSource) index(st *gate.Status) string {
+func (s *helpSource) index(st *gate.Status, locked bool) string {
 	var b strings.Builder
 	b.WriteString("# agent-gate help\n\nCall gate_help with one of these topics (also MCP resources " + helpURIPrefix + "<topic>):\n\n")
 	for _, t := range topics {
 		fmt.Fprintf(&b, "- `%s` – %s\n", t.name, t.summary)
 	}
 	b.WriteString("\n## Your targets\n\n")
-	if st == nil || len(st.Targets) == 0 {
+	if locked {
+		b.WriteString("Not shown: the gate is locked. Nothing about targets is shown or done until your human unlocks it in the agent-gate UI – ask them to, and to tell you when it is done.\n")
+	} else if st == nil || len(st.Targets) == 0 {
 		b.WriteString("None: the person you act for has no targets assigned. Tell them; an administrator assigns targets.\n")
 	} else {
 		b.WriteString("Read a target's sheet before you first use it:\n\n")
@@ -427,6 +440,11 @@ func topicLimits(d docData) string {
 	for _, it := range mcpLimits() {
 		pf("| %s | %s | %s |\n", it.Label, it.Value, it.Meaning)
 	}
+	if d.single {
+		pf("\n## Sign-in\n\n")
+		pf("This is a single-user gate: there is no sign-in and no token. Every request acts as the gate's one person, its owner (your human). Sign-in is not activation: while the gate is `locked` (see `overview`) nothing reaches a target. The cap on MCP sessions applies per client address.\n")
+		return b.String()
+	}
 	pf("\n## Sign-in and token expiry\n\n")
 	pf("Your MCP client signs in with Microsoft Entra ID as your human and keeps the sign-in (a refresh token). An HTTP 401 from the gate means the access token is missing, expired or invalid: the client refreshes it or asks your human to sign in again – it is not a refusal by a target. An HTTP 403 means your human may not use agent-gate. Roles are read from the token of every request, so a change of your human's roles takes effect when the token is refreshed. Sign-in is separate from activation (`locked`, see `overview`): a valid sign-in alone reaches no target.\n")
 	return b.String()
@@ -482,9 +500,12 @@ func topicSecurity(d docData) string {
 // addHelp registers gate_help and the topic resources on s.
 func (h *helpSource) addHelp(s *mcp.Server) {
 	mcp.AddTool(s, h.tool("gate_help"), func(ctx context.Context, req *mcp.CallToolRequest, in helpIn) (*mcp.CallToolResult, any, error) {
-		p, err := principal(req)
+		p, c, err := h.who(req)
 		if err != nil {
 			return nil, nil, err
+		}
+		if c.Source != "" { // single-user (0008): every record of a call names its source
+			ctx = gate.WithCaller(ctx, c)
 		}
 		text, err := h.help(ctx, p, in)
 		if err != nil {

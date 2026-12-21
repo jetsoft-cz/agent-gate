@@ -22,6 +22,10 @@
 // request reaches it, so the UI's session cookie (Path=/, required by the
 // __Host- prefix) cannot influence it. No UI route is reachable outside
 // /admin.
+//
+// A single-user gate (Options.PublicURL, 0008) adds a Host check on both
+// sides and an Origin check on the MCP side (guard.go): its /mcp takes no
+// token, so web pages must not be able to reach it.
 package router
 
 import (
@@ -80,6 +84,12 @@ type Options struct {
 	// UIWriteTimeout overrides the UI write deadline (0 = UIWriteTimeout;
 	// tests shorten it).
 	UIWriteTimeout time.Duration
+	// PublicURL is set on a single-user gate only (0008): the gate's public
+	// URL (server.url). Then /mcp, its metadata paths and /admin answer only
+	// requests whose Host is that URL's host[:port] (421 otherwise: DNS
+	// rebinding), and /mcp refuses a request whose Origin is any other origin
+	// (403; no CORS headers are ever sent). See guard.go.
+	PublicURL string
 }
 
 // New returns the handler of the gate's one server.
@@ -92,6 +102,11 @@ func New(o Options) http.Handler {
 		uiWrite = UIWriteTimeout
 	}
 	mcpSide := sourceFilter(o.limits(true), withoutCookies(o.MCP))
+	ui := sourceFilter(o.limits(false), o.UI)
+	if o.PublicURL != "" {
+		g := newBrowserGuard(o.PublicURL)
+		mcpSide, ui = g.mcp(mcpSide), g.host(ui)
+	}
 
 	mux := http.NewServeMux()
 	// Health probe of the platform: exempt from the proxy middleware and the
@@ -107,7 +122,7 @@ func New(o Options) http.Handler {
 	if o.Runner != nil {
 		mux.Handle(proto.PathPrefix, withoutCookies(o.Runner))
 	}
-	mux.Handle(config.UIPrefix+"/", writeDeadline(uiWrite, sourceFilter(o.limits(false), o.UI)))
+	mux.Handle(config.UIPrefix+"/", writeDeadline(uiWrite, ui))
 	mux.Handle("/", writeDeadline(OtherWriteTimeout, http.HandlerFunc(root)))
 	return trustedProxy(o.TrustedProxyHops, mux)
 }

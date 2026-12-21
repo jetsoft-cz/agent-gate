@@ -117,6 +117,17 @@ const ACMECacheDirName = "acme"
 // typo, not a topology).
 const MaxTrustedProxyHops = 8
 
+// Values of [server] auth.
+const (
+	ServerAuthEntra      = "entra"
+	ServerAuthSingleUser = "single-user"
+)
+
+// SingleUser reports whether the gate runs without an identity provider, as
+// a single-user gate (auth = "single-user", 0008). Anything else – the
+// default included – is Entra; Validate refuses unknown values.
+func (c *Config) SingleUser() bool { return c.Server.Auth == ServerAuthSingleUser }
+
 // TLSEnabled reports whether the gate terminates TLS itself.
 func (c *Config) TLSEnabled() bool { return c.Server.TLS != TLSOff }
 
@@ -150,6 +161,12 @@ const (
 )
 
 type Server struct {
+	// Auth is how the gate knows people: "entra" (default: Microsoft Entra
+	// sign-in for the UI, Entra access tokens on /mcp) or "single-user"
+	// (0008: no identity provider – one owner, signed in to the UI with a
+	// passkey; /mcp takes no token and acts as the owner). With
+	// "single-user" the [entra] table must be absent.
+	Auth string `toml:"auth"`
 	// Listen is the one address (host:port) the gate listens on.
 	Listen string `toml:"listen"`
 	// URL is the public base URL of the gate: https and a host with an
@@ -771,17 +788,30 @@ func (c *Config) bootstrapErrors() []error {
 		add("server.ui_targets is no longer used: every target is defined on the settings page (0006) – remove it")
 	}
 
-	// entra (the MCP URL is derived from server.url, checked above)
-	if c.Entra.MCPScope == "" {
-		c.Entra.MCPScope = entra.DefaultMCPScope
-	}
-	if err := c.EntraConfig().Validate(); err != nil && !(urlOK != nil && strings.Contains(err.Error(), "mcp_url")) {
-		add("entra: %v", strings.TrimPrefix(err.Error(), "entra: "))
-	}
-	// Without an allow-list any client application of the tenant could obtain
-	// a token for the gate; the client ID is entered on the Claude side anyway.
-	if len(c.Entra.MCPClientIDs) == 0 {
-		add("entra.mcp_client_ids is required: the client ID(s) of the MCP client application(s) allowed to call the gate (e.g. the Claude client registration)")
+	switch s.Auth {
+	case "", ServerAuthEntra:
+		// entra (the MCP URL is derived from server.url, checked above)
+		if c.Entra.MCPScope == "" {
+			c.Entra.MCPScope = entra.DefaultMCPScope
+		}
+		if err := c.EntraConfig().Validate(); err != nil && !(urlOK != nil && strings.Contains(err.Error(), "mcp_url")) {
+			add("entra: %v", strings.TrimPrefix(err.Error(), "entra: "))
+		}
+		// Without an allow-list any client application of the tenant could obtain
+		// a token for the gate; the client ID is entered on the Claude side anyway.
+		if len(c.Entra.MCPClientIDs) == 0 {
+			add("entra.mcp_client_ids is required: the client ID(s) of the MCP client application(s) allowed to call the gate (e.g. the Claude client registration)")
+		}
+	case ServerAuthSingleUser:
+		// No identity provider (0008). An Entra setting next to it is a
+		// configuration that means two things: refused, never ignored – an
+		// operator must not believe Entra protects a gate that takes no token.
+		if f := c.entraSettingsSet(); len(f) > 0 {
+			add("server.auth is %q: the gate uses no identity provider, so %s must be absent – remove the [entra] table and the AGENT_GATE_ENTRA_* / AGENT_GATE_MCP_CLIENT_IDS variables, or set auth = %q",
+				ServerAuthSingleUser, strings.Join(f, ", "), ServerAuthEntra)
+		}
+	default:
+		add("server.auth must be %q or %q, got %q", ServerAuthEntra, ServerAuthSingleUser, s.Auth)
 	}
 
 	// Secrets (0006 §5.5): the gate's own store is always there and opens
@@ -799,6 +829,24 @@ func (c *Config) bootstrapErrors() []error {
 		}
 	}
 	return errs
+}
+
+// entraSettingsSet names the [entra] settings that are set (in the file or
+// the environment).
+func (c *Config) entraSettingsSet() []string {
+	var f []string
+	for _, e := range []struct {
+		name string
+		set  bool
+	}{
+		{"entra.tenant_id", c.Entra.TenantID != ""}, {"entra.client_id", c.Entra.ClientID != ""},
+		{"entra.mcp_scope", c.Entra.MCPScope != ""}, {"entra.mcp_client_ids", len(c.Entra.MCPClientIDs) > 0},
+	} {
+		if e.set {
+			f = append(f, e.name)
+		}
+	}
+	return f
 }
 
 func isAbs(p string) bool { return filepath.IsAbs(p) || strings.HasPrefix(p, "/") }

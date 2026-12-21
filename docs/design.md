@@ -52,6 +52,11 @@ This document describes the tool as built (after 0006). Where it is heading is d
 
 ## 3. People, roles and identity
 
+A **single-user gate** (`[server] auth = "single-user"`) has no identity provider: one owner (`oid`
+`00000000-0000-0000-0000-000000000000`, roles `agent-gate-admin` + `agent-gate-scope-owner`) signs in to the UI with a passkey, and
+`/mcp` takes no token – every request is the owner. Everything below about Entra applies to the default mode only;
+[enhancements/0008](enhancements/0008-single-user.md) describes the mode and its threat model.
+
 | | |
 |---|---|
 | Identity | a person in one Entra tenant, identified by the token's **`oid`**; name and e-mail are labels. The same account signs in to the UI (authorization code + PKCE) and from MCP clients (the client runs the OAuth flow against Entra with a manually entered client ID; the gate only validates the v2 access token: signature, tenant issuer, `aud` = gate app, `scp` contains `mcp`). |

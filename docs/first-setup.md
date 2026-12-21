@@ -6,6 +6,12 @@ registrations of [deploy.md §2](deploy.md#2-entra-id-two-app-registrations) exi
 a write you approved. The reference for each step is linked; this page only says what to do in which order, what you see, and
 how to recognise that something went wrong.
 
+**A single-user gate** (`auth = "single-user"`, no Entra – [enhancements/0008](enhancements/0008-single-user.md)) differs in
+steps 1, 2 and 9 only: instead of signing in, the sign-in page offers *Set up this gate: register the first passkey* – do it right
+after the first start, whoever does it first becomes the owner – and you are then signed in with that passkey (*Sign in with
+passkey* afterwards). *Add a passkey* asks for one of your passkeys again instead of a Microsoft sign-in. The owner's permission
+role is `agent-gate-scope-owner`; there are no other people. Agents connect to `https://<gate>/mcp` without signing in.
+
 `<gate>` stands for the host name in `AGENT_GATE_URL`. The screenshots come from the UI with invented example data.
 
 | Step | What | Needed for |
