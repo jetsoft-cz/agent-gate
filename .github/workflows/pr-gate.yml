@@ -31,15 +31,35 @@ jobs:
           fi
           echo "VERSION $old -> $new"
 
+      # A pull request that changes only documentation (*.md, docs/**) builds and tests nothing: none of it is in a
+      # binary or the image, and its merge is not a release (release.yml, paths-ignore). The job still runs and
+      # passes, because it is the required check. Anything else – code, workflows, examples – runs everything.
+      - name: what changed
+        id: changed
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          files="$(git diff --name-only "$BASE...HEAD")"
+          echo "$files"
+          if [ -n "$files" ] && ! grep -qvE '(\.md$|^docs/)' <<< "$files"; then code=false; else code=true; fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "code=$code"
+
       - uses: actions/setup-go@v5
+        if: steps.changed.outputs.code == 'true'
         with:
           go-version-file: go.mod
       - run: go vet ./...
+        if: steps.changed.outputs.code == 'true'
       - run: go test ./...
+        if: steps.changed.outputs.code == 'true'
       - name: tests as 32-bit (the linux/arm release is 32-bit)
+        if: steps.changed.outputs.code == 'true'
         run: GOARCH=386 go test ./...
 
       - name: cross-build
+        if: steps.changed.outputs.code == 'true'
         env:
           CGO_ENABLED: "0"
         run: |
@@ -50,4 +70,5 @@ jobs:
           done
 
       - name: container image builds
+        if: steps.changed.outputs.code == 'true'
         run: docker build --build-arg VERSION=ci -t agent-gate:ci .
