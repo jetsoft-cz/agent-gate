@@ -666,7 +666,8 @@ summary.disclosure:hover { text-decoration: underline; }
 table.diff { width: 100%; border-collapse: collapse; table-layout: auto; font-family: var(--font-mono); font-size: var(--fs-sm); line-height: 1.5; background: var(--agent-bg); }
 table.diff thead th { position: static; background: var(--agent-bg); color: var(--text-muted); font-family: var(--font-sans); font-size: var(--fs-xs); padding: 4px 8px; border-bottom: 1px solid var(--agent-border); }
 table.diff td { padding: 0 8px; border-bottom: 0; vertical-align: top; }
-table.diff tbody tr:nth-child(even) { background: transparent; }
+/* no zebra in a diff; :where keeps this weaker than the row colours below */
+table.diff tbody tr:where(:nth-child(even)) { background: transparent; }
 table.diff tr.diff-ctx { background: var(--agent-bg); }
 table.diff tr.diff-del { background: var(--diff-del-bg); }
 table.diff tr.diff-add { background: var(--diff-add-bg); }
