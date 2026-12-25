@@ -45,6 +45,7 @@ runners with, [runner.md](runner.md) §5).
 | Kind | Used by | Secret |
 |---|---|---|
 | `ssh:<name>` | ssh targets | the **private key**, OpenSSH or PEM, **without passphrase** – or generated in the gate |
+| `ssh-password:<name>` | ssh targets with `auth = "password"` | the **password** of the account, at least 8 characters; see below |
 | `token:<name>` | http targets | depends on `auth`, see below |
 | `key:<name>` | minted credentials (Entra, GitHub App) | Entra – private key **and** its certificate in one PEM bundle, or generated in the gate; GitHub App – the App's private key (RSA, PKCS#1) |
 
@@ -55,6 +56,33 @@ pasted that way into the gate is stored as a normal PEM.
 In the Passbolt folder, records of any other kind (`wg:…`, `admin:…`) are ignored, so the folder may hold notes for
 humans. A common naming scheme is `<network>-<device>[-ro|-rw]`, one record per account.
 
+## `ssh-password:` – an ssh target without a key
+
+**Use a key wherever the device takes one.** A password cannot be limited to the gate's address (`from=` in
+`authorized_keys` works for keys only), and the password of an admin account usually opens the device's web interface
+too. `auth = "password"` is for devices that take no key or make it hard to set one up (Synology DSM, older network
+gear):
+
+```toml
+ro = { mode = "ssh-allowlist", user = "claude-ro", credential = "nas-ro", auth = "password", allowlist = "linux-read" }
+rw = { user = "claude-rw", credential = "nas-rw", auth = "password" }
+```
+
+- It is set for `ro` and `rw` separately. Without `auth` the gate uses the key `ssh:<name>`; it never falls back from
+  one to the other.
+- The record holds the password in the password field; URI and username are checked as for a key. The account logged in
+  to is the access's `user`.
+- The pinned `host_key` is verified before the password is sent, also through a runner (which only carries the
+  encrypted connection).
+- Methods: `password`, or `keyboard-interactive` where the target does not offer that. The gate answers one hidden
+  prompt for the password; a one-time code, a second question or a request to change the password ends the login with an
+  error.
+- A password that was not accepted is not sent again to that target and account – not in the same call, not in later
+  ones – until somebody unlocks the gate again, or the password or the target changes. A connection that breaks between
+  the password and the answer counts as not accepted. So a wrong password costs one failed login per unlock and does
+  not lock the account or ban the gate's address.
+- `sudo` with a password is not supported.
+
 ## `token:` – what goes into the secret, by `auth`
 
 | `auth` | Secret | Username |
@@ -63,14 +91,19 @@ humans. A common naming scheme is `<network>-<device>[-ro|-rw]`, one record per 
 | `header:<Name>` | the **whole header value** (e.g. Proxmox `PVEAPIToken=user@realm!id=<uuid>`) | – |
 | `basic`, `digest` | the **password** | the **account name** – the gate builds `user:password` itself |
 
-The gate masks the secret – and for `basic` / `digest` also `user:password` – wherever it appears in output.
+The gate masks the secret (an `ssh-password:` too) – and for `basic` / `digest` also `user:password` – wherever it appears in output.
 
 ## Binding
 
 | Field | Checked by the gate |
 |---|---|
-| Username | `basic` / `digest`: the account. ssh: must equal the access's `user` |
-| URI | where the credential may be sent: `ssh://host[:port]`, or scheme, host and port of the http `base_url` (a target with `tls_server_name` uses that name); a GitHub App's `api_base` host |
+| Username | `basic` / `digest`: the account. ssh (key or password): must equal the access's `user` |
+| URI | where the credential may be sent: `ssh://host[:port]`, or scheme, host and port of the http `base_url` (a target with `tls_server_name` accepts that name or the host of `base_url`, see below); a GitHub App's `api_base` host |
+
+With `tls_server_name` the URI may name either. The address (`https://192.168.1.20:8123`) ties the record to that one
+target. The name (`https://ha.example.net:8123`) is accepted by every target with that name and port, so give targets
+that share both their own records with the address. An address does not say which network it is in: targets reached
+through different runners (`via`) at the same address accept the same record.
 
 Nothing else of the record is checked. Since 1.2.2 a trusted read (`ssh-trusted`, `http-trusted`), `http-get` with
 `extra_routes`, any `ro.prefix` and a target's `tls_fingerprint` need no mark in the record: they are part of the sealed

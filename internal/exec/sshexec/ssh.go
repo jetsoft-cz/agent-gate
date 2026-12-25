@@ -1,6 +1,8 @@
 // Package sshexec runs a single command on a target over SSH.
 //
-// The private key exists only in memory; the target's host key must be pinned.
+// The credential – a private key, or a password where the policy says so –
+// exists only in memory; the target's host key must be pinned and is verified
+// before anything is authenticated.
 // No ssh-agent, no known_hosts, no PTY, no forwarding.
 package sshexec
 
@@ -21,11 +23,22 @@ import (
 )
 
 type Spec struct {
-	Host      string
-	Port      int    // 0 = 22
-	HostKey   string // pinned public key, authorized_keys format
-	User      string
-	Key       []byte // OpenSSH / PEM private key, no passphrase
+	Host    string
+	Port    int    // 0 = 22
+	HostKey string // pinned public key, authorized_keys format
+	User    string
+	Key     []byte // OpenSSH / PEM private key, no passphrase
+	// Password, if not nil, is used instead of Key (never both): with the
+	// method "password" or, where the target does not offer it,
+	// "keyboard-interactive" with one password prompt. It is sent only after
+	// the host key was verified, and once per connection; a connection whose
+	// login failed after that is not opened again.
+	Password []byte
+	// Login, if set, is called before each connection of a password login;
+	// an error stops it before the target is contacted. done is called when
+	// the login is over: refused = the password was sent, but the login did
+	// not succeed (it was wrong, or the connection broke before the answer).
+	Login     func(ctx context.Context) (done func(refused bool), err error)
 	Timeout   time.Duration
 	MaxOutput int // per stream; 0 = 256 KiB
 	// Stdin is sent to the command's standard input (then closed); nil sends
@@ -98,9 +111,14 @@ func Run(ctx context.Context, s Spec, command string) (*Result, error) {
 	if err != nil {
 		return nil, notStarted(fmt.Errorf("pinned host key: %w", err))
 	}
-	signer, err := ParsePrivateKey(s.Key)
-	if err != nil {
-		return nil, notStarted(fmt.Errorf("private key: %w", err))
+	var signer ssh.Signer
+	switch {
+	case s.Password == nil:
+		if signer, err = ParsePrivateKey(s.Key); err != nil {
+			return nil, notStarted(fmt.Errorf("private key: %w", err))
+		}
+	case len(s.Password) == 0 || s.Key != nil:
+		return nil, notStarted(errors.New("a password login needs a password and no key"))
 	}
 	timeout := s.Timeout
 	if timeout <= 0 {
@@ -163,8 +181,21 @@ func (c *conn) close() {
 }
 
 // connect dials, verifies the host key, authenticates and opens a session.
-// retry reports a transient failure: the connection broke on the way.
+// retry reports a transient failure: the connection broke on the way (never
+// once a password was sent and not accepted). signer is nil for a password.
 func connect(ctx context.Context, s Spec, addr string, pinned ssh.PublicKey, signer ssh.Signer, timeout time.Duration) (_ *conn, retry bool, _ error) {
+	var pw *passwordLogin
+	loggedIn := false
+	if signer == nil {
+		pw = &passwordLogin{user: s.User, password: s.Password}
+		if s.Login != nil {
+			done, err := s.Login(ctx)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { done(pw.sent && !loggedIn) }()
+		}
+	}
 	nc, err := exec.DialerOr(s.Dial).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -178,7 +209,6 @@ func connect(ctx context.Context, s Spec, addr string, pinned ssh.PublicKey, sig
 	hostKeyErr := false
 	cfg := &ssh.ClientConfig{
 		User: s.User,
-		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			if err := ssh.FixedHostKey(pinned)("", nil, key); err != nil {
 				hostKeyErr = true
@@ -191,6 +221,11 @@ func connect(ctx context.Context, s Spec, addr string, pinned ssh.PublicKey, sig
 		HostKeyAlgorithms: hostKeyAlgorithms(pinned.Type()),
 		Timeout:           timeout,
 	}
+	if pw != nil {
+		cfg.AuthCallback = pw.next
+	} else {
+		cfg.Auth = []ssh.AuthMethod{ssh.PublicKeys(signer)}
+	}
 	cc, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
 	if err != nil {
 		nc.Close()
@@ -200,9 +235,14 @@ func connect(ctx context.Context, s Spec, addr string, pinned ssh.PublicKey, sig
 			return nil, false, fmt.Errorf("%s: %w", addr, ErrHostKey)
 		case ctx.Err() != nil:
 			return nil, false, fmt.Errorf("%s: %w", addr, ctx.Err())
+		case pw != nil && pw.sent && !errors.Is(err, ErrPassword):
+			return nil, false, fmt.Errorf("ssh %s: %w: %w", addr, ErrPassword, err)
+		case pw != nil && pw.sent:
+			return nil, false, fmt.Errorf("ssh %s: %w", addr, err)
 		}
 		return nil, exec.IsTransient(err), fmt.Errorf("ssh %s: %w", addr, err)
 	}
+	loggedIn = true
 	c := &conn{nc: nc, stop: stop, client: ssh.NewClient(cc, chans, reqs)}
 	c.sess, err = c.client.NewSession()
 	if err != nil {

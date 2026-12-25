@@ -30,7 +30,7 @@ Both are now decided where the credential lives, in Passbolt. The UI only connec
   - **URI.** For ssh the resource's URI is `ssh://host[:port]` (or `host[:port]`) and names the target's host and
     port (default 22). For http it is a URL with the scheme, host and port of `base_url` (default 80 / 443; the path
     does not matter). With `tls_server_name` the URI's host is that name, the identity the server's certificate is
-    verified for, instead of the host of `base_url`. Hosts are compared literally, so a name and its IP address are
+    verified for, or the host of `base_url`. Hosts are compared literally, so a name and its IP address are
     different hosts.
   - **Username.** For ssh, the resource's username is the access's `user`.
   - **Read-only mark.** A trusted read (`ssh-trusted`, `http-trusted`), where the gate passes everything and relies

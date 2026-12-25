@@ -17,6 +17,14 @@
     if (s) { s.textContent = msg; }
   }
 
+  // The status after a ceremony that failed. NotAllowedError is the browser's
+  // answer to a passkey prompt that was closed or left to time out: the person
+  // knows that, and the browser's sentence only puzzles – nothing is shown.
+  function notDone(err) {
+    if (err && err.name === "NotAllowedError") { return ""; }
+    return "not done: " + (err && err.message ? err.message : String(err));
+  }
+
   async function begin(url, form) {
     // the form's own fields (what the ceremony is for: the person, the
     // passkey, the recovery confirmation), never a response or a PRF output
@@ -82,7 +90,7 @@
           f.elements[btn.getAttribute("data-field")].value = value;
           f.submit();
         } catch (err) {
-          setStatus(btn, "not done: " + (err && err.message ? err.message : String(err)));
+          setStatus(btn, notDone(err));
           btn.disabled = false;
         }
       }
@@ -145,7 +153,7 @@
         }
         if (f.requestSubmit) { f.requestSubmit(); } else { f.submit(); }
       } catch (err) {
-        setStatus(btn, "not done: " + (err && err.message ? err.message : String(err)));
+        setStatus(btn, notDone(err));
         buttons.forEach(function (b) { b.disabled = false; });
       }
     });

@@ -404,7 +404,8 @@ type Access struct {
 	// Auth is how an http target is authenticated: a static credential from
 	// the vault ("token:<credential>") sent as bearer | basic | digest |
 	// header:<Name>, or a minted token (AuthEntra, AuthGitHubApp) obtained
-	// with the PEM key "key:<credential>" and sent as a bearer token.
+	// with the PEM key "key:<credential>" and sent as a bearer token. For an
+	// ssh target: AuthPassword, or empty for a private key.
 	Auth        string   `toml:"auth,omitempty"`
 	ExtraRoutes []string `toml:"extra_routes,omitempty"`
 	// DenyRoutes (http-get ro only) are refused before GET/HEAD and
@@ -429,6 +430,11 @@ type Access struct {
 	Repositories   []string          `toml:"repositories,omitempty"` // optional: restrict the token to these repositories
 	APIBase        string            `toml:"api_base,omitempty"`     // optional, https; default https://api.github.com
 }
+
+// AuthPassword is the auth of an ssh access that logs in with a password
+// ("ssh-password:<credential>") instead of a private key ("ssh:<credential>",
+// no auth). There is no fallback from one to the other.
+const AuthPassword = "password"
 
 // Auth values of an http access.
 const (
@@ -1307,8 +1313,11 @@ func sshAccess(where string, a *Access) []error {
 	if !reName.MatchString(a.Credential) {
 		errs = append(errs, fmt.Errorf("%s.credential %q is invalid", where, a.Credential))
 	}
-	if a.Auth != "" || len(a.ExtraRoutes) > 0 || len(a.DenyRoutes) > 0 {
-		errs = append(errs, fmt.Errorf("%s: auth / extra_routes / deny_routes are for http targets", where))
+	if a.Auth != "" && a.Auth != AuthPassword {
+		errs = append(errs, fmt.Errorf("%s.auth must be %q or absent (a private key) for ssh targets, got %q", where, AuthPassword, a.Auth))
+	}
+	if len(a.ExtraRoutes) > 0 || len(a.DenyRoutes) > 0 {
+		errs = append(errs, fmt.Errorf("%s: extra_routes / deny_routes are for http targets", where))
 	}
 	if f := append(a.entraFieldsSet(), a.gitHubFieldsSet()...); len(f) > 0 {
 		errs = append(errs, fmt.Errorf("%s: %s are minted-credential settings of http targets", where, strings.Join(f, " / ")))

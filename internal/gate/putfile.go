@@ -466,11 +466,10 @@ func escapeSegments(p string) string {
 // login environment (e.g. for `ha`), and these commands need only POSIX sh
 // and file tools.
 func (g *Gate) putSSH(ctx context.Context, l *lease, key []byte, cmd string, stdin []byte, idempotent bool) (*sshexec.Result, error) {
-	t := l.target
-	return sshexec.Run(ctx, sshexec.Spec{
-		Host: t.Host, Port: t.Port, HostKey: t.HostKey, User: t.RW.User, Key: key,
-		Timeout: g.rwTimeout(), MaxOutput: MaxPutOld + 64<<10, Stdin: stdin, Dial: l.dialer(ctx), Idempotent: idempotent,
-	}, cmd)
+	spec := l.sshSpec(ctx, l.target.RW, key)
+	spec.Timeout, spec.MaxOutput = g.rwTimeout(), MaxPutOld+64<<10
+	spec.Stdin, spec.Idempotent = stdin, idempotent
+	return sshexec.Run(ctx, spec, cmd)
 }
 
 // putState reads dest with an already leased key.
@@ -489,7 +488,7 @@ func (g *Gate) putState(ctx context.Context, l *lease, key []byte, dest string) 
 // putReadState reads the destination at submission (audited; never the
 // content).
 func (g *Gate) putReadState(ctx context.Context, l *lease, n int, dest string) (remoteFile, error) {
-	key, err := l.secret(ctx, vault.KindSSH, l.target.RW.Credential)
+	key, err := l.sshSecret(ctx, l.target.RW)
 	if err != nil {
 		return remoteFile{}, err
 	}
@@ -554,7 +553,7 @@ func (g *Gate) rwPut(ctx context.Context, l *lease, pf *approval.PutFile) approv
 	if pf.Content == nil || len(pf.Content) != pf.NewSize || hex.EncodeToString(sum[:]) != pf.NewSHA256 {
 		return fail("the stored content does not match the approved hash; nothing was written")
 	}
-	key, err := l.secret(ctx, vault.KindSSH, l.target.RW.Credential)
+	key, err := l.sshSecret(ctx, l.target.RW)
 	if err != nil {
 		return approval.StepResult{Error: err.Error()}
 	}

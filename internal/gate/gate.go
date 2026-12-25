@@ -218,9 +218,11 @@ type Gate struct {
 	Logf func(format string, a ...any)
 
 	// Passkeys at approval (passkeys.go).
-	pk      passkeys
-	namesMu sync.Mutex
-	names   map[string]string // oid → display name last seen (administrators' views)
+	pk passkeys
+	// sshLogins are the ssh passwords targets did not accept (sshlogin.go).
+	sshLogins sshLogins
+	namesMu   sync.Mutex
+	names     map[string]string // oid → display name last seen (administrators' views)
 
 	// hold are the write keys loaded by approval gestures for running
 	// requests (scope.go, 0007 §3.3).
@@ -700,7 +702,7 @@ func (l *lease) secretWithMeta(ctx context.Context, kind vault.Kind, name string
 		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "credential_missing", Message: err.Error()})
 		return nil, vault.Meta{}, errNoCredential()
 	}
-	if err := l.bound(name, meta); err != nil {
+	if err := l.bound(kind, name, meta); err != nil {
 		vault.Wipe(b)
 		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "credential_binding",
 			Message: fmt.Sprintf("resource %q of the secret store may not be used by this target: %v", string(kind)+":"+name, err)})
@@ -710,12 +712,15 @@ func (l *lease) secretWithMeta(ctx context.Context, kind vault.Kind, name string
 }
 
 // bound checks the binding of a credential for every access of the target
-// that uses it: since 0006 every target is defined in the UI, so the record
+// that uses it (record kind and name): since 0006 every target is defined in the UI, so the record
 // must name what it may be used for (config.CheckBinding).
-func (l *lease) bound(name string, meta vault.Meta) error {
+func (l *lease) bound(kind vault.Kind, name string, meta vault.Meta) error {
 	used := false
 	for _, a := range []*config.Access{l.target.RO, l.target.RW} {
-		if a == nil || a.Credential != name {
+		if a == nil {
+			continue
+		}
+		if k, n := credentialName(l.target, a); k != kind || n != name {
 			continue
 		}
 		used = true
@@ -774,13 +779,8 @@ func (l *lease) ownSecretIn(texts ...string) bool {
 		if a == nil {
 			continue
 		}
-		c := cred{vault.KindToken, a.Credential}
-		switch {
-		case l.target.Kind == "ssh":
-			c.kind = vault.KindSSH
-		case a.Minted():
-			c.kind = vault.KindKey
-		}
+		var c cred
+		c.kind, c.name = credentialName(l.target, a)
 		if !slices.Contains(creds, c) {
 			creds = append(creds, c)
 		}
@@ -1027,6 +1027,7 @@ func (g *Gate) activated(ctx context.Context, p access.Principal, opening Openin
 	e := audit.Event{Type: audit.TypeActivate, DurationMS: took.Milliseconds(),
 		Message: fmt.Sprintf("%s, ttl %s, %d credentials, took %.1fs", level, ttl, n, took.Seconds())}
 	if err == nil {
+		g.sshLogins.reset()
 		switch {
 		case opening == OpenNone:
 			g.sel.reset(p.OID, true)
@@ -1129,17 +1130,17 @@ func (g *Gate) roExec(ctx context.Context, p access.Principal, targetName, comma
 		return nil, err
 	}
 
-	key, err := l.secret(ctx, vault.KindSSH, t.RO.Credential)
+	key, err := l.sshSecret(ctx, t.RO)
 	if err != nil {
 		return nil, err
 	}
 	defer vault.Wipe(key)
 
 	m := g.outMask()
-	res, err := sshexec.Run(ctx, sshexec.Spec{
-		Host: t.Host, Port: t.Port, HostKey: t.HostKey, User: t.RO.User, Key: key,
-		Timeout: g.Timeout, MaxOutput: g.MaxOutput, Dial: l.dialer(ctx), Idempotent: true, // a read: sent again if its connection broke
-	}, remote)
+	spec := l.sshSpec(ctx, t.RO, key)
+	spec.Timeout, spec.MaxOutput = g.Timeout, g.MaxOutput
+	spec.Idempotent = true // a read: sent again if its connection broke
+	res, err := sshexec.Run(ctx, spec, remote)
 	if err != nil {
 		return nil, targetError(err, m)
 	}

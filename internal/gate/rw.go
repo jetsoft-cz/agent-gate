@@ -956,16 +956,15 @@ func (g *Gate) ExpireRequests() { g.Queue.Expire() }
 
 func (g *Gate) rwExec(ctx context.Context, l *lease, command string) approval.StepResult {
 	t := l.target
-	key, err := l.secret(ctx, vault.KindSSH, t.RW.Credential)
+	key, err := l.sshSecret(ctx, t.RW)
 	if err != nil {
 		return approval.StepResult{Error: err.Error()}
 	}
 	defer vault.Wipe(key)
 	m := g.outMask()
-	res, err := sshexec.Run(ctx, sshexec.Spec{
-		Host: t.Host, Port: t.Port, HostKey: t.HostKey, User: t.RW.User, Key: key,
-		Timeout: g.rwTimeout(), MaxOutput: g.MaxOutput, Dial: l.dialer(ctx),
-	}, command)
+	spec := l.sshSpec(ctx, t.RW, key)
+	spec.Timeout, spec.MaxOutput = g.rwTimeout(), g.MaxOutput
+	res, err := sshexec.Run(ctx, spec, command)
 	if err != nil {
 		return stepFailure(err, m)
 	}

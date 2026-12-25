@@ -94,7 +94,11 @@ func TestCheckBindingTLSAndRoutes(t *testing.T) {
 		wantErrSub string
 	}{
 		{"tls name: uri names the verified name", byIP, get, "https://router.example.net:8443", ""},
-		{"tls name: the IP is not the identity", byIP, get, "https://192.168.1.1:8443", "names"},
+		{"tls name: uri names the address of base_url", byIP, get, "https://192.168.1.1:8443", ""},
+		{"tls name: address of another target of the name", byIP, get, "https://192.168.1.2:8443", "the target is https://router.example.net:8443 or https://192.168.1.1:8443"},
+		{"tls name: another name", byIP, get, "https://other.example.net:8443", "names"},
+		{"tls name: address, other port", byIP, get, "https://192.168.1.1", "names"},
+		{"tls name: address, other scheme", byIP, get, "http://192.168.1.1:8443", "names"},
 		{"tls name: port of base_url", byIP, get, "https://router.example.net", "names"},
 		{"extra routes, record without marker lines", Target{Kind: "http", BaseURL: "https://x.test"}, routes, "https://x.test", ""},
 		{"extra routes, other host", Target{Kind: "http", BaseURL: "https://x.test"}, routes, "https://y.test", "names"},

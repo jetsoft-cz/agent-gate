@@ -142,6 +142,7 @@ The key stays in the store; you get the certificate (PEM or CER) to upload to th
 {{else if eq $f.Op "passbolt-key"}}<p>The OpenPGP private key of the gate's Passbolt account (armored, as Passbolt's recovery kit gives it) and its passphrase.
 The gate checks that the passphrase opens the key, then seals both in the store as <code>passbolt:account</code>.</p>
 {{else}}<p>The secret is sent once, sealed in the store at once, and never shown again. Name it <code>kind:name</code>: <code>ssh:</code> an OpenSSH private key without passphrase,
+<code>ssh-password:</code> the password of an ssh account, for devices that take no key (<code>auth = "password"</code> in the target; a key is safer),
 <code>token:</code> a token, header value or password (by the target's <code>auth</code>), <code>key:</code> a PEM private key – a GitHub App's key, or a service principal's key with its certificate.</p>
 <p>A GitHub App's key is always pasted here (GitHub generates it). An SSH key or a service principal's certificate can instead be generated in the gate.</p>{{end}}
 <p>You review the change and confirm it with your passkey on the next page.</p></div></div>
@@ -161,7 +162,7 @@ The gate checks that the passphrase opens the key, then seals both in the store 
 {{if eq $f.Op "generate-cert"}}<div class="field"><label for="s-years">Validity</label><select id="s-years" name="cert_years">{{range .CertYears}}<option value="{{.}}"{{if eq . $.Years}} selected{{end}}>{{.}} year{{if ne . 1}}s{{end}}</option>{{end}}</select>
 <p class="help">How long the certificate is valid. A longer validity keeps a leaked key usable longer; an Entra app-management policy may refuse a long-lived credential.</p></div>{{end}}
 {{if eq $f.Op "put"}}<div class="field"><label for="s-secret">Secret</label><textarea id="s-secret" name="secret" class="code-input" rows="8" required autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true"></textarea>
-<p class="help">Never pre-filled and never shown again. For a key, paste the whole PEM.</p></div>{{end}}
+<p class="help">Never pre-filled and never shown again. For a key, paste the whole PEM. An <code>ssh-password:</code> has at least 8 characters and is taken with its blanks.</p></div>{{end}}
 {{else}}
 <div class="field"><label for="s-key">Armored private key</label><textarea id="s-key" name="secret" class="code-input" rows="10" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="-----BEGIN PGP PRIVATE KEY BLOCK-----"></textarea></div>
 <div class="field"><label for="s-pass">Passphrase</label><input id="s-pass" type="password" name="passphrase" required autocomplete="new-password" size="40"></div>

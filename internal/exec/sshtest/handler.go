@@ -16,9 +16,7 @@ type Handler func(cmd string, stdin []byte) (stdout, stderr string, code int)
 func StartWith(t testing.TB, clientPub ssh.PublicKey, h Handler) *Server {
 	t.Helper()
 	s := Start(t, clientPub)
-	s.mu.Lock()
-	s.handler = h
-	s.mu.Unlock()
+	s.Handle(h)
 	return s
 }
 
@@ -32,4 +30,11 @@ func (s *Server) Stdins() [][]byte {
 		out[i] = append([]byte(nil), b...)
 	}
 	return out
+}
+
+// Handle makes h answer the exec requests of s, as in StartWith.
+func (s *Server) Handle(h Handler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.handler = h
 }

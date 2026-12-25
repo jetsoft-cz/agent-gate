@@ -495,7 +495,7 @@ func recordsFor(cfg *config.Config) map[string]vault.Resource {
 					r.URI = u.String()
 				}
 			}
-			for _, kind := range []string{"token:", "ssh:", "key:"} {
+			for _, kind := range []string{"token:", "ssh:", "ssh-password:", "key:"} {
 				if _, ok := out[kind+a.Credential]; !ok {
 					out[kind+a.Credential] = r
 				}

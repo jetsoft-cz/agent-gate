@@ -626,6 +626,24 @@ func TestBrowserLive(t *testing.T) {
 	// 5. the access card switches to the locked panel and back
 	change("do=lock")
 	c.waitTrue(t, `document.querySelector('[data-region="access"]').classList.contains('access-off')`, 10*time.Second)
+	// the time and both UNLOCK buttons are on one row; a passkey prompt that
+	// was closed leaves no message, any other failure is shown, and both
+	// leave the buttons usable; an accepted passkey gives way to the OTP
+	c.waitTrue(t, `(function(){var r=[document.querySelector('#ttl')].concat(Array.from(document.querySelectorAll('.btn-unlock'))).map(function(e){return Math.round(e.getBoundingClientRect().bottom);});return r.length===3&&r[0]===r[1]&&r[1]===r[2];})()`, 5*time.Second)
+	time.Sleep(700 * time.Millisecond) // the click guard of a replaced region
+	for _, u := range []struct{ run, status string }{
+		{`throw new DOMException("The operation either timed out or was not allowed.", "NotAllowedError")`, ""},
+		{`throw new Error("other")`, "not done: other"},
+	} {
+		c.eval(t, `(function(){window.unlockCalls=0;window.agentGatePasskey={unlock:async function(){window.unlockCalls++;`+u.run+`;}};return true;})()`, new(bool))
+		c.click(t, `.btn-unlock`)
+		c.waitTrue(t, `window.unlockCalls===1&&!document.querySelector('.btn-unlock').disabled&&document.querySelector('#pk-unlock [data-status]').textContent===`+jsString(u.status), 5*time.Second)
+	}
+	c.eval(t, `(function(){window.agentGatePasskey={unlock:async function(){return {response:"r",prf:"p"};}};return true;})()`, new(bool))
+	c.click(t, `.btn-unlock`)
+	c.waitTrue(t, `!document.querySelector('#otp').disabled&&getComputedStyle(document.querySelector('.unlock-closed')).display==='none'&&getComputedStyle(document.querySelector('.unlock-buttons')).display==='none'`, 5*time.Second)
+	c.navigate(t, base+path("/")) // a live update does not replace a form in use
+	c.waitTrue(t, `document.querySelector('[data-live-ind]').getAttribute('data-state') === 'on'`, 5*time.Second)
 	c.screenshot(t, "07-access-locked-live")
 	change("do=unlock")
 	c.waitTrue(t, `document.querySelector('[data-region="access"]').classList.contains('access-on')`, 10*time.Second)

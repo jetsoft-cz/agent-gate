@@ -313,6 +313,7 @@ func topicReading(d docData) string {
 	pf("- `command` is one line of at most %s.\n", gate.Bytes(d.lim.MaxCommand))
 	pf("- `ssh-allowlist`: the gate splits the command into words – spaces separate words; single or double quotes group a word and are taken literally (no escapes, no expansion) – and requires the first word to be an allowed program whose argument rules and denied paths the arguments pass. Refused anywhere, even inside quotes: %s, and control characters (also newlines). One program, no pipes, redirects, globbing, variables or command substitution: run one program and filter its output yourself. Every word is sent quoted, so the target's shell sees only literals. The gate may add a fixed prefix from its configuration in front (the target sheet says so); never include it yourself.\n", gate.MarkdownChars(policy.ForbiddenChars))
 	pf("- `ssh-trusted`: the command goes to the target's shell as written, as one line of printable characters; the account cannot write, so a write attempt fails on the target.\n")
+	pf("- If the call fails because the target did not accept the gate's password, do not repeat it: the gate does not send that password again until your human has checked it and unlocked again.\n")
 	pf("- Result: `stdout`, `stderr`, `exit_code`, `truncated`. A non-zero exit code is the program's answer, not a gate error.\n")
 
 	pf("\n## ro_http (http targets)\n\n")

@@ -105,7 +105,9 @@ func NormalizePin(s string) string {
 //     host and port of t's base_url (default ports 80 / 443; the path does
 //     not matter) – where every request, and every minted token, is sent;
 //     with tls_server_name its host is that name, the identity the server's
-//     certificate is verified for, instead of base_url's host;
+//     certificate is verified for, or base_url's own host. A URI naming the
+//     address binds the record to that one target; one naming the name is
+//     shared by every target with that name and port;
 //   - github-app: the host of api_base (default api.github.com), where the
 //     App's signed token requests go, is the host the URI names.
 //
@@ -147,13 +149,17 @@ func CheckBinding(t Target, a *Access, b Binding) error {
 			return fmt.Errorf("the record's URI %q: %v", uri, err)
 		}
 		want, err := origin(t.BaseURL)
+		named := want // the same origin under the tls_server_name
 		if err == nil && t.TLSServerName != "" {
-			want, err = withHost(want, t.TLSServerName)
+			named, err = withHost(want, t.TLSServerName)
 		}
 		if err != nil {
 			return fmt.Errorf("base_url: %v", err)
 		}
-		if got != want {
+		if got != want && got != named {
+			if named != want {
+				want = named + " or " + want
+			}
 			return fmt.Errorf("the record's URI %q names %s, the target is %s", uri, got, want)
 		}
 		if a.Auth == AuthGitHubApp {

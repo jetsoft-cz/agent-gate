@@ -94,6 +94,7 @@ host_key    = "ssh-ed25519 AAAA…"
 # via       = "site-a"   # an approved runner (Settings → Runners); default "internal"
 ro = { mode = "ssh-allowlist", user = "claude-ro", credential = "name-ro", allowlist = "linux-read" }
 rw = { user = "claude-rw", credential = "name-rw" }
+# auth = "password" in ro / rw: log in with the password ssh-password:<credential> – only for a device that takes no key
 # approval_passkey = "required"   # approving each write needs your passkey; default: a click while the target is active
 `
 
