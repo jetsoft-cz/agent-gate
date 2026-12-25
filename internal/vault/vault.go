@@ -45,8 +45,12 @@ import (
 type Kind string
 
 const (
-	KindSSH   Kind = "ssh"   // "ssh:<name>"   – OpenSSH private key
-	KindToken Kind = "token" // "token:<name>" – HTTP token or "user:password"
+	KindSSH Kind = "ssh" // "ssh:<name>"   – OpenSSH private key
+	// KindSSHPassword is "ssh-password:<name>" – the password of an ssh
+	// account (auth = "password"). A kind of its own, so that changing a
+	// target's auth never sends a private key as a password.
+	KindSSHPassword Kind = "ssh-password"
+	KindToken       Kind = "token" // "token:<name>" – HTTP token or "user:password"
 	// KindKey is "key:<name>" – PEM private key material from which the gate
 	// mints short-lived tokens (internal/mint): an RSA private key plus its
 	// certificate for an Entra service principal, or a GitHub App's private
@@ -55,7 +59,9 @@ const (
 )
 
 // known reports whether k is a kind the gate uses.
-func (k Kind) known() bool { return k == KindSSH || k == KindToken || k == KindKey }
+func (k Kind) known() bool {
+	return k == KindSSH || k == KindSSHPassword || k == KindToken || k == KindKey
+}
 
 // ValidName reports whether name is a record name the gate uses:
 // "<kind>:<name>" with a known kind and a non-empty name.

@@ -82,15 +82,26 @@ func Start(t testing.TB, clientPub ssh.PublicKey) *Server {
 // keys (like a real sshd with ed25519, ecdsa and rsa keys); HostKey is the first.
 func StartWithHostKeys(t testing.TB, clientPub ssh.PublicKey, hostKeys ...ssh.Signer) *Server {
 	t.Helper()
-	hostSigner := hostKeys[0]
-	cfg := &ssh.ServerConfig{
+	return StartWithConfig(t, &ssh.ServerConfig{
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 			if string(key.Marshal()) == string(clientPub.Marshal()) {
 				return nil, nil
 			}
 			return nil, errors.New("unknown key")
 		},
+	}, hostKeys...)
+}
+
+// StartWithConfig runs a server like StartWithHostKeys with the
+// authentication of cfg; without host keys it makes one.
+func StartWithConfig(t testing.TB, cfg *ssh.ServerConfig, hostKeys ...ssh.Signer) *Server {
+	t.Helper()
+	if len(hostKeys) == 0 {
+		_, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+		k, _ := ssh.NewSignerFromKey(hostPriv)
+		hostKeys = append(hostKeys, k)
 	}
+	hostSigner := hostKeys[0]
 	for _, k := range hostKeys {
 		cfg.AddHostKey(k)
 	}

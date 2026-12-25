@@ -36,10 +36,12 @@ const (
 )
 
 // credentialName is the vault name of an access's credential, with the kind
-// derived as everywhere else: ssh targets use "ssh:", minted accesses "key:",
-// other http accesses "token:".
+// derived as everywhere else: ssh targets use "ssh:" (auth = "password":
+// "ssh-password:"), minted accesses "key:", other http accesses "token:".
 func credentialName(t config.Target, a *config.Access) (vault.Kind, string) {
 	switch {
+	case t.Kind == "ssh" && a.Auth == config.AuthPassword:
+		return vault.KindSSHPassword, a.Credential
 	case t.Kind == "ssh":
 		return vault.KindSSH, a.Credential
 	case a.Minted():

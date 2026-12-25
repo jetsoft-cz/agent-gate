@@ -1,7 +1,7 @@
 # Example agent-gate.toml (schema version 2). No secrets here: credentials are
-# names of records ("ssh:<name>", "token:<name>", "key:<name>") in the gate's
-# own secret store (<state_dir>/secrets.json) or, with a Passbolt section,
-# resources of the gate's Passbolt folder.
+# names of records ("ssh:<name>", "ssh-password:<name>", "token:<name>",
+# "key:<name>") in the gate's own secret store (<state_dir>/secrets.json) or,
+# with a Passbolt section, resources of the gate's Passbolt folder.
 #
 # Since 0006 a file like this holds two things (docs/deploy.md §3, §4):
 #
@@ -140,6 +140,16 @@ host        = "192.168.2.10"
 host_key    = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampl3"
 ro = { mode = "ssh-trusted", user = "claude-ro", credential = "mikrotik-ro", why = "user group has policy=ssh,read only – the router refuses writes" }
 rw = { user = "claude-rw", credential = "mikrotik-rw" }
+
+# A device that takes no ssh key (e.g. Synology DSM): auth = "password" uses the record ssh-password:<credential>.
+# Prefer a key: a password cannot be limited with from=, and an admin's password opens the device's web too.
+# [targets.nas]
+# kind        = "ssh"
+# description = "Synology NAS"
+# host        = "192.168.1.30"
+# host_key    = "ssh-ed25519 AAAA…"
+# ro = { mode = "ssh-allowlist", user = "claude-ro", credential = "nas-ro", auth = "password", allowlist = "openwrt-read" }
+# rw = { user = "claude-rw", credential = "nas-rw", auth = "password" }
 
 [targets.cameras]
 kind             = "http"

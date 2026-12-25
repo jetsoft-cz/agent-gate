@@ -212,13 +212,8 @@ func errNoStoreForSecrets() *Error {
 
 // recordName is the store record an access of t uses.
 func recordName(t config.Target, a *config.Access) string {
-	switch {
-	case t.Kind == "ssh":
-		return string(vault.KindSSH) + ":" + a.Credential
-	case a.Minted():
-		return string(vault.KindKey) + ":" + a.Credential
-	}
-	return string(vault.KindToken) + ":" + a.Credential
+	kind, name := credentialName(t, a)
+	return string(kind) + ":" + name
 }
 
 // secretUses lists what refers to the record name in cfg.
@@ -475,7 +470,7 @@ func (g *Gate) prepareSecret(p access.Principal, form SecretForm) (*SecretChange
 		e.Description = desc
 		kind, short, _ := strings.Cut(e.Name, ":")
 		if !vault.ValidName(e.Name) {
-			return nil, errf(CodeBadRequest, "the name must be ssh:<name>, token:<name> or key:<name>")
+			return nil, errf(CodeBadRequest, "the name must be ssh:<name>, ssh-password:<name>, token:<name> or key:<name>")
 		}
 		switch form.Op {
 		case SecretPut:
@@ -570,14 +565,20 @@ func description(form SecretForm) (string, error) {
 // if any. Errors never contain the secret.
 func checkTyped(kind vault.Kind, short string, secret []byte) (value []byte, public string, err error) {
 	s := bytes.TrimSpace(secret)
+	if kind == vault.KindSSHPassword {
+		s = bytes.TrimRight(secret, "\r\n") // blanks may be part of a password
+	}
 	if len(s) == 0 {
 		return nil, "", errf(CodeBadRequest, "the secret is empty")
 	}
 	if len(s) > local.MaxSecretSize {
 		return nil, "", errf(CodeBadRequest, "the secret is longer than %d bytes", local.MaxSecretSize)
 	}
+	if kind == vault.KindSSHPassword && len(s) < minSecretMatch {
+		return nil, "", errf(CodeBadRequest, "an ssh password must have at least %d characters: a shorter one cannot be recognised in requests", minSecretMatch)
+	}
 	value = bytes.Clone(s)
-	if kind == vault.KindToken && bytes.ContainsAny(value, "\r\n") {
+	if (kind == vault.KindToken || kind == vault.KindSSHPassword) && bytes.ContainsAny(value, "\r\n") {
 		vault.Wipe(value)
 		return nil, "", errf(CodeBadRequest, "a token or password is one line")
 	}

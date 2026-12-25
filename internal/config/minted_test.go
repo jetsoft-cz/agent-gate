@@ -134,7 +134,7 @@ func TestMintedInvalid(t *testing.T) {
 		{"minted fields on a static auth", `ro = { mode = "ssh-trusted"`, "[targets.cam]\nkind = \"http\"\nbase_url = \"https://cam.example.net\"\nro = { mode = \"http-get\", auth = \"bearer\", credential = \"cam\", app_id = \"1\", tenant_id = \"x\" }\n\n[targets.box2]\nkind = \"ssh\"\nhost = \"192.0.2.2\"\nhost_key = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampl3\"\nro = { mode = \"ssh-trusted\"",
 			[]string{`targets.cam.ro: tenant_id / app_id are only for auth = "entra-client-credentials" or "github-app"`}},
 		{"minted fields on an ssh target", `user = "reader", credential = "box" }`, `user = "reader", credential = "box", auth = "github-app", app_id = "1", permissions = { contents = "read" } }`,
-			[]string{"targets.box.ro: auth / extra_routes / deny_routes are for http targets", "targets.box.ro: app_id / permissions are minted-credential settings of http targets"}},
+			[]string{`targets.box.ro.auth must be "password" or absent (a private key) for ssh targets, got "github-app"`, "targets.box.ro: app_id / permissions are minted-credential settings of http targets"}},
 		{"unknown auth", `auth = "github-app", credential = "github-app-key", app_id = "123456", installation_id = "7890", permissions = { contents = "write"`,
 			`auth = "github-pat", credential = "github-app-key", app_id = "123456", installation_id = "7890", permissions = { contents = "write"`, []string{"rw.auth must be bearer, basic, digest, header:<Name>, entra-client-credentials or github-app"}},
 		{"rw with why", `rw = { auth = "entra-client-credentials"`, `rw = { why = "x", auth = "entra-client-credentials"`, []string{"rw takes no mode, extra_routes, deny_routes or why"}},
@@ -204,5 +204,33 @@ func TestExampleCloudTargets(t *testing.T) {
 		if tg, ok := c.Targets[name]; !ok || !tg.RO.Minted() {
 			t.Errorf("target %s missing or not minted", name)
 		}
+	}
+}
+
+// auth = "password" is for ssh targets only, and the only auth they take.
+func TestSSHPasswordAuth(t *testing.T) {
+	const ro = `user = "reader", credential = "box" }`
+	c, err := loadText(t, strings.Replace(mintedBase, ro, `user = "reader", credential = "box", auth = "password" }`, 1))
+	if err != nil || c.Targets["box"].RO.Auth != AuthPassword {
+		t.Fatalf("%v", err)
+	}
+	for to, want := range map[string]string{
+		`user = "reader", credential = "box", auth = "basic" }`:                                "targets.box.ro.auth must be",
+		`user = "reader", credential = "box", auth = "Password" }`:                             "targets.box.ro.auth must be",
+		`user = "reader", auth = "password" }`:                                                 "targets.box.ro.credential",
+		`user = "", credential = "box", auth = "password" }`:                                   "targets.box.ro.user",
+		`user = "reader", credential = "box", auth = "password", extra_routes = ["POST /x"] }`: "extra_routes / deny_routes are for http targets",
+	} {
+		if _, err := loadText(t, strings.Replace(mintedBase, ro, to, 1)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", to, err)
+		}
+	}
+	noKey := strings.Replace(mintedBase, "host = \"192.0.2.1\"\nhost_key = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampl3\"", `host = "192.0.2.1"`, 1)
+	if _, err := loadText(t, strings.Replace(noKey, ro, `user = "reader", credential = "box", auth = "password" }`, 1)); err == nil || !strings.Contains(err.Error(), "host_key") {
+		t.Errorf("no host_key: %v", err)
+	}
+	web := mintedBase + "\n[targets.cam]\nkind = \"http\"\nbase_url = \"https://cam.example.net\"\nro = { mode = \"http-get\", auth = \"password\", credential = \"cam\" }\n"
+	if _, err := loadText(t, web); err == nil || !strings.Contains(err.Error(), "targets.cam.ro.auth must be bearer") {
+		t.Errorf("http: %v", err)
 	}
 }
