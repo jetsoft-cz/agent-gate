@@ -71,6 +71,17 @@ The gate masks the secret â€“ and for `basic` / `digest` also `user:password` â€
 |---|---|
 | Username | `basic` / `digest`: the account. ssh: must equal the access's `user` |
 | URI | where the credential may be sent: `ssh://host[:port]`, or scheme, host and port of the http `base_url` (a target with `tls_server_name` uses that name); a GitHub App's `api_base` host |
+| `agent-gate:address <host>:<port>` | optional, http: a line of the description; must be the host and port of `base_url` (see below) |
+
+**The address line.** With `tls_server_name` the URI names only that name and the port, so targets that share both (say
+`https://192.168.1.20:8123` and `https://192.168.1.21:8123`, both `ha.example.net`) have the same binding and the token
+of one is accepted for the other. A line `agent-gate:address 192.168.1.20:8123` in the description ties the record to
+the address the gate connects to. It is compared with the host and port of `base_url` (write the port even when it is
+the default; IPv6 as `[::1]:8443`; the host literally, a name and its IP address differ), beside the URI check, which
+stays as it is. It applies to any http target, with or without `tls_server_name`. A line that differs or cannot be read
+refuses the use (`credential_binding`); with more lines, each must match. Without the line nothing changes. The form of
+the gate's own store does not accept `agent-gate:` lines and has no field for this one, so it can be set on records in
+Passbolt only.
 
 Nothing else of the record is checked. Since 1.2.2 a trusted read (`ssh-trusted`, `http-trusted`), `http-get` with
 `extra_routes`, any `ro.prefix` and a target's `tls_fingerprint` need no mark in the record: they are part of the sealed

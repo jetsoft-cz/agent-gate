@@ -118,21 +118,31 @@ const ReadOnlyMarker = "agent-gate:read-only"
 // tls_fingerprint, in the sealed policy, is what verifies the certificate.
 const PinMarker = "agent-gate:tls-fingerprint"
 
+// AddressMarker starts the line in a resource's description that binds an
+// http credential to the address the connection goes to ("agent-gate:address
+// <host>:<port>"), beside the URI (config.CheckBinding).
+const AddressMarker = "agent-gate:address"
+
 // Meta is what a credential's record says about its use: where it may be
 // sent (URI) and as which account (Username), which the gate checks
 // (config.CheckBinding), and the labels of its description – read-only
 // (ReadOnlyMarker) and a noted certificate (PinMarker lines) – which it only
-// shows. None of it is secret.
+// shows; and the agent-gate:address lines (AddressMarker), which it checks.
+// None of it is secret.
 type Meta struct {
 	URI      string
 	Username string
 	ReadOnly bool
 	Pins     []string // normalised SHA-256 fingerprints (config.NormalizePin)
+	// Addresses are the values of the AddressMarker lines, as written
+	Addresses []string
 }
 
 var (
 	reReadOnly = regexp.MustCompile(`(?im)^[ \t]*agent-gate:[ \t]*read-only[ \t]*\r?$`)
 	rePin      = regexp.MustCompile(`(?im)^[ \t]*agent-gate:[ \t]*tls-fingerprint[ \t]*[=:]?[ \t]*([0-9a-f:]{64,95})[ \t]*\r?$`)
+	// any value is taken, so that a mistyped one refuses and is not skipped
+	reAddress = regexp.MustCompile(`(?im)^[ \t]*agent-gate:[ \t]*address\b[ \t]*[=:]?[ \t]*(.*?)[ \t]*\r?$`)
 )
 
 // MetaOf derives the Meta of a resource.
@@ -141,12 +151,15 @@ func MetaOf(r Resource) Meta {
 	for _, s := range rePin.FindAllStringSubmatch(r.Description, -1) {
 		m.Pins = append(m.Pins, config.NormalizePin(s[1]))
 	}
+	for _, s := range reAddress.FindAllStringSubmatch(r.Description, -1) {
+		m.Addresses = append(m.Addresses, s[1])
+	}
 	return m
 }
 
 // Binding is m in the form config.CheckBinding takes.
 func (m Meta) Binding() config.Binding {
-	return config.Binding{URI: m.URI, Username: m.Username}
+	return config.Binding{URI: m.URI, Username: m.Username, Addresses: m.Addresses}
 }
 
 // Stages of an activation, reported to a Progress.

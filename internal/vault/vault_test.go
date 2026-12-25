@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -433,5 +434,21 @@ func TestMetaOf(t *testing.T) {
 	}
 	if m := MetaOf(Resource{URI: " ssh://h ", Username: " u "}); m.URI != "ssh://h" || m.Username != "u" {
 		t.Errorf("%+v", m)
+	}
+}
+
+// Every agent-gate:address line reaches the binding, a mistyped one too.
+func TestMetaOfAddress(t *testing.T) {
+	for desc, want := range map[string][]string{
+		"": nil,
+		"note\r\n  Agent-Gate: address 192.168.1.20:8123 \r\n": {"192.168.1.20:8123"},
+		"agent-gate:address=h:1\nagent-gate:address: i:2":      {"h:1", "i:2"},
+		"agent-gate:address":                        {""},
+		"agent-gate:address 192.168.1.20 port 8123": {"192.168.1.20 port 8123"},
+		"not agent-gate:address h:1":                nil,
+	} {
+		if got := MetaOf(Resource{Description: desc}).Binding().Addresses; !slices.Equal(got, want) {
+			t.Errorf("%q: %q, want %q", desc, got, want)
+		}
 	}
 }
