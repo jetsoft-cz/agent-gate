@@ -431,7 +431,7 @@ operator's free text of a target (description, agent notes) is not shown to agen
 in the UI, the decisions are:
 
 - **Credential binding applies to every target** (`config.CheckBinding`): the record's URI must name the target's
-  address (http: scheme, host, port of `base_url`, or the `tls_server_name` host; ssh: `ssh://host[:port]`), an ssh
+  address (http: scheme, host, port of `base_url`, and with `tls_server_name` also that name; ssh: `ssh://host[:port]`), an ssh
   record's username must be the access's user. That much stays: a credential goes only to the address and account it
   was stored for.
 - **`tls_fingerprint` is allowed.** Before, it was refused for UI targets, since it disables the CA check for whatever

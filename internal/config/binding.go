@@ -89,9 +89,6 @@ func checkKeyCase(md toml.MetaData) error {
 type Binding struct {
 	URI      string // where the credential may be sent
 	Username string // as which account (ssh)
-	// Addresses are the host:port values of the agent-gate:address lines
-	// (http), as written; every one of them must be base_url's.
-	Addresses []string
 }
 
 // NormalizePin is a SHA-256 fingerprint in lower-case hex without colons.
@@ -108,9 +105,9 @@ func NormalizePin(s string) string {
 //     host and port of t's base_url (default ports 80 / 443; the path does
 //     not matter) – where every request, and every minted token, is sent;
 //     with tls_server_name its host is that name, the identity the server's
-//     certificate is verified for, instead of base_url's host. A record may
-//     also name where the connection goes (Addresses): each must be base_url's
-//     own host and port, so that targets sharing a tls_server_name differ;
+//     certificate is verified for, or base_url's own host. A URI naming the
+//     address binds the record to that one target; one naming the name is
+//     shared by every target with that name and port;
 //   - github-app: the host of api_base (default api.github.com), where the
 //     App's signed token requests go, is the host the URI names.
 //
@@ -152,18 +149,17 @@ func CheckBinding(t Target, a *Access, b Binding) error {
 			return fmt.Errorf("the record's URI %q: %v", uri, err)
 		}
 		want, err := origin(t.BaseURL)
-		if err == nil {
-			if err := checkAddresses(b.Addresses, want); err != nil {
-				return err
-			}
-		}
+		named := want // the same origin under the tls_server_name
 		if err == nil && t.TLSServerName != "" {
-			want, err = withHost(want, t.TLSServerName)
+			named, err = withHost(want, t.TLSServerName)
 		}
 		if err != nil {
 			return fmt.Errorf("base_url: %v", err)
 		}
-		if got != want {
+		if got != want && got != named {
+			if named != want {
+				want = named + " or " + want
+			}
 			return fmt.Errorf("the record's URI %q names %s, the target is %s", uri, got, want)
 		}
 		if a.Auth == AuthGitHubApp {
@@ -179,29 +175,6 @@ func CheckBinding(t Target, a *Access, b Binding) error {
 		}
 	default:
 		return fmt.Errorf("unknown kind %q", t.Kind)
-	}
-	return nil
-}
-
-// checkAddresses compares the record's agent-gate:address values with the host
-// and port of base, the origin of base_url.
-func checkAddresses(addrs []string, base string) error {
-	if len(addrs) == 0 {
-		return nil
-	}
-	u, err := url.Parse(base)
-	if err != nil {
-		return fmt.Errorf("base_url: %v", err)
-	}
-	for _, a := range addrs {
-		host, p, err := net.SplitHostPort(a)
-		port := portOr(p, 0)
-		if err != nil || host == "" || port == 0 {
-			return fmt.Errorf("the record's agent-gate:address %q is not host:port (the target is %s)", a, u.Host)
-		}
-		if !strings.EqualFold(host, u.Hostname()) || strconv.Itoa(port) != u.Port() {
-			return fmt.Errorf("the record's agent-gate:address %q is not the target's address %s", a, u.Host)
-		}
 	}
 	return nil
 }

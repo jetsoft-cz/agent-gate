@@ -94,7 +94,11 @@ func TestCheckBindingTLSAndRoutes(t *testing.T) {
 		wantErrSub string
 	}{
 		{"tls name: uri names the verified name", byIP, get, "https://router.example.net:8443", ""},
-		{"tls name: the IP is not the identity", byIP, get, "https://192.168.1.1:8443", "names"},
+		{"tls name: uri names the address of base_url", byIP, get, "https://192.168.1.1:8443", ""},
+		{"tls name: address of another target of the name", byIP, get, "https://192.168.1.2:8443", "the target is https://router.example.net:8443 or https://192.168.1.1:8443"},
+		{"tls name: another name", byIP, get, "https://other.example.net:8443", "names"},
+		{"tls name: address, other port", byIP, get, "https://192.168.1.1", "names"},
+		{"tls name: address, other scheme", byIP, get, "http://192.168.1.1:8443", "names"},
 		{"tls name: port of base_url", byIP, get, "https://router.example.net", "names"},
 		{"extra routes, record without marker lines", Target{Kind: "http", BaseURL: "https://x.test"}, routes, "https://x.test", ""},
 		{"extra routes, other host", Target{Kind: "http", BaseURL: "https://x.test"}, routes, "https://y.test", "names"},
@@ -146,46 +150,5 @@ func TestCheckBindingPolicyNotRepeated(t *testing.T) {
 	app.APIBase = "https://ghe.example.net/api/v3"
 	if err := CheckBinding(gh, app, Binding{URI: "https://api.github.com"}); err == nil {
 		t.Error("github app: token requests to another host allowed")
-	}
-}
-
-// An agent-gate:address line tells apart targets that share a tls_server_name
-// (and so the URI): it must be base_url's host and port.
-func TestCheckBindingAddress(t *testing.T) {
-	named := Target{Kind: "http", BaseURL: "https://192.168.1.20:8123/api", TLSServerName: "ha.example.net"}
-	other := named
-	other.BaseURL = "https://192.168.1.21:8123"
-	plain := Target{Kind: "http", BaseURL: "https://x.test"}
-	v6 := Target{Kind: "http", BaseURL: "https://[fd00::1]:8443", TLSServerName: "ha.example.net"}
-	get := &Access{Mode: ModeHTTPGet, Credential: "t", Auth: AuthBearer}
-	const uri = "https://ha.example.net:8123"
-	for _, c := range []struct {
-		what       string
-		t          Target
-		uri        string
-		addrs      []string
-		wantErrSub string
-	}{
-		{"same address", named, uri, []string{"192.168.1.20:8123"}, ""},
-		{"other target of the same name", other, uri, []string{"192.168.1.20:8123"}, `"192.168.1.20:8123" is not the target's address 192.168.1.21:8123`},
-		{"other port", named, uri, []string{"192.168.1.20:443"}, "is not the target's address"},
-		{"no line", other, uri, nil, ""},
-		{"one of two lines differs", named, uri, []string{"192.168.1.20:8123", "192.168.1.21:8123"}, `"192.168.1.21:8123"`},
-		{"no port", named, uri, []string{"192.168.1.20"}, "is not host:port"},
-		{"a url", named, uri, []string{"https://192.168.1.20:8123"}, "is not host:port"},
-		{"empty", named, uri, []string{""}, "is not host:port"},
-		{"port out of range", named, uri, []string{"192.168.1.20:70000"}, "is not host:port"},
-		{"uri still checked", named, "https://192.168.1.20:8123", []string{"192.168.1.20:8123"}, "names"},
-		{"ipv6", v6, "https://ha.example.net:8443", []string{"[FD00::1]:8443"}, ""},
-		{"no tls_server_name, default port", plain, "https://x.test", []string{"X.test:443"}, ""},
-		{"no tls_server_name, other address", plain, "https://x.test", []string{"192.168.1.20:443"}, "is not the target's address x.test:443"},
-	} {
-		err := CheckBinding(c.t, get, Binding{URI: c.uri, Addresses: c.addrs})
-		switch {
-		case c.wantErrSub == "" && err != nil:
-			t.Errorf("%s: %v", c.what, err)
-		case c.wantErrSub != "" && (err == nil || !strings.Contains(err.Error(), c.wantErrSub)):
-			t.Errorf("%s: want %q, got %v", c.what, c.wantErrSub, err)
-		}
 	}
 }
