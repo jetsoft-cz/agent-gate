@@ -454,10 +454,18 @@ func (g *Gate) MayApprove(p access.Principal, r *approval.Request) error {
 			if errors.Is(err, ErrReadOnly) {
 				return ReadOnlyError() // unlocked, but read-only (0007 §3.1)
 			}
+			var k *keyProblem
+			if errors.As(err, &k) {
+				return errf(k.code, "target %q cannot be written to: %s", t, k.text)
+			}
 			if errors.As(err, &ge) && ge.Code == CodeLocked {
 				return errf(CodeLocked, "your access to target %q is not active – activate it first, then approve", t)
 			}
 			return err
+		}
+		// a write key the approval would load: said before the gesture
+		if k := g.keyCheck(p).writing(t, l.target); k != nil {
+			return errf(k.code, "target %q cannot be written to: %s", t, k.text)
 		}
 		leases = append(leases, l)
 	}

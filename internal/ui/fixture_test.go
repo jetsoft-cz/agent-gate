@@ -46,6 +46,7 @@ type fixtureState struct {
 	ReadOnly       bool // the activation is read-only (0007): no write can be approved
 	ApprovalOTP    bool // approving the passkey request also takes a Passbolt OTP (0007)
 	Empty          bool // no requests, no events, no targets
+	NoKey          bool // api did not open for want of a usable key, box only for reading
 	NoPending      bool // none of the fixture requests is pending (requests added later are shown)
 	// Vault: the gate's own secret store ("" = a granted passkey and Passbolt
 	// behind it: UNLOCK, then the OTP): granted (passkey only) | waiting |
@@ -335,6 +336,13 @@ func (f *fakeGate) Status(p access.Principal) (*gate.Status, error) {
 			s.Level = gate.LevelRO.String()
 		}
 	}
+	defer func() {
+		if st.NoKey && len(s.Targets) > 0 {
+			s.Targets[0].Active, s.Targets[0].Until, s.Targets[0].NoKey = false, nil, true
+			s.Targets[0].KeyProblem = `its key "token:api" is not in the gate's own store, and you unlocked without Passbolt`
+			s.Targets[1].WriteProblem = `its key "ssh:box-rw" does not match the target: the record's username "admin" is not the access's user "root"`
+		}
+	}()
 	short := f.now.Add(25 * time.Minute)
 	s.Targets = []gate.TargetInfo{
 		{Name: "api", Kind: "http", Description: "Home Assistant REST API", ROMode: "http-get", RW: true, RWScope: gate.RWUnrestricted, Active: !st.Locked, Until: &until},

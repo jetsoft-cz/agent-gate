@@ -82,3 +82,34 @@ func TestActivationFormLevel(t *testing.T) {
 		}
 	}
 }
+
+// A target without a usable key is shown as not opened, with the reason and
+// without an Unlock button; one with only its write key unusable stays open
+// and says so. The live page notices the change.
+func TestTargetNotOpenedUI(t *testing.T) {
+	f := newFixtureUI()
+	member := f.client(t, &fixMember)
+	f.gate.set(fixtureState{Forward: "up"})
+	before, _ := f.gate.Status(fixMember)
+	_, page := member.get(t, path("/"))
+	if strings.Contains(page, "ot opened") {
+		t.Error("not opened with every key usable")
+	}
+	f.gate.set(fixtureState{Forward: "up", NoKey: true})
+	after, _ := f.gate.Status(fixMember)
+	if accessFingerprint(before) == accessFingerprint(after) {
+		t.Error("the live page would not notice")
+	}
+	_, page = member.get(t, path("/"))
+	for _, want := range []string{"not opened</span>", "Not opened: its key &#34;token:api&#34;", "Writes will not work: its key &#34;ssh:box-rw&#34;", "Targets (1 of 4 open)", `targets-open" open`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("dashboard lacks %q", want)
+		}
+	}
+	if strings.Contains(page, `Unlock<span class="vh"> api`) || strings.Contains(page, `Lock<span class="vh"> api`) {
+		t.Error("a target without a key can be switched")
+	}
+	if got := f.ui.notOpened(fixMember); got != "; 1 of 4 targets not opened: no usable key, see Targets" {
+		t.Errorf("flash %q", got)
+	}
+}

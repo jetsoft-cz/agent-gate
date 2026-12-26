@@ -710,6 +710,25 @@ func (v *Vault) Get(oid, target string, targetTTL time.Duration, kind Kind, name
 func (v *Vault) GetWithMeta(oid, target string, targetTTL time.Duration, kind Kind, name string) ([]byte, Meta, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	s, meta, err := v.lookupLocked(oid, target, targetTTL, kind, name)
+	if err != nil {
+		return nil, Meta{}, err
+	}
+	return append([]byte(nil), s...), meta, nil
+}
+
+// Check is GetWithMeta without the secret: whether it would be served, its
+// record's metadata and its length in bytes.
+func (v *Vault) Check(oid, target string, targetTTL time.Duration, kind Kind, name string) (Meta, int, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	s, meta, err := v.lookupLocked(oid, target, targetTTL, kind, name)
+	return meta, len(s), err
+}
+
+// lookupLocked returns the vault's own copy of the secret: it must not leave
+// the lock.
+func (v *Vault) lookupLocked(oid, target string, targetTTL time.Duration, kind Kind, name string) ([]byte, Meta, error) {
 	if _, live := v.liveLocked(oid, targetTTL); !live {
 		return nil, Meta{}, ErrLocked
 	}
@@ -726,7 +745,7 @@ func (v *Vault) GetWithMeta(oid, target string, targetTTL time.Duration, kind Ki
 	if !a.has[key] || !loaded {
 		return nil, Meta{}, fmt.Errorf("%w: resource %q missing in the gate's secret store", ErrNotFound, key)
 	}
-	return append([]byte(nil), s...), v.meta[key], nil
+	return s, v.meta[key], nil
 }
 
 // Values returns copies of all currently loaded secret values, for masking

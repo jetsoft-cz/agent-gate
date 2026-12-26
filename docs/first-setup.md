@@ -340,7 +340,7 @@ happen. Leaving people: also remove their Entra roles ([deploy.md §8](deploy.md
 | *this needs a passkey of yours that holds the secret store* | confirming with a passkey that is only registered | use the passkey that unlocks, or have yours granted |
 | *Passbolt is unavailable* at UNLOCK | the Passbolt server cannot be reached | tick *unlock without Passbolt*: the keys kept in the gate are loaded, those in Passbolt are not |
 | *Unlocking is possible only without Passbolt* | a Passbolt connection is saved but its account key is not in the store | *Settings → Secrets → Passbolt → Enter the account key*, or remove the connection |
-| a target's calls fail with `target_error` | its record is missing, or its URI / username does not match the target | fix the record (step 6), then unlock again; the audit log has a `credential_binding` record saying why |
+| a target is *not opened* after UNLOCK, its calls fail with `target_error` | its record is missing or was not loaded, or its URI / username does not match the target – the dashboard says which | fix the record (step 6), then unlock again (with Passbolt, if the key is kept there) |
 
 **Where the audit log is.** Every step above is recorded, as JSON lines, in the audit directory: `AGENT_GATE_AUDIT_DIR` – `/data/audit`
 in the image, `/home/agent-gate/audit` on App Service with App Service storage (deploy.md §4.1), `<data>\audit` (Windows,

@@ -771,6 +771,9 @@ func (s *Server) runActivation(ctx context.Context, ss *session, opening gate.Op
 	if storeOnly {
 		loaded += ", without Passbolt"
 	}
+	if err == nil {
+		loaded += s.notOpened(p)
+	}
 	switch {
 	case err != nil:
 		s.setFlash(ss, toneDanger, activationMessage(err))
@@ -779,6 +782,25 @@ func (s *Server) runActivation(ctx context.Context, ss *session, opening gate.Op
 	default:
 		s.setFlash(ss, toneSuccess, "activated ("+loaded+")")
 	}
+}
+
+// notOpened says after an unlock how many targets have no usable key ("" if
+// none); the target list says why.
+func (s *Server) notOpened(p access.Principal) string {
+	st, err := s.gate.Status(p)
+	if err != nil {
+		return ""
+	}
+	n := 0
+	for _, t := range st.Targets {
+		if t.NoKey {
+			n++
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	return "; " + strconv.Itoa(n) + " of " + strconv.Itoa(len(st.Targets)) + " targets not opened: no usable key, see Targets"
 }
 
 // actProgress is how far an activation in flight is: the vault's stage

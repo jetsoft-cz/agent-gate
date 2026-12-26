@@ -156,12 +156,13 @@ func (d pageData) TargetsOpen() int {
 	return n
 }
 
-// TargetsClosed reports whether the person closed any target within a live
-// activation (the target list is then shown open).
+// TargetsClosed reports whether any target is not open within a live
+// activation – closed by the person, or without a usable key – or not usable
+// for writes (the target list is then shown open).
 func (d pageData) TargetsClosed() bool {
 	if d.Status != nil {
 		for _, t := range d.Status.Targets {
-			if t.Closed {
+			if t.Closed || t.NoKey || t.WriteProblem != "" {
 				return true
 			}
 		}
@@ -522,10 +523,10 @@ const accessCard = `{{define "lockall"}}{{if .Admin}}<form class="access-lock lo
 {{- else if .Vault.NoStore}}<p class="help">{{icon "info"}}This gate is unlocked with a passkey, and its secret store does not exist yet: an administrator creates it first. Then enrol one of your passkeys on <a href="{{path "/passkeys"}}">My passkeys</a>.</p>
 {{- else}}<p class="help">{{icon "info"}}This gate is unlocked with a passkey. Enrol one of your passkeys for unlocking on <a href="{{path "/passkeys"}}">My passkeys</a>; an administrator then grants it the secret store.</p>{{end}}{{end}}
 {{- define "targets"}}{{if .Status.Targets}}<div class="table-wrap"><table><thead><tr><th scope="col">Target</th><th scope="col">Kind</th><th scope="col">Read mode</th><th scope="col">Write</th><th scope="col">Access</th></tr></thead><tbody>
-{{range .Status.Targets}}<tr{{if .Closed}} class="t-closed"{{end}}><th scope="row"><span class="tname">{{.Name}}</span>{{if .Description}}<span class="desc">{{.Description}}</span>{{end}}</th>
+{{range .Status.Targets}}<tr{{if or .Closed .NoKey}} class="t-closed"{{end}}><th scope="row"><span class="tname">{{.Name}}</span>{{if .Description}}<span class="desc">{{.Description}}</span>{{end}}{{if .KeyProblem}}<span class="desc t-problem">Not opened: {{.KeyProblem}}.</span>{{else if .WriteProblem}}<span class="desc t-problem">Writes will not work: {{.WriteProblem}}.</span>{{end}}</th>
 <td>{{template "badge" (badge "kind" .Kind)}}</td><td>{{template "badge" (badge "mode" .ROMode)}}</td>
 <td>{{if .RW}}{{if eq .RWScope "filtered"}}{{template "badge" (badge "right" "rw-filtered")}}<span class="desc">{{range $i, $f := .RWFilters}}{{if $i}}, {{end}}{{$f.Name}}{{end}}</span>{{else}}{{template "badge" (badge "right" "rw")}}{{end}}{{else}}{{template "badge" (badge "right" "ro")}}{{end}}</td>
-<td><div class="t-access">{{if .Active}}<span class="badge badge-success">{{icon "unlock"}}until {{lthm .Until}}</span>{{else if .Closed}}{{template "badge" (badge "access" "closed")}}{{else}}{{template "badge" (badge "access" "locked")}}{{end}}
+<td><div class="t-access">{{if .Active}}<span class="badge badge-success">{{icon "unlock"}}until {{lthm .Until}}</span>{{else if .NoKey}}{{template "badge" (badge "access" "no-key")}}{{else if .Closed}}{{template "badge" (badge "access" "closed")}}{{else}}{{template "badge" (badge "access" "locked")}}{{end}}
 {{- if .Active}}<form class="t-toggle" method="post" action="{{path "/target-access"}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="target" value="{{.Name}}"><input type="hidden" name="open" value="0"><button class="btn-danger-outline btn-tiny" title="Lock this target: the agent cannot use it until you unlock it again; your keys stay loaded">{{icon "lock"}}Lock<span class="vh"> {{.Name}}</span></button></form>
 {{- else if .Closed}}<form class="t-toggle" method="post" action="{{path "/target-access"}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="target" value="{{.Name}}"><input type="hidden" name="open" value="1"><button class="btn-info btn-tiny" title="Unlock this target for the agent (until your activation ends)">{{icon "unlock"}}Unlock<span class="vh"> {{.Name}}</span></button></form>{{end}}</div></td></tr>{{end}}
 </tbody></table></div>

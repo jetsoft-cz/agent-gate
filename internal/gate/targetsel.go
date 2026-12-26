@@ -110,14 +110,20 @@ func (g *Gate) closedFor(p access.Principal, target string) bool {
 
 // SetTargetOpen opens or closes one of p's targets within p's live
 // activation. Closing takes effect at once for new calls; opening needs the
-// activation to be live (it never extends it).
+// activation to be live (it never extends it) and a usable key (keycheck.go).
 func (g *Gate) SetTargetOpen(ctx context.Context, p access.Principal, target string, open bool) error {
-	if _, err := g.authorize(p, target, access.RO); err != nil {
+	t, err := g.authorize(p, target, access.RO)
+	if err != nil {
 		g.denied(ctx, p, "target_open", target, "", denialCode(err))
 		return err
 	}
 	if ok, _, _ := g.vault.Status(p.OID); !ok {
 		return errf(CodeLocked, "your access is not active – unlock it first")
+	}
+	if open {
+		if k := g.keyCheck(p).reading(target, t); k != nil {
+			return &Error{Code: k.code, err: k, Msg: "target " + target + " cannot be opened: " + k.text}
+		}
 	}
 	was := g.sel.open(p.OID, target)
 	g.sel.set(p.OID, target, open)

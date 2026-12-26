@@ -450,6 +450,7 @@ func accessFingerprint(st *gate.Status) string {
 		if t.Closed {
 			b.WriteString("closed")
 		}
+		b.WriteString(t.KeyProblem + "|" + t.WriteProblem)
 		f(t.Active, t.Until)
 	}
 	return b.String()
