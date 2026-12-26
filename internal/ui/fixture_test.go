@@ -81,14 +81,14 @@ var errPreviewVault = &gate.Error{Code: gate.CodeForbidden, Msg: "preview: no pa
 // BeginVaultUnlock hands out a ceremony nothing checks; ActivateWithPasskey
 // takes it with any response: the OTP "000000" is rejected, any other one
 // unlocks.
-func (f *fakeGate) BeginVaultUnlock(_ context.Context, p access.Principal, _ gate.Level) ([]byte, []byte, error) {
+func (f *fakeGate) BeginVaultUnlock(_ context.Context, p access.Principal, _ gate.Level, _ bool) ([]byte, []byte, error) {
 	if !f.VaultAccess(p).CanUnlock {
 		return nil, nil, errPreviewVault
 	}
 	return []byte(`{"publicKey":{}}`), []byte("preview"), nil
 }
-func (f *fakeGate) ActivateWithPasskey(_ context.Context, _ access.Principal, _ *gate.VaultProof, otp string, _ time.Duration, _ gate.Opening, _ gate.Level) (int, error) {
-	if otp == "000000" {
+func (f *fakeGate) ActivateWithPasskey(_ context.Context, _ access.Principal, _ *gate.VaultProof, otp string, _ time.Duration, _ gate.Opening, _ gate.Level, storeOnly bool) (int, error) {
+	if !storeOnly && otp == "000000" {
 		return 0, &gate.Error{Code: gate.CodeOTPRejected, Msg: "rejected"}
 	}
 	return 3, nil

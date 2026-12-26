@@ -25,7 +25,7 @@ store, and audited – name, binding and public fingerprints, never the secret.
 - **Remove** is refused while a target (or the Passbolt connection) uses the record; the list says which.
 - **Passbolt account key** – the armored OpenPGP private key of the gate's Passbolt account and its passphrase; the
   gate checks that the passphrase opens the key and seals both as the record `passbolt:account`. Without it a gate
-  with a Passbolt connection cannot be unlocked. Records from the Passbolt folder are listed read-only.
+  with a Passbolt connection can be unlocked only without Passbolt. Records from the Passbolt folder are listed read-only.
 
 A record is used from the next unlock; open activations keep what they loaded. An unlock opens only the records its person
 needs at the chosen level (the ro records of their targets; at read + write the rw records too, except the write key of a target
@@ -119,6 +119,11 @@ audit show them). In Passbolt they are lines of the description, `agent-gate:rea
 A name may be in only one source. If the same `<kind>:<name>` is in the store and in the Passbolt folder, the unlock
 is refused for everybody and names the record. Unlocking with Passbolt takes the passkey and then a one-time
 password of the Passbolt account.
+
+**When Passbolt is down**, tick *unlock without Passbolt* before UNLOCK: the passkey alone then loads the records of the gate's own
+store, no one-time password is asked and Passbolt is not contacted. Targets whose credential is in Passbolt stay unavailable
+("not loaded") until an unlock with Passbolt. So keep the credentials of the Passbolt server itself (its SSH key) in the gate's
+store, not in Passbolt. A name that is in both sources is not noticed by such an unlock: the store's record is used.
 
 ## Not supported
 

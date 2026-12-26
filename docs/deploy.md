@@ -522,8 +522,8 @@ With it an unlock takes the passkey and then a one-time code of the gate's Passb
 - Create a Passbolt user for the gate with its own key and **TOTP** (required: a login without an MFA challenge is refused). Put
   the resources the gate may use into one folder shared (read) with this user, named like the store's records
   (`ssh:<name>`, `token:<name>`, `key:<name>`; other names are ignored – [credentials.md](credentials.md)).
-- **Settings → Passbolt connection**: `url` and `folder_id` (a policy change, so it needs your unlock). From then on nobody can
-  unlock until the account key is in the store, so enter it at once: **Settings → Secrets → Passbolt → Enter the account key** –
+- **Settings → Passbolt connection**: `url` and `folder_id` (a policy change, so it needs your unlock). From then on one can
+  unlock only without Passbolt until the account key is in the store, so enter it at once: **Settings → Secrets → Passbolt → Enter the account key** –
   the armored private key of the gate's account and its passphrase; the gate checks that the passphrase opens the key and seals
   both as the record `passbolt:account`. Adding a record needs no unlock, only a passkey that holds the store.
 - Store the gate account's **TOTP secret as a Passbolt TOTP resource** and share it with the personal accounts of the people who may
@@ -532,6 +532,9 @@ With it an unlock takes the passkey and then a one-time code of the gate's Passb
   in 15 minutes block every unlock for 15 minutes (audited as `otp_lockout` / `otp_lockout_global`; repeated global lockouts
   mean somebody is guessing – rotate the TOTP).
 - A name present in both sources refuses the unlock for everybody and names the record.
+- **Passbolt unreachable:** *unlock without Passbolt* on the dashboard loads the gate's own records with the passkey alone (audited
+  as `WITHOUT Passbolt`). Keep what repairs the Passbolt server – its SSH key – in the gate's store. This also means that the
+  one-time code protects only what is in Passbolt; the store is protected by the passkey, as on a gate without Passbolt.
 - Generate every secret in the folder with Passbolt's generator (at least 20 random characters); rotate anything chosen by a
   person before giving it to the gate (masking is an oracle for human-chosen secrets – design §12).
 

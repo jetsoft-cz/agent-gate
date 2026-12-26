@@ -30,16 +30,16 @@ func (s seamGate) VaultAccess(p access.Principal) gate.VaultAccess {
 	return gate.VaultAccess{Local: true, Passbolt: true, CanUnlock: access.MaySignIn(p), Passkeys: map[string]string{}}
 }
 
-func (s seamGate) BeginVaultUnlock(ctx context.Context, p access.Principal, l gate.Level) ([]byte, []byte, error) {
+func (s seamGate) BeginVaultUnlock(ctx context.Context, p access.Principal, l gate.Level, storeOnly bool) ([]byte, []byte, error) {
 	if !s.seam(p) {
-		return s.Gate.BeginVaultUnlock(ctx, p, l)
+		return s.Gate.BeginVaultUnlock(ctx, p, l, storeOnly)
 	}
 	return []byte(`{"publicKey":{}}`), []byte("seam"), nil
 }
 
-func (s seamGate) ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, o gate.Opening, l gate.Level) (int, error) {
+func (s seamGate) ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, o gate.Opening, l gate.Level, storeOnly bool) (int, error) {
 	if !s.seam(p) {
-		return s.Gate.ActivateWithPasskey(ctx, p, proof, otp, ttl, o, l)
+		return s.Gate.ActivateWithPasskey(ctx, p, proof, otp, ttl, o, l, storeOnly)
 	}
 	return s.Gate.ActivateLevel(ctx, p, otp, ttl, o, l)
 }

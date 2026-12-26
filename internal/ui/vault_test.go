@@ -303,22 +303,22 @@ func TestPassboltUnlockStepInUI(t *testing.T) {
 
 	f.gate.set(fixtureState{Forward: "up", Locked: true})
 	c := card(member)
-	for _, want := range []string{`id="pk-unlock"`, `data-passkey-unlock`, `<div class="field" data-otp-step hidden>`, `name="otp"`, `autocomplete="one-time-code"`, `data-otp-step hidden disabled>`} {
+	for _, want := range []string{`id="pk-unlock"`, `data-passkey-unlock`, `<div class="field" data-otp-step hidden>`, `name="otp"`, `autocomplete="one-time-code"`, `data-otp-step hidden disabled>`, `name="store_only" value="1" aria`, "unlock without Passbolt</label>"} {
 		if !strings.Contains(c, want) {
 			t.Errorf("Passbolt unlock form lacks %q", want)
 		}
 	}
-	if strings.Contains(c, "Unlocking is not possible yet") {
+	if strings.Contains(c, "Unlocking is possible only without Passbolt") {
 		t.Error("account key reported missing")
 	}
 
 	f.gate.set(fixtureState{Forward: "up", Locked: true, Vault: "granted"})
-	if c := card(member); strings.Contains(c, "data-otp-step") || strings.Contains(c, `name="otp"`) || !strings.Contains(c, "data-passkey-unlock") {
+	if c := card(member); strings.Contains(c, "data-otp-step") || strings.Contains(c, `name="otp"`) || strings.Contains(c, "store_only") || !strings.Contains(c, "data-passkey-unlock") {
 		t.Errorf("passkey-only unlock form: %s", c)
 	}
 
 	f.gate.set(fixtureState{Forward: "up", Locked: true, Vault: "passbolt-missing"})
-	if c := card(member); !strings.Contains(c, "Unlocking is not possible yet") || !strings.Contains(c, "An administrator has to add it") || strings.Contains(c, "passbolt-key") {
+	if c := card(member); !strings.Contains(c, "Unlocking is possible only without Passbolt") || !strings.Contains(c, "An administrator has to add it") || strings.Contains(c, "passbolt-key") || !strings.Contains(c, `name="store_only" value="1" checked`) {
 		t.Errorf("member, account key missing: %s", c)
 	}
 	if c := card(admin); !strings.Contains(c, "Settings → Secrets") {
@@ -334,6 +334,20 @@ func TestPassboltUnlockStepInUI(t *testing.T) {
 	fixtureUnlock(t, f, member, "123456")
 	if _, page := member.get(t, path("/")); !strings.Contains(page, "activated (") {
 		t.Error("activation with the OTP not confirmed")
+	}
+
+	// without Passbolt: no OTP goes with the form; the choice made at the
+	// begin must come back with the finish
+	csrf := sessionCSRF(f, member)
+	member.post(t, path("/activate/begin"), url.Values{"csrf": {csrf}, "store_only": {"1"}})
+	member.post(t, path("/activate/passkey"), url.Values{"csrf": {csrf}, "store_only": {"1"}, "response": {"{}"}, "prf": {"preview"}})
+	if _, page := member.get(t, path("/")); !strings.Contains(page, "read-only, without Passbolt)") {
+		t.Error("activation without Passbolt not confirmed")
+	}
+	member.post(t, path("/activate/begin"), url.Values{"csrf": {csrf}})
+	member.post(t, path("/activate/passkey"), url.Values{"csrf": {csrf}, "store_only": {"1"}, "response": {"{}"}, "prf": {"preview"}})
+	if _, page := member.get(t, path("/")); !strings.Contains(page, "the choice of Passbolt does") {
+		t.Error("a choice swapped after the begin was not refused")
 	}
 }
 

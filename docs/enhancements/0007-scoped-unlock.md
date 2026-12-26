@@ -196,7 +196,7 @@ endpoint, counts what it sent and can hold a fetch (`SetBeforeSecret`).
 **Gate** (`internal/gate/scope.go`, `rw.go`, `minted.go`). `needSet` from the verified policy; `admit` refuses a write
 at read-only (`ErrReadOnly`, code `locked`), so approving, every executed step and `put_file`'s read at submission need
 read + write. `BeginVaultUnlock` and `ActivateWithPasskey` take the level, bound to the ceremony (`unlockBinding`,
-subject `ro` / `rw`); `Activate` (test seam) is read + write, `ActivateLevel` names it. Approving: `approvable`
+subject `ro` / `rw`; since 1.3.3 also whether Passbolt is left out: `ro-store-only` / `rw-store-only`); `Activate` (test seam) is read + write, `ActivateLevel` names it. Approving: `approvable`
 (`MayApprove`, state, hash) before any key is loaded; the request-scoped holder (`reqHolder`) is created by
 `approveJIT` from the approval gesture (`verifyHolderOpen`: seal key checked first) with `defMu` released, then
 `stillApprovable` re-checks policy, revisions, request, hash and `jitNeeds` under it; a request on a passkey target

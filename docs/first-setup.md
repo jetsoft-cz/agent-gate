@@ -145,7 +145,8 @@ buttons before 1.2.)
   the one-time password).
 - **start with every target closed** loads the keys with every target closed, and you then open the targets one by one.
 - The browser asks for the passkey; a dialog *Unlocking* shows the progress. With a Passbolt connection (step 6) a field for the
-  one-time password follows.
+  one-time password follows, unless you tick **unlock without Passbolt**: then only the keys kept in the gate are loaded (for when
+  Passbolt is down).
 
 An administrator can unlock even without any target – and must: **every change of the policy needs your own live activation**
 (read-only is enough). A target you add or a permission you grant takes effect for a person at their next unlock: a policy change
@@ -224,8 +225,9 @@ load the resources of one Passbolt folder at every unlock. It is a **second sour
 keep working and you can keep adding them. Two consequences:
 
 - A name may be in **only one** of the two sources; if both hold the same `<kind>:<name>`, every unlock is refused and names the record.
-- From the moment the connection is saved, **nobody can unlock** until the gate's Passbolt account key is in the store (*Settings →
-  Secrets → Passbolt → Enter the account key*), and every unlock then also asks for a **one-time password** of the gate's Passbolt account.
+- From the moment the connection is saved, an ordinary unlock is **refused** until the gate's Passbolt account key is in the store (*Settings →
+  Secrets → Passbolt → Enter the account key*), and then also asks for a **one-time password** of the gate's Passbolt account. *Unlock
+  without Passbolt* needs neither and loads only the gate's own records.
 
 Get the gate working with its own store first; add Passbolt afterwards if you need it ([deploy.md §10](deploy.md#10-passbolt-optional)).
 
@@ -336,7 +338,8 @@ happen. Leaving people: also remove their Entra roles ([deploy.md §8](deploy.md
 | *the waiting passkey was not enrolled since the gate last started* (on *Grant*) | the gate restarted between enrolment and grant | the person enrols again, then grant (§9) |
 | *this passkey or browser did not return the key material unlocking needs* | no WebAuthn PRF in this browser/passkey combination | use another passkey provider or browser (step 0) |
 | *this needs a passkey of yours that holds the secret store* | confirming with a passkey that is only registered | use the passkey that unlocks, or have yours granted |
-| *Unlocking is not possible yet* … *Passbolt account key* | a Passbolt connection is saved but its account key is not in the store | *Settings → Secrets → Passbolt → Enter the account key*, or remove the connection |
+| *Passbolt is unavailable* at UNLOCK | the Passbolt server cannot be reached | tick *unlock without Passbolt*: the keys kept in the gate are loaded, those in Passbolt are not |
+| *Unlocking is possible only without Passbolt* | a Passbolt connection is saved but its account key is not in the store | *Settings → Secrets → Passbolt → Enter the account key*, or remove the connection |
 | a target's calls fail with `target_error` | its record is missing, or its URI / username does not match the target | fix the record (step 6), then unlock again; the audit log has a `credential_binding` record saying why |
 
 **Where the audit log is.** Every step above is recorded, as JSON lines, in the audit directory: `AGENT_GATE_AUDIT_DIR` – `/data/audit`

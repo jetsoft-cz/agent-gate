@@ -145,8 +145,8 @@ type Gate interface {
 	BeginRemovePasskey(ctx context.Context, p access.Principal, credentialID string) (options, pending []byte, err error)
 	// The gate's own secret store, unlocked with a passkey (vault.go).
 	VaultAccess(p access.Principal) gate.VaultAccess
-	BeginVaultUnlock(ctx context.Context, p access.Principal, level gate.Level) (options, pending []byte, err error)
-	ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, opening gate.Opening, level gate.Level) (int, error)
+	BeginVaultUnlock(ctx context.Context, p access.Principal, level gate.Level, storeOnly bool) (options, pending []byte, err error)
+	ActivateWithPasskey(ctx context.Context, p access.Principal, proof *gate.VaultProof, otp string, ttl time.Duration, opening gate.Opening, level gate.Level, storeOnly bool) (int, error)
 	BeginVaultEnroll(ctx context.Context, p access.Principal) (options, pending []byte, err error)
 	FinishVaultEnroll(ctx context.Context, p access.Principal, proof *gate.VaultProof) (gate.VaultEnrolled, error)
 	RecoveryKeyStored(ctx context.Context, p access.Principal)
@@ -724,6 +724,11 @@ func formLevel(r *http.Request) (gate.Level, error) {
 	return 0, errors.New("choose read-only or read + write")
 }
 
+// formStoreOnly reads the "unlock without Passbolt" checkbox of an UNLOCK
+// form. Like the level, it is read at the begin and at the finish, and the
+// gate binds the ceremony to it.
+func formStoreOnly(r *http.Request) bool { return r.PostFormValue("store_only") == "1" }
+
 // levelField is the form value of level.
 func levelField(l gate.Level) string {
 	if l == gate.LevelRW {
@@ -737,7 +742,7 @@ func levelField(l gate.Level) string {
 // The OTP limits live in the gate; the UI only keeps one activation per
 // person in flight. The marker is cleared by defer, so a panic cannot leave
 // the person "in progress" for good.
-func (s *Server) runActivation(ctx context.Context, ss *session, opening gate.Opening, level gate.Level, activate func(context.Context) (int, error)) {
+func (s *Server) runActivation(ctx context.Context, ss *session, opening gate.Opening, level gate.Level, storeOnly bool, activate func(context.Context) (int, error)) {
 	p := ss.p
 	s.mu.Lock()
 	if s.activating[p.OID] {
@@ -762,13 +767,17 @@ func (s *Server) runActivation(ctx context.Context, ss *session, opening gate.Op
 		s.mu.Unlock()
 	})
 	n, err := activate(ctx)
+	loaded := strconv.Itoa(n) + " credentials loaded, " + level.String()
+	if storeOnly {
+		loaded += ", without Passbolt"
+	}
 	switch {
 	case err != nil:
 		s.setFlash(ss, toneDanger, activationMessage(err))
 	case opening == gate.OpenNone:
-		s.setFlash(ss, toneSuccess, "unlocked ("+strconv.Itoa(n)+" credentials loaded, "+level.String()+") – every target is closed: open the ones the agent may use")
+		s.setFlash(ss, toneSuccess, "unlocked ("+loaded+") – every target is closed: open the ones the agent may use")
 	default:
-		s.setFlash(ss, toneSuccess, "activated ("+strconv.Itoa(n)+" credentials loaded, "+level.String()+")")
+		s.setFlash(ss, toneSuccess, "activated ("+loaded+")")
 	}
 }
 

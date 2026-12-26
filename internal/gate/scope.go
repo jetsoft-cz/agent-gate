@@ -139,13 +139,13 @@ func ReadOnlyError() *Error {
 
 // errNotLoaded: the credential is not in the person's own need set for the
 // target (rights or the policy changed since the unlock, or the unlock is
-// read-only).
+// read-only or without Passbolt).
 func (g *Gate) errNotLoaded(target string) *Error {
 	where := "the agent-gate UI"
 	if g.UIURL != "" {
 		where += " (" + g.UIURL + ")"
 	}
-	return errf(CodeLocked, "the credential of target %q is not loaded for your human's unlock: their rights or the policy changed since they unlocked, or they unlocked read-only. Ask them to unlock again in %s (for writing, if this is a write) and to tell you when it is done, then try again; never ask for the OTP", target, where).seeTarget(target)
+	return errf(CodeLocked, "the credential of target %q is not loaded for your human's unlock: their rights or the policy changed since they unlocked, or they unlocked read-only or without Passbolt. Ask them to unlock again in %s (for writing, if this is a write; with Passbolt, if the credential is kept there) and to tell you when it is done, then try again; never ask for the OTP", target, where).seeTarget(target)
 }
 
 // WriteLevel reports whether p's live activation has the read + write
