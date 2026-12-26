@@ -231,8 +231,8 @@ diff; *Confirm with passkey* puts it into effect at once, without ending anybody
 **Before the first target:** create the credential records it names (Settings → Secrets, [credentials.md](credentials.md)).
 Each record's URI must name the target's address and, for ssh, its username must be the access's `user` (no marker lines are
 needed: since 1.2.2 a trusted read, `extra_routes`, `ro.prefix` and `tls_fingerprint` rest on the sealed policy alone). Without that the target exists
-but gets no credential: its calls fail with `target_error`, and the audit log has an `error` / `credential_binding` record
-saying why. Hosts are compared literally: a name and its IP address are different hosts, and one record cannot serve two
+but does not open at an unlock: the dashboard shows it as *not opened* with the reason, its calls fail with `target_error`, and
+the audit log has a `warning` / `target_not_opened` record. Hosts are compared literally: a name and its IP address are different hosts, and one record cannot serve two
 targets with different addresses or users – create one record each. The gate reads the records at an unlock, so after
 changing one, unlock again.
 

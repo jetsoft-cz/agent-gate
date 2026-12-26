@@ -702,7 +702,7 @@ an `assignments.json` in the state directory is read as the stored assignments; 
 
 **Watching it.** The server log: start errors, "fetching keys" errors, seal mismatches. Audit records worth alerting on:
 `policy_seal` (a seal mismatch), `vault_record_broken`, `runner_open`, `otp_lockout_global`, `audit_forward_lost` without a later
-`audit_forward_recovered`, `certificate_expiring`, `mint_escalated_grant`, `credential_binding`,
+`audit_forward_recovered`, `certificate_expiring`, `mint_escalated_grant`, `credential_binding`, `target_not_opened`,
 `passkey_clone_suspected`. Service principal certificates expire after the validity chosen when they were generated; note the dates where operators see them.
 
 **Emergency.** *Lock all* in the UI (administrator): every activation ends and the secrets are wiped from memory. If the gate itself is

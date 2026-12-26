@@ -188,6 +188,10 @@ type TargetSheet struct {
 	ReadOnly    bool // the activation is live but read-only: writes cannot be approved (0007)
 	Until       time.Time
 	UIURL       string
+	// KeyProblem: the activation is live but the target did not open for want
+	// of a usable key; WriteProblem: only writes do not work. For the person
+	// in the UI – Markdown, which the agent reads, does not repeat them.
+	KeyProblem, WriteProblem string
 }
 
 // ReadSheet describes the reads of a target.
@@ -267,16 +271,21 @@ func (g *Gate) TargetSheet(ctx context.Context, p access.Principal, target strin
 		g.denied(ctx, p, "gate_help", target, "", denialCode(err))
 		return nil, err
 	}
-	return g.sheet(p, target, t), nil
+	return g.sheet(p, target, t, g.keyCheck(p)), nil
 }
 
 // sheet builds the sheet of a target p is authorized to see.
-func (g *Gate) sheet(p access.Principal, name string, t config.Target) *TargetSheet {
+func (g *Gate) sheet(p access.Principal, name string, t config.Target, keys *keyCheck) *TargetSheet {
 	s := &TargetSheet{Name: name, Kind: t.Kind, Description: g.operatorText(t.Description), AgentNotes: g.operatorText(t.AgentNotes),
 		TTL: g.conf().TargetTTL(name), UIURL: g.UIURL}
-	if until, live := g.liveFor(p, name); live {
+	if k := keys.reading(name, t); k != nil {
+		s.KeyProblem = k.text
+	} else if until, live := g.liveFor(p, name); live {
 		s.Active, s.Until = true, until
 		s.ReadOnly = g.vault.Level(p.OID) == LevelRO
+		if k := keys.writing(name, t); k != nil {
+			s.WriteProblem = k.text
+		}
 	} else {
 		s.Closed = g.closedFor(p, name)
 	}
@@ -659,7 +668,11 @@ func (s *TargetSheet) Markdown() string {
 				where += " (" + s.UIURL + ")"
 			}
 			pf(" Read-only: your human unlocked for reading only, so reads work and a write can be submitted, but it cannot be approved – and a put_file step cannot even be submitted – until they unlock for writing (UNLOCK – READ + WRITE) in %s. Tell them so when you submit; never ask for the OTP.", where)
+		} else if s.WriteProblem != "" {
+			pf(" Reads only: the gate has no usable write key for this target, so a write cannot be approved. Tell your human – their dashboard says why; retrying will not help.")
 		}
+	} else if s.KeyProblem != "" {
+		pf("Not open: your human's access is active, but the gate has no usable key for this target, so calls fail. Do not retry; if you need the target, tell your human – their dashboard says why.")
 	} else if s.Closed {
 		where := "the agent-gate UI"
 		if s.UIURL != "" {

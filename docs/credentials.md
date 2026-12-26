@@ -121,9 +121,14 @@ is refused for everybody and names the record. Unlocking with Passbolt takes the
 password of the Passbolt account.
 
 **When Passbolt is down**, tick *unlock without Passbolt* before UNLOCK: the passkey alone then loads the records of the gate's own
-store, no one-time password is asked and Passbolt is not contacted. Targets whose credential is in Passbolt stay unavailable
-("not loaded") until an unlock with Passbolt. So keep the credentials of the Passbolt server itself (its SSH key) in the gate's
+store, no one-time password is asked and Passbolt is not contacted. Targets whose credential is in Passbolt are not opened
+until an unlock with Passbolt; the dashboard names the missing key. So keep the credentials of the Passbolt server itself (its SSH key) in the gate's
 store, not in Passbolt. A name that is in both sources is not noticed by such an unlock: the store's record is used.
+
+**A target opens only with a usable key.** After every unlock the gate checks the keys it loaded – that they exist and that their URI
+and username match the target – without contacting the target. A target whose read key fails is shown as *not opened* with
+the reason, and cannot be opened by hand; if only the write key fails, reads work and the dashboard says that writes will
+not. The check does not try to log in: a revoked token or a changed password shows only when it is used.
 
 ## Not supported
 

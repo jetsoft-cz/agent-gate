@@ -664,6 +664,18 @@ func TestBrowserLive(t *testing.T) {
 	c.screenshot(t, "08-indicator-reconnecting")
 	c.waitTrue(t, `document.querySelector('[data-live-ind]').getAttribute('data-state') === 'on'`, 15*time.Second)
 
+	// a target without a usable key: the list is open and says why
+	for _, v := range []struct {
+		w, h  int
+		phone bool
+		name  string
+	}{{1200, 800, false, "08a-not-opened"}, {390, 844, true, "08b-not-opened-phone"}} {
+		c.viewport(t, v.w, v.h, v.phone)
+		c.navigate(t, base+path("/preview-login?as=member&nokey=1"))
+		c.waitTrue(t, `document.querySelector(".t-problem").getBoundingClientRect().height>0&&document.documentElement.scrollWidth<=innerWidth`, 5*time.Second)
+		c.screenshot(t, v.name)
+	}
+
 	// 7. phone width: a new card appended with its cue
 	c.viewport(t, 390, 844, true)
 	c.navigate(t, base+path("/preview-login?as=member&nopending=1"))

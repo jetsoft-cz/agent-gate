@@ -191,7 +191,7 @@ func TestSSHPasswordAndKeyOfOneName(t *testing.T) {
 		user string
 		ok   bool
 	}{{vault.KindSSHPassword, "reader", true}, {vault.KindSSH, "root", true}, {vault.KindSSHPassword, "root", false}, {vault.KindToken, "root", false}} {
-		if err := l.bound(c.kind, "nas", vault.Meta{URI: "ssh://h", Username: c.user}); (err == nil) != c.ok {
+		if err := checkBound(l.target, c.kind, "nas", vault.Meta{URI: "ssh://h", Username: c.user}); (err == nil) != c.ok {
 			t.Errorf("%s as %s: %v", c.kind, c.user, err)
 		}
 	}

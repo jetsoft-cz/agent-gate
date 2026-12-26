@@ -97,6 +97,7 @@ func renderAllPages(t *testing.T) []renderedPage {
 		{"-vault-waiting", fixtureState{Forward: "up", Locked: true, Vault: "waiting"}},
 		{"-vault-first", fixtureState{Forward: "up", Locked: true, Vault: "first"}},
 		{"-readonly", fixtureState{Forward: "up", ReadOnly: true, ApprovalOTP: true}},
+		{"-nokey", fixtureState{Forward: "up", NoKey: true}},
 	}
 	for _, s := range states {
 		f.gate.set(s.st)

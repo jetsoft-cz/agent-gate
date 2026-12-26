@@ -69,6 +69,7 @@ func previewHandler(f *fixtureUI) http.Handler {
 		st.PasskeysBroken = q.Get("passkeys") == "broken"
 		st.NoPasskeys = q.Get("passkeys") == "none"
 		st.Locked = q.Get("locked") == "1"
+		st.NoKey = q.Get("nokey") == "1"
 		st.Empty = q.Get("empty") == "1"
 		st.NoPending = q.Get("nopending") == "1"
 		st.Vault = q.Get("vault") // the gate's own secret store: "" (with Passbolt) | granted | waiting | none | first | problem | passbolt-missing

@@ -269,6 +269,7 @@ var badgeTable = map[string]map[string]badgeView{
 		"inactive": {toneNeutral, "lock", "not active"},
 		"locked":   {toneNeutral, "lock", "locked"},
 		"closed":   {toneWarning, "lock", "closed"},
+		"no-key":   {toneDanger, "key", "not opened"},
 	},
 	"role": {
 		"member": {toneNeutral, "user", "member"},

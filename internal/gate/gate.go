@@ -655,7 +655,7 @@ type lease struct {
 
 // admit is the only constructor of a lease: sign-in → authorization →
 // activation of this person for this target → for a write, the read + write
-// level of that activation (0007 §3.1).
+// level of that activation (0007 §3.1) and usable keys (keycheck.go).
 func (g *Gate) admit(p access.Principal, target string, need access.Right) (*lease, error) {
 	t, err := g.authorize(p, target, need)
 	if err != nil {
@@ -667,6 +667,18 @@ func (g *Gate) admit(p access.Principal, target string, need access.Right) (*lea
 	}
 	if need == access.RW && g.vault.Level(p.OID) != LevelRW {
 		return nil, g.errWriteLevel(target)
+	}
+	if need == access.RW {
+		// A read finds out when it takes its key; a write must not be approved,
+		// or its content collected, for a target that is not open.
+		c := g.keyCheck(p)
+		k := c.reading(target, t)
+		if k == nil && (g.lv == nil || !jitWrite(t)) {
+			k = c.writing(target, t)
+		}
+		if k != nil {
+			return nil, g.errKey(target, k)
+		}
 	}
 	return &lease{g: g, p: p, name: target, target: t, ttl: ttl}, nil
 }
@@ -702,7 +714,7 @@ func (l *lease) secretWithMeta(ctx context.Context, kind vault.Kind, name string
 		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "credential_missing", Message: err.Error()})
 		return nil, vault.Meta{}, errNoCredential()
 	}
-	if err := l.bound(kind, name, meta); err != nil {
+	if err := checkBound(l.target, kind, name, meta); err != nil {
 		vault.Wipe(b)
 		l.g.record(ctx, l.p, audit.Event{Type: audit.TypeError, Target: l.name, Code: "credential_binding",
 			Message: fmt.Sprintf("resource %q of the secret store may not be used by this target: %v", string(kind)+":"+name, err)})
@@ -711,20 +723,20 @@ func (l *lease) secretWithMeta(ctx context.Context, kind vault.Kind, name string
 	return b, meta, nil
 }
 
-// bound checks the binding of a credential for every access of the target
+// checkBound checks the binding of a credential for every access of target t
 // that uses it (record kind and name): since 0006 every target is defined in the UI, so the record
 // must name what it may be used for (config.CheckBinding).
-func (l *lease) bound(kind vault.Kind, name string, meta vault.Meta) error {
+func checkBound(t config.Target, kind vault.Kind, name string, meta vault.Meta) error {
 	used := false
-	for _, a := range []*config.Access{l.target.RO, l.target.RW} {
+	for _, a := range []*config.Access{t.RO, t.RW} {
 		if a == nil {
 			continue
 		}
-		if k, n := credentialName(l.target, a); k != kind || n != name {
+		if k, n := credentialName(t, a); k != kind || n != name {
 			continue
 		}
 		used = true
-		if err := config.CheckBinding(l.target, a, meta.Binding()); err != nil {
+		if err := config.CheckBinding(t, a, meta.Binding()); err != nil {
 			return err
 		}
 	}
@@ -842,6 +854,13 @@ type TargetInfo struct {
 	// Closed: the activation would be live, but the person switched this
 	// target off in the UI (it is locked for them until they open it).
 	Closed bool `json:"closed,omitempty"`
+	// NoKey: the activation is live, but the target did not open, because its
+	// key is not loaded or not usable (keycheck.go). KeyProblem says why and
+	// WriteProblem why only writes do not work – both for the person in the
+	// UI: they name records.
+	NoKey        bool   `json:"not_opened,omitempty"`
+	KeyProblem   string `json:"-"`
+	WriteProblem string `json:"-"`
 	// The compact form of the target sheet (help.go): one line each on what
 	// may be read and written, and the call that returns the full sheet.
 	ReadSummary  string `json:"read"`
@@ -870,6 +889,7 @@ func (g *Gate) Status(p access.Principal) (*Status, error) {
 		return nil, errSignIn()
 	}
 	st := &Status{Targets: []TargetInfo{}}
+	keys := g.keyCheck(p)
 	if ok, _, until := g.vault.Status(p.OID); ok {
 		st.Active, st.Until, st.Level = true, &until, g.vault.Level(p.OID).String()
 	}
@@ -885,12 +905,11 @@ func (g *Gate) Status(p access.Principal) (*Status, error) {
 				ti.RWScope, ti.RWFilters = RWFiltered, g.filterInfos(sc)
 			}
 		}
-		if until, live := g.liveFor(p, name); live {
-			ti.Active, ti.Until = true, &until
-		} else {
-			ti.Closed = g.closedFor(p, name)
+		sh := g.sheet(p, name, t, keys)
+		if ti.Active, ti.Closed = sh.Active, sh.Closed; ti.Active {
+			ti.Until = &sh.Until
 		}
-		sh := g.sheet(p, name, t)
+		ti.NoKey, ti.KeyProblem, ti.WriteProblem = sh.KeyProblem != "", sh.KeyProblem, sh.WriteProblem
 		ti.ReadSummary, ti.WriteSummary, ti.Help = sh.ReadSummary(), sh.WriteSummary(), targetHelp(name)
 		st.Targets = append(st.Targets, ti)
 	}
@@ -1045,6 +1064,9 @@ func (g *Gate) activated(ctx context.Context, p access.Principal, opening Openin
 		e.Type, e.Code, e.Message = audit.TypeError, "activate_failed", err.Error()
 	}
 	g.record(ctx, p, e)
+	if err == nil {
+		g.auditNotOpened(ctx, p)
+	}
 }
 
 // Lock ends p's own activation; other people's activations stay.

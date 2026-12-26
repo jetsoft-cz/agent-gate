@@ -525,6 +525,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn-info:hover { background: var(--info-border); }
 .t-toggle { margin: 0; }
 tr.t-closed .tname { color: var(--text-muted); }
+.desc.t-problem { min-width: 14rem; color: var(--danger-fg); overflow-wrap: anywhere; }
 
 /* UNLOCK in progress: a modal over the page until the gate answers */
 .busy-dialog {

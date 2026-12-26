@@ -109,6 +109,29 @@ type localVault struct {
 	// which whoever can write the file could have put there. Not kept across
 	// a restart: a person whose passkey waits enrols it again.
 	confirmed map[string]string
+
+	// storeOnly are the people whose last unlock left Passbolt out (to say
+	// why a key is not loaded).
+	storeOnly map[string]bool
+}
+
+func (lv *localVault) setWithoutPassbolt(oid string, on bool) {
+	lv.mu.Lock()
+	defer lv.mu.Unlock()
+	if !on {
+		delete(lv.storeOnly, oid)
+		return
+	}
+	if lv.storeOnly == nil {
+		lv.storeOnly = map[string]bool{}
+	}
+	lv.storeOnly[oid] = true
+}
+
+func (lv *localVault) withoutPassbolt(oid string) bool {
+	lv.mu.Lock()
+	defer lv.mu.Unlock()
+	return lv.storeOnly[oid]
 }
 
 func confirmKey(oid, credential string) string { return oid + "\x00" + credential }
@@ -557,6 +580,7 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 			g.hub.Lock()
 		}
 		g.lv.opened(broken, opened, fromPassbolt, g.now())
+		g.lv.setWithoutPassbolt(p.OID, skipped)
 		g.auditBroken(ctx, p, broken)
 	} else {
 		vault.Wipe(sealKey)
