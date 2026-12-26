@@ -586,11 +586,11 @@ func TestPolicyRollbackResidual(t *testing.T) {
 	if err := g2.LoadPolicy(e.sdir); err != nil {
 		t.Fatal(err)
 	}
-	opts, pend, err := g2.BeginVaultUnlock(ctx, root, LevelRW)
+	opts, pend, err := g2.BeginVaultUnlock(ctx, root, LevelRW, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g2.ActivateWithPasskey(ctx, root, &VaultProof{Pending: pend, Response: e.rootKey.Assert(t, opts, []byte(root.OID), passkeytest.Tweak{}), PRF: e.rootKey.PRF(t, opts)}, "", 0, OpenAll, LevelRW); err != nil {
+	if _, err := g2.ActivateWithPasskey(ctx, root, &VaultProof{Pending: pend, Response: e.rootKey.Assert(t, opts, []byte(root.OID), passkeytest.Tweak{}), PRF: e.rootKey.PRF(t, opts)}, "", 0, OpenAll, LevelRW, false); err != nil {
 		t.Fatal(err)
 	}
 	if st := g2.sealState(); st != SealOK {

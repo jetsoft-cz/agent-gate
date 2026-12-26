@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jetsoft-cz/agent-gate/internal/audit"
+	"github.com/jetsoft-cz/agent-gate/internal/exec/httpexec"
 	"github.com/jetsoft-cz/agent-gate/internal/vault"
 	"github.com/jetsoft-cz/agent-gate/internal/vault/local"
 	"github.com/jetsoft-cz/agent-gate/internal/vault/passbolttest"
@@ -43,8 +44,8 @@ func (e *pbEnv) putAccountKey(t *testing.T) {
 func (e *pbEnv) unlockOTP(t *testing.T, otp string) (int, error) {
 	t.Helper()
 	ctx := context.Background()
-	proof := vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root, LevelRW) })
-	return e.g.ActivateWithPasskey(ctx, root, proof, otp, 0, OpenAll, LevelRW)
+	proof := vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root, LevelRW, false) })
+	return e.g.ActivateWithPasskey(ctx, root, proof, otp, 0, OpenAll, LevelRW, false)
 }
 
 func (e *pbEnv) failures() int {
@@ -175,7 +176,7 @@ func TestPassboltKeyMissing(t *testing.T) {
 	if va := e.g.VaultAccess(root); !va.PassboltKeyMissing {
 		t.Fatalf("vault access %+v", va)
 	}
-	_, _, err := e.g.BeginVaultUnlock(context.Background(), root, LevelRW)
+	_, _, err := e.g.BeginVaultUnlock(context.Background(), root, LevelRW, false)
 	if code(err) != CodeUnavailable || !strings.Contains(err.Error(), "Settings → Secrets") {
 		t.Fatalf("begin without the account key: %v", err)
 	}
@@ -183,11 +184,11 @@ func TestPassboltKeyMissing(t *testing.T) {
 	// way and Passbolt is never asked.
 	e.putAccountKey(t)
 	ctx := context.Background()
-	proof := vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root, LevelRW) })
+	proof := vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root, LevelRW, false) })
 	if err := e.store.RemoveRecord(vault.PassboltRecord, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.g.ActivateWithPasskey(ctx, root, proof, passbolttest.TOTP, 0, OpenAll, LevelRW); code(err) != CodeUnavailable || !strings.Contains(err.Error(), "Settings → Secrets") {
+	if _, err := e.g.ActivateWithPasskey(ctx, root, proof, passbolttest.TOTP, 0, OpenAll, LevelRW, false); code(err) != CodeUnavailable || !strings.Contains(err.Error(), "Settings → Secrets") {
 		t.Fatalf("finish without the account key: %v", err)
 	}
 	if logins, verifies, _ := e.pb.Counts(); logins != 0 || verifies != 0 || e.active(t, root) || e.failures() != 0 {
@@ -228,4 +229,97 @@ func TestPasskeyOnlyIgnoresAccountKey(t *testing.T) {
 	if logins, _, _ := e.pb.Counts(); logins != 0 {
 		t.Fatal("Passbolt was asked")
 	}
+}
+
+// unlockStoreOnly is root's unlock without Passbolt at level.
+func (e *lvEnv) unlockStoreOnly(t *testing.T, level Level) (int, error) {
+	t.Helper()
+	ctx := context.Background()
+	proof := vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root, level, true) })
+	return e.g.ActivateWithPasskey(ctx, root, proof, "", 0, OpenAll, level, true)
+}
+
+// Passbolt is down: an ordinary unlock opens nothing, not even the store's
+// own records, and says what to do; without Passbolt the passkey alone loads
+// the store's records. A credential kept in Passbolt is then refused as not
+// loaded, and the audit says that Passbolt was left out.
+func TestUnlockWithoutPassbolt(t *testing.T) {
+	e := newPassboltEnv(t)
+	e.g.SetPassbolt(&vault.Passbolt{URL: "https://127.0.0.1:1", FolderID: passbolttest.FolderID})
+	if _, err := e.unlockOTP(t, passbolttest.TOTP); code(err) != CodeUnavailable || !strings.Contains(err.Error(), "unlock without Passbolt") {
+		t.Fatalf("unlock while Passbolt is down: %v", err)
+	}
+	if e.active(t, root) || e.g.vault.Loaded() || e.failures() != 0 {
+		t.Fatal("something opened, or the attempt was counted")
+	}
+	n, err := e.unlockStoreOnly(t, LevelRW)
+	if err != nil || n != 1 {
+		t.Fatalf("unlock without Passbolt: %d %v", n, err)
+	}
+	if b, err := e.g.vaultValue(root.OID, vault.KindToken, "api"); err != nil || string(b) != "SECRET-TOKEN" {
+		t.Fatalf("store credential: %q %v", b, err)
+	}
+	if _, err := e.g.ROExec(context.Background(), root, "box", "cat /etc/hostname"); code(err) != CodeLocked || !strings.Contains(err.Error(), "without Passbolt") {
+		t.Fatalf("a target whose credential is in Passbolt: %v", err)
+	}
+	for _, v := range e.g.vault.Values() {
+		if strings.Contains(string(v), "PGP PRIVATE KEY") {
+			t.Fatal("the account key was loaded")
+		}
+	}
+	var said bool
+	for _, ev := range e.rec.all() {
+		said = said || ev.Type == audit.TypeActivate && strings.Contains(ev.Message, "WITHOUT Passbolt")
+	}
+	if !said {
+		t.Fatalf("not audited: %+v", e.rec.all())
+	}
+}
+
+// Leaving Passbolt out is bound to the ceremony, both ways, and never
+// contacts a Passbolt that is up. It needs no account key in the store.
+func TestUnlockWithoutPassboltBound(t *testing.T) {
+	e := newPassboltEnv(t)
+	ctx := context.Background()
+	for _, storeOnly := range []bool{false, true} {
+		proof := vaultProof(t, root, e.rootKey, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root, LevelRW, storeOnly) })
+		if _, err := e.g.ActivateWithPasskey(ctx, root, proof, passbolttest.TOTP, 0, OpenAll, LevelRW, !storeOnly); code(err) != CodePasskeyFailed {
+			t.Fatalf("begun with storeOnly %t, finished with the other: %v", storeOnly, err)
+		}
+	}
+	if e.active(t, root) || e.g.vault.Loaded() {
+		t.Fatal("a swapped choice unlocked")
+	}
+	if err := e.store.RemoveRecord(vault.PassboltRecord, ""); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := e.unlockStoreOnly(t, LevelRO); err != nil || n != 1 || e.g.vault.Level(root.OID) != LevelRO {
+		t.Fatalf("without the account key: %d %v", n, err)
+	}
+	if logins, _, _ := e.pb.Counts(); logins != 0 {
+		t.Fatal("Passbolt was asked")
+	}
+}
+
+// The same on a gate with a stored, sealed policy: Passbolt is down, the
+// store's target works, and the administrator can change the policy – also
+// remove the Passbolt connection.
+func TestUnlockWithoutPassboltStoredPolicy(t *testing.T) {
+	ctx := context.Background()
+	e := newPolicyEnv(t)
+	doc := e.policyDoc() + "\n[passbolt]\nurl = \"https://127.0.0.1:1\"\nfolder_id = \"" + passbolttest.FolderID + "\"\n"
+	e.must(t, "import", func() (*PolicyChange, error) { return e.g.PrepareImport(ctx, root, adminAddr, []byte(doc)) })
+	e.g.LockAll(ctx, root)
+	if n, err := e.unlockStoreOnly(t, LevelRW); err != nil || n != 1 {
+		t.Fatalf("unlock without Passbolt: %d %v", n, err)
+	}
+	if st := e.g.sealState(); st != SealOK {
+		t.Fatalf("seal %s", st)
+	}
+	if _, err := e.g.ROHTTP(ctx, root, "api", httpexec.Request{Method: "GET", Path: "/"}); err != nil {
+		t.Fatalf("read with the store's credential: %v", err)
+	}
+	e.must(t, "remove the connection", func() (*PolicyChange, error) { return e.remove(t, "passbolt", "") })
+	e.g.LockAll(ctx, root)
+	e.unlockRoot(t)
 }

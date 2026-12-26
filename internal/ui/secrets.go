@@ -98,7 +98,7 @@ Another administrator grants the store to your passkey on the <a href="{{path "/
 {{if $v.PassboltConfigured}}<section class="card" aria-labelledby="sec-pb">
 <div class="card-head"><h3 id="sec-pb">{{icon "cloud"}}Passbolt</h3>
 <a class="btn btn-small" href="{{path "/settings/secrets/new"}}?op=passbolt-key">{{icon "key"}}{{if $v.PassboltKeyMissing}}Enter{{else}}Replace{{end}} the account key</a></div>
-{{if $v.PassboltKeyMissing}}<div class="alert alert-warning">{{icon "alert-triangle"}}<div class="alert-body"><p>The Passbolt account key is not in the store: nobody can unlock until it is entered.</p></div></div>{{end}}
+{{if $v.PassboltKeyMissing}}<div class="alert alert-warning">{{icon "alert-triangle"}}<div class="alert-body"><p>The Passbolt account key is not in the store: until it is entered, unlocking is possible only without Passbolt.</p></div></div>{{end}}
 <p class="help">Records loaded from the Passbolt folder at the last unlock are read-only here: they are changed in Passbolt. A name may be in only one of the two sources – if both have it, the unlock is refused and names the record.</p>
 {{if $v.Passbolt}}<div class="table-wrap"><table><thead><tr><th scope="col">Name</th><th scope="col">Binding</th><th scope="col">Used by</th></tr></thead><tbody>
 {{range $v.Passbolt}}<tr><th scope="row"><span class="mono">{{.Name}}</span> {{template "badge" (badgeText "neutral" "cloud" "Passbolt")}}</th>

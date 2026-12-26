@@ -198,15 +198,23 @@ const (
 
 // unlockBinding is the binding of an unlock ceremony at level: the level is
 // its subject ("ro" | "rw"), so a ceremony begun for read-only cannot finish
-// as read + write (0007 §3.1).
-func unlockBinding(level Level) (passkey.Binding, error) {
+// as read + write (0007 §3.1). An unlock without Passbolt (storeOnly) has
+// subjects of its own: a ceremony begun with Passbolt does not finish without
+// its OTP.
+func unlockBinding(level Level, storeOnly bool) (passkey.Binding, error) {
+	subject := ""
 	switch level {
 	case LevelRO:
-		return vaultBinding(vaultUnlock, "ro"), nil
+		subject = "ro"
 	case LevelRW:
-		return vaultBinding(vaultUnlock, "rw"), nil
+		subject = "rw"
+	default:
+		return passkey.Binding{}, errf(CodeBadRequest, "unlock read-only or read + write")
 	}
-	return passkey.Binding{}, errf(CodeBadRequest, "unlock read-only or read + write")
+	if storeOnly {
+		subject += "-store-only"
+	}
+	return vaultBinding(vaultUnlock, subject), nil
 }
 
 func vaultBinding(purpose, subject string) passkey.Binding {
@@ -225,7 +233,7 @@ func errNotLocal() *Error {
 // errPassboltKey: Passbolt is configured but the store does not hold the
 // account key (vault.PassboltRecord), or it is unusable.
 func errPassboltKey(err error) *Error {
-	return &Error{Code: CodeUnavailable, err: err, Msg: "this gate also loads credentials from Passbolt, but the Passbolt account key in the secret store is missing or unusable – an administrator adds it on the settings page (Settings → Secrets → Passbolt account key)"}
+	return &Error{Code: CodeUnavailable, err: err, Msg: "this gate also loads credentials from Passbolt, but the Passbolt account key in the secret store is missing or unusable – an administrator adds it on the settings page (Settings → Secrets → Passbolt account key); until then unlock without Passbolt"}
 }
 
 // vaultError maps an error of the store, or of the Passbolt source behind
@@ -356,19 +364,19 @@ func (g *Gate) verifyVault(ctx context.Context, p access.Principal, b passkey.Bi
 // (unlockBinding): the ceremony finishes only for the level it was begun
 // for, so a level changed after the person's gesture (an agent driving the
 // signed-in browser) is refused, not raised.
-func (g *Gate) BeginVaultUnlock(ctx context.Context, p access.Principal, level Level) (options, pending []byte, err error) {
-	options, pending, err = g.beginVaultUnlock(p, level)
+func (g *Gate) BeginVaultUnlock(ctx context.Context, p access.Principal, level Level, storeOnly bool) (options, pending []byte, err error) {
+	options, pending, err = g.beginVaultUnlock(p, level, storeOnly)
 	if err != nil {
 		g.vaultDenied(ctx, p, "unlock_begin", err)
 	}
 	return options, pending, err
 }
 
-func (g *Gate) beginVaultUnlock(p access.Principal, level Level) (options, pending []byte, err error) {
+func (g *Gate) beginVaultUnlock(p access.Principal, level Level, storeOnly bool) (options, pending []byte, err error) {
 	if g.lv == nil {
 		return nil, nil, errNotLocal()
 	}
-	b, err := unlockBinding(level)
+	b, err := unlockBinding(level, storeOnly)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -391,7 +399,7 @@ func (g *Gate) beginVaultUnlock(p access.Principal, level Level) (options, pendi
 		return nil, nil, errf(CodeForbidden, "none of your passkeys is enrolled for unlocking – enrol one on %s", g.passkeyPage())
 	case len(only) == 0:
 		return nil, nil, errf(CodeForbidden, "your passkey is enrolled and waits for an administrator to grant it the secret store")
-	case g.lv.pb() != nil && !hasRecord(info, vault.PassboltRecord):
+	case !storeOnly && g.lv.pb() != nil && !hasRecord(info, vault.PassboltRecord):
 		// Said before the gesture, not after it and an OTP.
 		return nil, nil, errPassboltKey(fmt.Errorf("%w: there is no record %s", vault.ErrAccountKey, vault.PassboltRecord))
 	}
@@ -418,13 +426,21 @@ func hasRecord(info *local.Info, name string) bool {
 // decrypted – in the store and in Passbolt. A policy that does not verify
 // loads no credential (and Passbolt is not contacted).
 //
-// level must be the one the ceremony was begun for (BeginVaultUnlock):
-// otherwise the assertion does not verify and nothing is opened.
-func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proof *VaultProof, otp string, ttl time.Duration, opening Opening, level Level) (int, error) {
+// storeOnly unlocks without Passbolt although it is configured: the person's
+// choice for when Passbolt cannot be reached (it may be the very thing to
+// repair). Passbolt is not contacted, otp is ignored and only the records of
+// the gate's own store are opened; a credential that is not one of them is
+// not in the activation's need set, so its targets answer "not loaded". It
+// is never a fallback the gate takes by itself.
+//
+// level and storeOnly must be those the ceremony was begun for
+// (BeginVaultUnlock): otherwise the assertion does not verify and nothing is
+// opened.
+func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proof *VaultProof, otp string, ttl time.Duration, opening Opening, level Level, storeOnly bool) (int, error) {
 	if g.lv == nil {
 		return 0, errNotLocal()
 	}
-	binding, err := unlockBinding(level)
+	binding, err := unlockBinding(level, storeOnly)
 	if err != nil {
 		return 0, err
 	}
@@ -433,6 +449,10 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 		return 0, err
 	}
 	pb := g.lv.pb()
+	skipped := storeOnly && pb != nil
+	if storeOnly {
+		pb = nil
+	}
 	var fetchErr error
 	if pb != nil {
 		// The OTP's form and the limits first: a refused attempt opens
@@ -473,8 +493,15 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 			if verified {
 				need = g.needSet(p, level)
 				pbNow = pb
-				if g.pol.dir != "" {
+				if g.pol.dir != "" && !storeOnly {
 					pbNow = g.lv.pb()
+				}
+				if storeOnly && g.lv.pb() != nil {
+					info, err := g.lv.store.Info()
+					if err != nil {
+						return nil, err
+					}
+					maps.DeleteFunc(need, func(name string, _ map[string]time.Duration) bool { return !hasRecord(info, name) })
 				}
 			}
 			return func(name string) bool {
@@ -543,7 +570,13 @@ func (g *Gate) ActivateWithPasskey(ctx context.Context, p access.Principal, proo
 	if pb != nil {
 		detail += " and an OTP of the Passbolt account"
 	}
+	if skipped {
+		detail += ", WITHOUT Passbolt (no OTP): only the gate's own secret store"
+	}
 	g.activated(ctx, p, opening, level, wasActive, n, ttl, time.Since(start), fetchErr, detail)
+	if errors.Is(fetchErr, vault.ErrUnavailable) {
+		return 0, &Error{Code: CodeUnavailable, err: fetchErr, Msg: "Passbolt is unavailable – try again later (this attempt was not counted), or tick “unlock without Passbolt” to load only the keys in the gate's own store"}
+	}
 	if fetchErr != nil {
 		return 0, g.vaultError(fetchErr)
 	}
@@ -808,8 +841,8 @@ type VaultAccess struct {
 	Local bool
 	// Passbolt: unlocking also takes an OTP of the gate's Passbolt account
 	// (0006 §5.5). PassboltKeyMissing: Passbolt is configured but the store
-	// does not hold the account key, so nobody can unlock until an
-	// administrator adds it (Settings → Secrets).
+	// does not hold the account key, so until an administrator adds it
+	// (Settings → Secrets) one can unlock only without Passbolt.
 	Passbolt, PassboltKeyMissing bool
 	// Problem is set when the store cannot be used at all (unreadable,
 	// damaged); it is meant for the operator.

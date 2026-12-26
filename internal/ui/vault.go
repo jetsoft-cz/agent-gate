@@ -28,7 +28,8 @@ import (
 // Where the gate also loads credentials from Passbolt, UNLOCK has a second
 // step in the browser: after the passkey gesture the form asks for an OTP of
 // the gate's Passbolt account (field "otp"), and only then sends response,
-// PRF output and OTP in one request. The server keeps nothing between the
+// PRF output and OTP in one request. With "unlock without Passbolt" ticked
+// (field "store_only") that step is left out. The server keeps nothing between the
 // two steps but the ceremony's pending blob.
 //
 // The level of an UNLOCK (field "level": "ro" | "rw", missing = read-only)
@@ -101,33 +102,45 @@ func (s *Server) activateBegin(w http.ResponseWriter, r *http.Request, ss *sessi
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	options, pending, err := s.gate.BeginVaultUnlock(r.Context(), ss.p, level)
-	s.beginVault(w, ss, "unlock", levelField(level), options, pending, err)
+	storeOnly := formStoreOnly(r)
+	options, pending, err := s.gate.BeginVaultUnlock(r.Context(), ss.p, level, storeOnly)
+	s.beginVault(w, ss, "unlock", unlockSubject(level, storeOnly), options, pending, err)
+}
+
+// unlockSubject is what an unlock ceremony was begun for, as the session
+// keeps it: the level, and whether Passbolt is left out.
+func unlockSubject(level gate.Level, storeOnly bool) string {
+	if storeOnly {
+		return levelField(level) + " without Passbolt"
+	}
+	return levelField(level)
 }
 
 func (s *Server) activatePasskey(w http.ResponseWriter, r *http.Request, ss *session) {
 	ttl, opening, level, err := activationForm(r)
+	storeOnly := formStoreOnly(r)
 	proof, begun := s.takeUnlock(r, ss)
 	switch {
 	case err != nil:
 		s.setFlash(ss, toneDanger, "not unlocked: "+err.Error())
 	case proof == nil:
 		s.setFlash(ss, toneDanger, "no unlock in progress – use UNLOCK again")
-	case begun != levelField(level):
-		// the level posted with the finish is not the one the passkey was
-		// used for: refused (never raised), the ceremony is spent
-		s.setFlash(ss, toneDanger, "not unlocked: the level differs from the one the unlock was started with – use UNLOCK again")
+	case begun != unlockSubject(level, storeOnly):
+		// the level (or leaving out Passbolt) posted with the finish is not
+		// what the passkey was used for: refused (never raised), the
+		// ceremony is spent
+		s.setFlash(ss, toneDanger, "not unlocked: the level differs from the one the unlock was started with, or the choice of Passbolt does – use UNLOCK again")
 	default:
 		otp := strings.TrimSpace(r.PostFormValue("otp"))
-		s.runActivation(r.Context(), ss, opening, level, func(ctx context.Context) (int, error) {
-			return s.gate.ActivateWithPasskey(ctx, ss.p, proof, otp, ttl, opening, level)
+		s.runActivation(r.Context(), ss, opening, level, storeOnly, func(ctx context.Context) (int, error) {
+			return s.gate.ActivateWithPasskey(ctx, ss.p, proof, otp, ttl, opening, level, storeOnly)
 		})
 	}
 	s.back(w, r)
 }
 
 // takeUnlock removes the session's vault ceremony and returns the proof for
-// the gate and the level ("ro" | "rw") the unlock was begun for, if the
+// the gate and what the unlock was begun for (unlockSubject), if the
 // ceremony is an unlock.
 func (s *Server) takeUnlock(r *http.Request, ss *session) (*gate.VaultProof, string) {
 	s.mu.Lock()

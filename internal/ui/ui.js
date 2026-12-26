@@ -111,6 +111,7 @@
   // ([data-otp-step], hidden): after the passkey the buttons give way to the
   // OTP field, and the person submits the form with the code – passkey first,
   // so the code is fresh when it reaches Passbolt. Nothing is sent before.
+  // With "unlock without Passbolt" (store_only) ticked there is no such step.
   function wireUnlock() {
     document.addEventListener("click", async function (e) {
       const btn = e.target.closest ? e.target.closest("[data-passkey-unlock]") : null;
@@ -127,6 +128,8 @@
       // the level goes with the begin: the gate binds the ceremony to it,
       // and the finish must carry the same one
       if (btn.hasAttribute("data-level") && form.elements.level) { form.elements.level.value = btn.getAttribute("data-level"); }
+      // so does the choice to leave Passbolt out, as it is at the begin
+      const storeOnly = !!(form.elements.store_only && form.elements.store_only.checked);
       try {
         const options = await begin(btn.getAttribute("data-begin"), form);
         const out = await window.agentGatePasskey.unlock(options);
@@ -138,8 +141,9 @@
         if (btn.hasAttribute("data-open") && f.elements.open) { f.elements.open.value = btn.getAttribute("data-open"); }
         if (form.elements.level && f.elements.level) { f.elements.level.value = form.elements.level.value; }
         if (f !== form && form.elements.closed && f.elements.closed) { f.elements.closed.checked = form.elements.closed.checked; }
+        if (f.elements.store_only) { f.elements.store_only.checked = storeOnly; }
         const step = f.querySelectorAll("[data-otp-step]");
-        if (step.length && f.elements.otp) {
+        if (step.length && f.elements.otp && !storeOnly) {
           f.querySelectorAll("[data-passkey-unlock], [data-unlock-step]").forEach(function (el) { el.hidden = true; });
           step.forEach(function (el) {
             el.hidden = false;

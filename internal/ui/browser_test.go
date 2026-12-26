@@ -642,6 +642,14 @@ func TestBrowserLive(t *testing.T) {
 	c.eval(t, `(function(){window.agentGatePasskey={unlock:async function(){return {response:"r",prf:"p"};}};return true;})()`, new(bool))
 	c.click(t, `.btn-unlock`)
 	c.waitTrue(t, `!document.querySelector('#otp').disabled&&getComputedStyle(document.querySelector('.unlock-closed')).display==='none'&&getComputedStyle(document.querySelector('.unlock-buttons')).display==='none'`, 5*time.Second)
+	// without Passbolt there is no OTP step: the form goes right after the
+	// passkey, with the choice made before it
+	c.navigate(t, base+path("/"))
+	c.eval(t, `(function(){window.sent="";window.agentGatePasskey={unlock:async function(){return {response:"r",prf:"p"};}};document.querySelector("#pk-unlock").addEventListener("submit",function(e){e.preventDefault();e.stopPropagation();window.sent=new URLSearchParams(new FormData(e.target)).toString();});return true;})()`, new(bool))
+	c.click(t, `#unlock-store-only`)
+	c.screenshot(t, "07a-unlock-without-passbolt")
+	c.click(t, `.btn-unlock`)
+	c.waitTrue(t, `window.sent.indexOf("store_only=1")>=0&&window.sent.indexOf("otp=")<0&&document.querySelector("#otp").disabled`, 5*time.Second)
 	c.navigate(t, base+path("/")) // a live update does not replace a form in use
 	c.waitTrue(t, `document.querySelector('[data-live-ind]').getAttribute('data-state') === 'on'`, 5*time.Second)
 	c.screenshot(t, "07-access-locked-live")

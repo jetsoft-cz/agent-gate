@@ -84,8 +84,8 @@ func (e *lvEnv) enroll(t *testing.T, p access.Principal, a *passkeytest.Authenti
 func (e *lvEnv) unlock(t *testing.T, p access.Principal, a *passkeytest.Authenticator) (int, error) {
 	t.Helper()
 	ctx := context.Background()
-	proof := vaultProof(t, p, a, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, p, LevelRW) })
-	return e.g.ActivateWithPasskey(ctx, p, proof, "", 0, OpenAll, LevelRW)
+	proof := vaultProof(t, p, a, func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, p, LevelRW, false) })
+	return e.g.ActivateWithPasskey(ctx, p, proof, "", 0, OpenAll, LevelRW, false)
 }
 
 func (e *lvEnv) active(t *testing.T, p access.Principal) bool {
@@ -116,7 +116,7 @@ func TestLocalVaultLifecycle(t *testing.T) {
 	e.register(t, alice, a, "laptop")
 
 	// Not enrolled: no ceremony is even offered.
-	if _, _, err := e.g.BeginVaultUnlock(ctx, alice, LevelRW); code(err) != CodeForbidden {
+	if _, _, err := e.g.BeginVaultUnlock(ctx, alice, LevelRW, false); code(err) != CodeForbidden {
 		t.Fatalf("unlock before enrolment: %v", err)
 	}
 	e.enroll(t, alice, a)
@@ -125,7 +125,7 @@ func TestLocalVaultLifecycle(t *testing.T) {
 		t.Fatalf("after enrolment: %+v", va)
 	}
 	// Enrolled, not granted: still nothing to unlock with.
-	if _, _, err := e.g.BeginVaultUnlock(ctx, alice, LevelRW); code(err) != CodeForbidden {
+	if _, _, err := e.g.BeginVaultUnlock(ctx, alice, LevelRW, false); code(err) != CodeForbidden {
 		t.Fatalf("unlock before the grant: %v", err)
 	}
 	// A second enrolment of the same passkey changes nothing.
@@ -177,45 +177,45 @@ func TestLocalVaultRefusals(t *testing.T) {
 	if _, err := e.store.GrantWithRecovery(e.recovery, alice.OID, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	begin := func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, alice, LevelRW) }
+	begin := func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, alice, LevelRW, false) }
 
 	// One use per ceremony.
 	proof := vaultProof(t, alice, a, begin)
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll, LevelRW); err != nil {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll, LevelRW, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.g.Lock(ctx, alice); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll, LevelRW); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll, LevelRW, false); code(err) != CodePasskeyFailed {
 		t.Fatalf("reused ceremony: %v", err)
 	}
 
 	// A valid assertion with the wrong key material opens nothing.
 	proof = vaultProof(t, alice, a, begin)
 	proof.PRF = other.PRF(t, mustOptions(t, begin))
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll, LevelRW); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll, LevelRW, false); code(err) != CodePasskeyFailed {
 		t.Fatalf("wrong PRF output: %v", err)
 	}
 	// No key material at all.
 	proof = vaultProof(t, alice, a, begin)
 	proof.PRF = ""
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll, LevelRW); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll, LevelRW, false); code(err) != CodePasskeyFailed {
 		t.Fatalf("no PRF output: %v", err)
 	}
 	// Somebody else's ceremony.
 	proof = vaultProof(t, alice, a, begin)
-	if _, err := e.g.ActivateWithPasskey(ctx, erin, proof, "", 0, OpenAll, LevelRW); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, erin, proof, "", 0, OpenAll, LevelRW, false); code(err) != CodePasskeyFailed {
 		t.Fatalf("another person's ceremony: %v", err)
 	}
 	// A ceremony of another purpose: an enrolment is not an unlock …
 	proof = vaultProof(t, alice, a, func() ([]byte, []byte, error) { return e.g.BeginVaultEnroll(ctx, alice) })
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll, LevelRW); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, proof, "", 0, OpenAll, LevelRW, false); code(err) != CodePasskeyFailed {
 		t.Fatalf("enrolment ceremony as unlock: %v", err)
 	}
 	// … and an approval ceremony is not one either (nor the other way round).
 	ap := e.proofFor(t, alice, mustUnlockBinding(t, LevelRW), a)
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, &VaultProof{Pending: ap.Pending, Response: ap.Response, PRF: a.PRF(t, mustOptions(t, begin))}, "", 0, OpenAll, LevelRW); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, &VaultProof{Pending: ap.Pending, Response: ap.Response, PRF: a.PRF(t, mustOptions(t, begin))}, "", 0, OpenAll, LevelRW, false); code(err) != CodePasskeyFailed {
 		t.Fatalf("approval ceremony as unlock: %v", err)
 	}
 	svc, err := e.g.passkeyService()
@@ -343,7 +343,7 @@ func TestLocalVaultGrantAndRemove(t *testing.T) {
 	if e.active(t, erin) {
 		t.Fatal("erin is still active after being removed from the store")
 	}
-	if _, _, err := e.g.BeginVaultUnlock(ctx, erin, LevelRW); code(err) != CodeForbidden {
+	if _, _, err := e.g.BeginVaultUnlock(ctx, erin, LevelRW, false); code(err) != CodeForbidden {
 		t.Fatalf("unlock after removal: %v", err)
 	}
 	if _, err := e.g.Passkeys(erin); err != nil {
@@ -359,10 +359,10 @@ func TestLocalVaultNotSetUp(t *testing.T) {
 	if e.g.VaultAccess(alice).Local {
 		t.Fatal("a store without SetLocalVault")
 	}
-	if _, _, err := e.g.BeginVaultUnlock(ctx, alice, LevelRW); code(err) != CodeUnavailable {
+	if _, _, err := e.g.BeginVaultUnlock(ctx, alice, LevelRW, false); code(err) != CodeUnavailable {
 		t.Fatalf("begin: %v", err)
 	}
-	if _, err := e.g.ActivateWithPasskey(ctx, alice, &VaultProof{}, "", 0, OpenAll, LevelRW); code(err) != CodeUnavailable {
+	if _, err := e.g.ActivateWithPasskey(ctx, alice, &VaultProof{}, "", 0, OpenAll, LevelRW, false); code(err) != CodeUnavailable {
 		t.Fatalf("activate: %v", err)
 	}
 	if _, _, err := e.g.BeginVaultEnroll(ctx, alice); code(err) != CodeUnavailable {
@@ -406,7 +406,7 @@ func TestLocalVaultCreation(t *testing.T) {
 	if _, err := e.g.FinishVaultEnroll(ctx, alice, &VaultProof{Pending: []byte("x"), Response: []byte("y"), PRF: "z"}); code(err) != CodeForbidden {
 		t.Fatalf("member finishing an enrolment before the store: %v", err)
 	}
-	if _, _, err := e.g.BeginVaultUnlock(ctx, boss, LevelRW); code(err) != CodeUnavailable {
+	if _, _, err := e.g.BeginVaultUnlock(ctx, boss, LevelRW, false); code(err) != CodeUnavailable {
 		t.Fatalf("unlock before the store: %v", err)
 	}
 	if _, err := e.store.Info(); err == nil {
@@ -446,7 +446,7 @@ func TestLocalVaultCreation(t *testing.T) {
 	if res := enroll(boss2, ac); res.Created || res.RecoveryKey != "" || res.Already {
 		t.Fatalf("second administrator: %+v", res)
 	}
-	if _, _, err := e.g.BeginVaultUnlock(ctx, boss2, LevelRW); code(err) != CodeForbidden {
+	if _, _, err := e.g.BeginVaultUnlock(ctx, boss2, LevelRW, false); code(err) != CodeForbidden {
 		t.Fatalf("second administrator unlock: %v", err)
 	}
 	// Members enrol now, and the recovery key opens the store for them.
@@ -535,7 +535,7 @@ func TestLocalVaultRemoveLastHolder(t *testing.T) {
 
 func mustUnlockBinding(t *testing.T, level Level) passkey.Binding {
 	t.Helper()
-	b, err := unlockBinding(level)
+	b, err := unlockBinding(level, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -550,27 +550,27 @@ func TestUnlockLevelBoundToCeremony(t *testing.T) {
 	e := newLocalVaultEnv(t)
 	ctx := context.Background()
 	beginAt := func(l Level) func() ([]byte, []byte, error) {
-		return func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root, l) }
+		return func() ([]byte, []byte, error) { return e.g.BeginVaultUnlock(ctx, root, l, false) }
 	}
 	proof := vaultProof(t, root, e.rootKey, beginAt(LevelRO))
-	if _, err := e.g.ActivateWithPasskey(ctx, root, proof, "", 0, OpenAll, LevelRW); code(err) != CodePasskeyFailed {
+	if _, err := e.g.ActivateWithPasskey(ctx, root, proof, "", 0, OpenAll, LevelRW, false); code(err) != CodePasskeyFailed {
 		t.Fatalf("begun read-only, finished read + write: %v", err)
 	}
 	if e.active(t, root) || e.g.vault.Loaded() {
 		t.Fatal("a ceremony begun read-only unlocked read + write")
 	}
-	if _, _, err := e.g.BeginVaultUnlock(ctx, root, vault.LevelNone); code(err) != CodeBadRequest {
+	if _, _, err := e.g.BeginVaultUnlock(ctx, root, vault.LevelNone, false); code(err) != CodeBadRequest {
 		t.Fatalf("begin without a level: %v", err)
 	}
 	proof = vaultProof(t, root, e.rootKey, beginAt(LevelRO))
-	if _, err := e.g.ActivateWithPasskey(ctx, root, proof, "", 0, OpenAll, LevelRO); err != nil {
+	if _, err := e.g.ActivateWithPasskey(ctx, root, proof, "", 0, OpenAll, LevelRO, false); err != nil {
 		t.Fatal(err)
 	}
 	if !e.g.vault.Loaded() || e.g.vault.Level(root.OID) != LevelRO {
 		t.Fatalf("read-only unlock: level %v", e.g.vault.Level(root.OID))
 	}
 	proof = vaultProof(t, root, e.rootKey, beginAt(LevelRW))
-	if _, err := e.g.ActivateWithPasskey(ctx, root, proof, "", 0, OpenAll, LevelRW); err != nil {
+	if _, err := e.g.ActivateWithPasskey(ctx, root, proof, "", 0, OpenAll, LevelRW, false); err != nil {
 		t.Fatal(err)
 	}
 	if e.g.vault.Level(root.OID) != LevelRW {
