@@ -844,6 +844,7 @@ func TestLiveScript(t *testing.T) {
     if (n && EVENTS_RE.test(n)) { q += "&events=" + n; }
     var s = params.get("q");
     if (s) { q += "&q=" + encodeURIComponent(s); }
+    if (params.get("raw") === "1") { q += "&raw=1"; }
     return location.pathname + q;
   }`) || !strings.Contains(code, "var EVENTS_RE = /^[0-9]{1,4}$/;") {
 		t.Error("fragURL")

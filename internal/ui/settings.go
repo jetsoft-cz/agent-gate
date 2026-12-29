@@ -53,7 +53,8 @@ max_ttl     = "8h"
 default_ttl = "1h"
 
 [audit]
-# forward = "tcp+tls://logs.example.net:6514"
+# forward = "syslog+tls://logs.example.net:6514"
+# forward_content = true   # also send bodies, files and outputs (default: they stay in the local log)
 `},
 	{Kind: config.KindPassbolt, Title: "Passbolt connection", Icon: "plug", Singleton: true,
 		Help:    "Optional: credentials are also loaded from this Passbolt folder at every unlock (the account key is a record of the secret store). Remove it to use the secret store alone.",

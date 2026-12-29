@@ -832,7 +832,7 @@ func TestStylesheetKeepsContentVerbatim(t *testing.T) {
 	}
 	// text-overflow only on the one-line rows of lists that are not an
 	// approval surface (the whole text is one click away there)
-	ellipsisOK := map[string]bool{".hist-line": true, ".ev-table td.ev-clip": true}
+	ellipsisOK := map[string]bool{".hist-line": true, ".hist-reason": true, ".ev-table td.ev-clip": true}
 	for _, m := range regexp.MustCompile(`([^{}]+)\{([^{}]*)\}`).FindAllStringSubmatch(css, -1) {
 		if sel := strings.TrimSpace(m[1]); strings.Contains(m[2], "text-overflow") && !ellipsisOK[sel] {
 			t.Errorf("rule %q uses text-overflow", sel)

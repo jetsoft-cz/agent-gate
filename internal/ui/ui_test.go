@@ -465,7 +465,7 @@ func TestRWApproveInUI(t *testing.T) {
 	}
 	waitFinal(t, e, alice, r.ID)
 	_, body = b.get(t, "/rw/"+r.ID)
-	if !strings.Contains(body, "approved – running") || !strings.Contains(body, "approved by Alice") || strings.Contains(body, "Approve and run") {
+	if !strings.Contains(body, "approved – running") || !strings.Contains(body, "Approved by <strong>Alice</strong>") || !strings.Contains(body, "with passkey") || strings.Contains(body, "Approve and run") {
 		t.Fatalf("detail after approve: %s", body)
 	}
 	if e.backend() != 1 {

@@ -30,6 +30,10 @@ package ui
 const rwCard = `{{define "rwtitle"}}{{if eq .Kind "http"}}{{icon "globe"}}{{else}}{{icon "terminal"}}{{end}}<span class="vh">Write request to </span><span class="tname">{{.Target}}</span>{{end}}
 {{- define "steplabel"}}{{if .Put}}{{icon "file-text"}}{{else if .HTTP}}{{icon "globe"}}{{else}}{{icon "terminal"}}{{end}}{{if gt .Total 1}}<span class="step-no">{{.N}}/{{.Total}}</span>{{end}}{{if .Put}}put_file{{else if .HTTP}}http{{else}}ssh{{end}}{{end}}
 {{- define "longnote"}}{{if .Long}}<p class="long-note">{{icon "arrow-down"}}<span><strong>Long content: {{.Lines}} lines in total.</strong> Shown in a scrollable box – scroll inside it to read all of it.</span></p>{{end}}{{end}}
+{{- define "wholenote"}}{{if .Whole}}<p class="long-note">{{icon "arrow-down"}}<span><strong>Only the beginning is shown here.</strong> <a href="{{.Whole}}">All of it is on the request's own page</a>.</span></p>{{end}}{{end}}
+{{- define "decision"}}{{if .DecidedBy}}<p class="rw-decision">{{if eq .State "rejected"}}{{icon "ban"}}Rejected{{else}}{{icon "check"}}Approved{{end}} by <strong>{{.DecidedBy}}</strong> at <span class="time">{{lt .DecidedAt}}</span>{{if .DecidedWith}} – {{.DecidedWith}}{{end}}</p>
+{{else if eq .State "expired"}}<p class="rw-decision">{{icon "hourglass"}}Nobody decided it in time; nothing was run.</p>
+{{else if eq .State "undecided"}}<p class="rw-decision">{{icon "info"}}No decision is recorded: the gate stopped while the request was waiting, or it expired. Nothing was run.</p>{{end}}{{end}}
 {{- define "rwcard"}}<article class="card rw{{if .Pending}} rw-pending{{end}}" aria-labelledby="rw-{{.ID}}-h" data-rid="{{.ID}}" data-state="{{.State}}" data-results="{{.ResultCount}}">
 <div class="rw-head">{{if .Detail}}<h2 id="rw-{{.ID}}-h">{{template "rwtitle" .}}</h2>{{else}}<h3 id="rw-{{.ID}}-h">{{template "rwtitle" .}}</h3>{{end}}
 {{template "badge" (badge "kind" .Kind)}}{{if not .Own}}<span class="requester">{{icon "user"}}<span class="vh">requested by </span>{{.Requester}}</span>{{end}}
@@ -38,16 +42,18 @@ const rwCard = `{{define "rwtitle"}}{{if eq .Kind "http"}}{{icon "globe"}}{{else
 <div class="agent agent-reason" role="group" aria-label="Reason, written by the agent">
 <div class="agent-label">{{icon "message"}}Reason <span class="note note-wide">– written by the agent, not checked by the gate</span></div>
 <p class="reason">{{.Reason}}</p></div>
+{{template "decision" .}}
+{{if .Partial}}<p class="muted small">{{icon "info"}}Recorded before the audit log held whole requests: HTTP headers and bodies, file contents and the end of long commands are missing.</p>{{end}}
 {{range .Steps}}<section class="step" aria-label="Step {{.N}} of {{.Total}}">
 {{if .Put}}{{template "putstep" .}}{{else}}
 {{if .Prefix}}<p class="legend">{{icon "shield"}}<span class="fixed-sample">highlighted</span>: fixed by policy (rw filter {{.PrefixFilter}}), sent before the command</p>{{end}}
 {{template "longnote" .}}<div class="agent"><div class="agent-label">{{template "steplabel" .}} <span class="note note-wide">– exactly what is sent{{if .Prefix}}; everything not highlighted was written by the agent{{else}}; written by the agent{{end}}</span></div>
 {{if .Long}}<div class="scrollbox" tabindex="0" role="region" aria-label="Content of step {{.N}}, {{.Lines}} lines, scrollable">{{end}}<pre class="code">
-{{if .Prefix}}<span class="fixed" title="fixed by policy (rw filter {{.PrefixFilter}})">{{.Prefix}}</span> {{end}}{{.Text}}</pre>{{if .Long}}</div>{{end}}</div>{{end}}
+{{if .Prefix}}<span class="fixed" title="fixed by policy (rw filter {{.PrefixFilter}})">{{.Prefix}}</span> {{end}}{{.Text}}</pre>{{if .Long}}</div>{{end}}</div>{{template "wholenote" .}}{{end}}
 {{with .Result}}<div class="result">{{if .OK}}{{template "badge" (badge "result" "ok")}}{{else if .Unknown}}{{template "badge" (badge "result" "unknown")}}{{else}}{{template "badge" (badge "result" "failed")}}{{end}}{{if .Summary}} <span class="mono">{{.Summary}}</span>{{end}}{{if .Error}} <span class="wrap">{{.Error}}</span>{{end}}</div>
 {{if .Output}}<div class="agent"><div class="agent-label">{{icon "file-text"}}Output <span class="note note-wide">– from the target, masked by the gate{{if .Truncated}}; truncated by the gate{{end}}</span></div><div class="output-scroll"><pre class="code">
 {{.Output}}{{if .Truncated}}
-… (truncated){{end}}</pre></div></div>{{end}}{{end}}
+… (truncated){{end}}</pre></div></div>{{template "wholenote" .}}{{end}}{{end}}
 </section>{{end}}
 <div class="rw-foot">
 <details class="rw-details"{{if .Open}} open{{end}}><summary class="disclosure">{{icon "info"}}Details</summary>
@@ -55,13 +61,12 @@ const rwCard = `{{define "rwtitle"}}{{if eq .Kind "http"}}{{icon "globe"}}{{else
 <div><dt>Requested by</dt><dd>{{.Requester}}</dd></div>
 <div><dt>Created</dt><dd><span class="time">{{lt .Created}}</span></dd></div>
 {{if .Pending}}<div><dt>Expires</dt><dd><span class="time">{{lt .Expires}}</span></dd></div>{{end}}
-{{if .DecidedBy}}<div><dt>Decision</dt><dd>{{if eq .State "rejected"}}rejected{{else}}approved{{end}} by {{.DecidedBy}} at <span class="time">{{lt .DecidedAt}}</span></dd></div>{{end}}
 {{if .Filters}}<div><dt>rw filter</dt><dd>{{range $i, $f := .Filters}}{{if $i}}, {{end}}<span class="mono">{{$f}}</span>{{end}}</dd></div>{{end}}
 {{if or .Passkey .NeedsPasskey}}<div><dt>Approval</dt><dd>{{template "badge" (badge "passkey" "required")}}</dd></div>{{else if .CanApprove}}<div><dt>Approval</dt><dd>{{template "badge" (badge "passkey" "not-required")}}</dd></div>{{end}}
 <div><dt>Request</dt><dd><a class="rw-id" href="{{path "/rw/"}}{{.ID}}">{{.ID}}</a></dd></div>
 {{if .Session}}<div><dt>Agent session</dt><dd class="mono">{{printf "%.8s" .Session}}</dd></div>{{end}}
 {{if .Source}}<div><dt>Submitted from</dt><dd class="mono">{{.Source}}</dd></div>{{end}}
-<div class="full"><dt>Content hash (sha256)</dt><dd class="mono">{{.Hash}}</dd></div>
+{{if .Hash}}<div class="full"><dt>Content hash (sha256)</dt><dd class="mono">{{.Hash}}</dd></div>{{end}}
 {{if .Note}}<div class="full"><dt>Note with the decision</dt><dd><span class="excerpt">{{.Note}}</span></dd></div>{{end}}
 </dl>
 {{range .Steps}}{{if .Put}}{{template "putfacts" .}}{{end}}{{end}}
@@ -92,10 +97,11 @@ const rwCard = `{{define "rwtitle"}}{{if eq .Kind "http"}}{{icon "globe"}}{{else
 const putStep = `{{define "putstep"}}{{$s := .}}{{with .Put}}<div class="agent" role="group" aria-label="File named by the agent">
 <div class="agent-label">{{template "steplabel" $s}} <span class="note note-wide">– file named by the agent; the gate fetched the content from git itself</span></div>
 <p class="put-summary"><span class="mono">{{.Path}}</span> <span class="put-sep">at</span> <span class="mono">{{printf "%.12s" .Commit}}</span> <span class="put-sep">→</span> <span class="mono">{{.Dest}}</span></p></div>
-{{if .Released}}<p class="muted small">The content of this request is no longer held by the gate (released when the request ended).</p>
-{{else if .FullOpen}}<details class="full-content" open><summary class="disclosure">{{icon "file-text"}}New content {{template "putchange" .}}<span class="muted small">{{if .TooLarge}}too many changes for a diff{{else if .Identical}}no visible difference (masking hid it){{else}}the current file is binary or too large to show{{end}}</span></summary>
+{{if .Released}}<p class="muted small">The content of this request is no longer held in memory (released when the request ended); the audit log has it – open the request from History.</p>
+{{else if .FullOpen}}<details class="full-content" open><summary class="disclosure">{{icon "file-text"}}New content {{template "putchange" .}}<span class="muted small">{{if .TooLarge}}too many changes for a diff{{else if .Identical}}no visible difference (masking hid it){{else if .FromLog}}from the audit log{{else}}the current file is binary or too large to show{{end}}</span></summary>
 {{if .TooLarge}}<p class="diff-empty">Too many changes to show a difference – review the full new content below.</p>
 {{else if .Identical}}<p class="diff-empty">No difference is visible because masking hid it – review the full new content below.</p>
+{{else if .FromLog}}{{if not .New}}<p class="diff-empty">It replaced a file of {{.OldSize}}; the log keeps only the hash of that one (under Details).</p>{{end}}
 {{else}}<p class="diff-empty">The current file ({{.OldSize}}) is binary or too large to show as text; it will be replaced by the new content below.</p>{{end}}
 {{template "fullcontent" $s}}</details>
 {{else}}<details class="diff-disclosure"{{if $s.Open}} open{{end}}><summary class="disclosure">{{icon "file-text"}}View diff {{template "putchange" .}}<span class="diff-stat"><span class="diff-add-n">+{{.Added}}</span> <span class="diff-del-n">−{{.Removed}}</span><span class="vh"> lines</span></span></summary>
@@ -112,7 +118,7 @@ const putStep = `{{define "putstep"}}{{$s := .}}{{with .Put}}<div class="agent" 
 {{- define "fullcontent"}}{{template "longnote" .}}<div class="agent" role="group" aria-label="Full new content">
 <div class="agent-label">{{icon "file-text"}}Full new content <span class="note note-wide">– {{if .Put.Inline}}sent by the agent, not from git{{else}}from git, commit {{printf "%.12s" .Put.Commit}}{{end}}; exactly what will be written ({{.Put.NewSize}})</span></div>
 {{if .Long}}<div class="scrollbox" tabindex="0" role="region" aria-label="Full new content of step {{.N}}, {{.Lines}} lines, scrollable">{{end}}<pre class="code">
-{{.Put.Full}}</pre>{{if .Long}}</div>{{end}}</div>{{end}}
+{{.Put.Full}}</pre>{{if .Long}}</div>{{end}}</div>{{template "wholenote" .}}{{end}}
 {{- define "putfacts"}}{{$s := .}}{{with .Put}}<div class="put-facts">
 <p class="sub">{{template "steplabel" $s}}: the file</p>
 <div class="agent" role="group" aria-label="File named by the agent">

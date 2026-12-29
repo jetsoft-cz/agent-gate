@@ -258,6 +258,7 @@ func New(cfg *config.Config, v *vault.Vault, d *access.Decider) *Gate {
 	v.OnEnd(func() { g.hub.Lock(); g.pol.dropKey() })
 	g.unauth = ratelimit.NewBudget[struct{}](unauthBudget, unauthWindow, 1, func() time.Time { return g.now() })
 	d.Store().OnReload(g.assignmentsReloaded)
+	g.Queue.Watch(g.requestExpired)
 	return g
 }
 

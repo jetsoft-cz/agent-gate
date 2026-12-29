@@ -569,6 +569,7 @@ to a receiver the gate cannot rewrite **before more than one person uses the gat
 [audit]
 forward    = "syslog+tls://logs.example.com:6514"   # or syslog+tcp://host:port, syslog+udp://host:port; absent = off
 forward_ca = "/etc/agent-gate/log-ca.pem"            # optional CA bundle (syslog+tls only); default: system roots
+# forward_content = true                             # default false: the content stays in the local files (below)
 ```
 
 The CA file must exist in the container (mount it) – a bad path is reported as a forwarding error. Forwarding acts from the start, even
@@ -576,8 +577,16 @@ before the seal is verified. The audit log goes to files in `AGENT_GATE_AUDIT_DI
 to stderr, which the platform's log stream collects. The audit log is not written to stdout.
 
 - **Format:** one record = one RFC 5424 message, facility `authpriv`; severity `warning` for `denied` and `warning`
-  records, `err` for `error`, `info` otherwise; APP-NAME `agent-gate`, MSGID the record type, no structured data; the MSG is exactly the
-  JSON line of the local file (masked and size-capped).
+  records, `err` for `error`, `info` otherwise; APP-NAME `agent-gate`, MSGID the record type, no structured data; the MSG is the
+  JSON record (masked).
+- **Content stays local by default.** The local log holds every write whole: the reason, all steps with headers, bodies and files, the
+  decision, and every output. The forwarded copy leaves out the steps and the outputs of all records (also of reads); it keeps who, when,
+  target, reason, the summary of the steps (ssh commands, method and path), how it was approved and the result codes, and says
+  `"content_omitted": true` with `record_sha256`, the SHA-256 of the line in the local file (without its newline) – so a local record can
+  be checked against the receiver. `forward_content = true` sends the content too; a record over 64 KiB is then cut, flagged
+  `"truncated": true` and also has `record_sha256`.
+- **What the local log may hold:** only values the gate has loaded are masked. A new password in a request body is in the local log as
+  sent. Protect the volume and its backups accordingly.
 - **Framing over TCP and TLS is octet counting** (RFC 6587 §3.4.1) – the receiver must support it and accept messages up to about
   65 KiB (rsyslog's default limit is 8 KiB – raise `maxMessageSize`). Over UDP each record is one datagram of at most 2048 bytes; a
   longer record is re-serialized with its text fields cut and `"truncated": true`. Prefer TLS.
@@ -693,7 +702,7 @@ If the recovery key is lost while somebody can still unlock: nothing is lost yet
 **Upgrading.** Take the new release's image by digest ([releasing.md](releasing.md)), update the app, restart. The restart ends every activation (§11):
 tell the people who are unlocked first. The stored files are read by the new version; a policy that no longer validates under a
 stricter rule is not put into effect and Settings says so. **Going back to a version before 1.4** with a target in mode `http-rules`
-makes the whole stored policy invalid for it (the gate then runs with an empty one): change those targets to `http-get` first. Runners are upgraded separately, by the site's people.
+makes the whole stored policy invalid for it (the gate then runs with an empty one): change those targets to `http-get` first. The same holds for `forward_content` in `[audit]` (since 1.4.1): remove it before going back. Runners are upgraded separately, by the site's people.
 
 **Coming from the VM variant** (before 0006): nothing migrates by itself. The old `agent-gate.toml` imports as policy (§6; the removed
 keys `[approval]`, `ui_targets`, `[vault]` are dropped with notes or refused with a message saying what replaced them; a target's `approval_passkey` takes only `"required"`);

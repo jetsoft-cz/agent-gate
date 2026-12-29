@@ -18,33 +18,38 @@ func loadBootstrap(path string) (*config.Config, error) {
 }
 
 // forwarding is audit forwarding as the policy says: the forwarder is
-// replaced when the policy's [audit] forward or forward_ca changes, and
+// replaced when the policy's [audit] settings change, and
 // removed when they are cleared (or the policy's seal does not match).
 type forwarding struct {
 	log *audit.Log
 
 	mu      sync.Mutex
 	url, ca string
+	content bool
 	fw      *audit.Forwarder
 }
 
-func (f *forwarding) set(url, ca string) {
+func (f *forwarding) set(url, ca string, content bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if url == f.url && ca == f.ca {
+	if url == f.url && ca == f.ca && content == f.content {
 		return
 	}
 	old := f.fw
-	f.url, f.ca, f.fw = url, ca, nil
+	f.url, f.ca, f.content, f.fw = url, ca, content, nil
 	if url != "" {
-		fw, err := audit.NewForwarder(audit.ForwardOptions{URL: url, CAFile: ca, Report: f.log.Record})
+		fw, err := audit.NewForwarder(audit.ForwardOptions{URL: url, CAFile: ca, Content: content, Report: f.log.Record})
 		if err != nil {
 			// validated with the policy; a CA file that went missing since
 			log.Printf("warning: audit forwarding to %s cannot start: %v", url, err)
 			f.log.Record(audit.Event{Type: audit.TypeError, Code: "audit_forward", Message: "audit forwarding cannot start: " + err.Error()})
 		} else {
 			f.fw = fw
-			log.Printf("agent-gate: audit records are forwarded to %s", url)
+			what := "without the content of writes and outputs"
+			if content {
+				what = "with the content of writes and outputs"
+			}
+			log.Printf("agent-gate: audit records are forwarded to %s, %s", url, what)
 		}
 	} else if old != nil {
 		log.Printf("agent-gate: audit forwarding is off")

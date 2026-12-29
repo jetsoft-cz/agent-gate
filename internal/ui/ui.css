@@ -18,9 +18,9 @@
  *
  * The one exception to "no text-overflow" are the one-line rows of lists
  * that are not an approval surface – the first line of a finished request
- * (.hist-line) and the event rows (.ev-table td.ev-clip): they end in "…"
+ * (.hist-reason, .hist-line) and the event rows (.ev-table td.ev-clip): they end in "…"
  * where the space ends, and the whole text is one click away (the row's
- * disclosure, the expanded event row). Only these two selectors may use it
+ * disclosure, the expanded event row). Only these selectors may use it
  * (tested).
  */
 
@@ -734,18 +734,23 @@ td.diff-text {
 .hist-sum:hover { background: var(--surface-2); }
 .hist-state { flex: none; }
 .hist-sum .tname, .hist-sum .requester { flex: none; white-space: nowrap; }
-/* one line: the command takes the free space and ends in "…" */
-.hist-cmd { flex: 1 1 0; min-width: 0; display: flex; flex-wrap: nowrap; align-items: baseline; gap: 2px 6px; }
+/* two lines – what the agent said it is for, and the command – that take the
+   free space and each end in "…" */
+.hist-what { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.hist-reason { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hist-cmd { min-width: 0; display: flex; flex-wrap: nowrap; align-items: baseline; gap: 2px 6px; }
 .hist-line { min-width: 0; background: var(--agent-bg); border-color: var(--agent-border); color: var(--text); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .hist-more { flex: none; white-space: nowrap; font-size: var(--fs-xs); color: var(--text-muted); font-weight: 600; }
 @media (max-width: 640px) {
   .hist-sum { flex-wrap: wrap; }
-  .hist-cmd { flex-basis: 100%; }
+  .hist-what { flex-basis: 100%; }
 }
 .hist-when { font-size: var(--fs-xs); color: var(--text-muted); white-space: nowrap; }
 .hist-when .time { font-size: var(--fs-xs); }
 .hist-link { position: absolute; top: 4px; right: 6px; display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: var(--radius-sm); color: var(--link); }
 .hist-link:hover { background: var(--surface-2); }
+.rw-decision { margin: var(--sp-2) 0; }
+.rw-decision .icon { margin-right: 4px; vertical-align: -3px; }
 .hist-item > .card { margin: 0; border: 0; border-top: 1px dashed var(--border); border-radius: 0; box-shadow: none; background: transparent; }
 
 /* ── events: one line each, a click shows the whole record ───────────── */

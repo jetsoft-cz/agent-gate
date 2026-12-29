@@ -242,6 +242,7 @@ var badgeTable = map[string]map[string]badgeView{
 		approval.Unknown:  {toneWarning, "alert-triangle", "result unknown"},
 		approval.Rejected: {toneNeutral, "ban", "rejected"},
 		approval.Expired:  {toneNeutral, "hourglass", "expired"},
+		stateUndecided:    {toneNeutral, "info", "not decided"},
 	},
 	"right": {
 		"none":        {toneNeutral, "minus", "none"},
@@ -311,6 +312,7 @@ var badgeTable = map[string]map[string]badgeView{
 		audit.TypeRO:                {toneNeutral, "eye", audit.TypeRO},
 		audit.TypeRWRequest:         {toneInfo, "send", audit.TypeRWRequest},
 		audit.TypeRWDecision:        {toneInfo, "check", audit.TypeRWDecision},
+		audit.TypeRWExpired:         {toneNeutral, "hourglass", audit.TypeRWExpired},
 		audit.TypeRWResult:          {toneNeutral, "play", audit.TypeRWResult},
 		audit.TypeLogin:             {toneNeutral, "log-in", audit.TypeLogin},
 		audit.TypeAssignment:        {toneInfo, "users", audit.TypeAssignment},
@@ -453,6 +455,7 @@ func clip(n int, s string) string {
 var funcs = template.FuncMap{
 	"path": path, "scripts": scripts, "assets": func() template.HTML { return assetTags }, "livescript": func() template.HTML { return liveScriptTag },
 	"evkey": eventKey,
+	"reqid": idPattern.MatchString, // a request id (links to its page)
 	"icon":  icon, "badge": badge, "badgeText": badgeText, "grant": grant, "alert": alert,
 	"ts": ts, "hm": hm, "clip": clip, "firstLine": firstLine,
 	"lt": func(v any) template.HTML { return localTime(v, false) }, "lthm": func(v any) template.HTML { return localTime(v, true) },

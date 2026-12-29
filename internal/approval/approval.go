@@ -146,6 +146,7 @@ type Request struct {
 	DecidedBy     string       `json:"decided_by,omitempty"` // display label
 	DecidedByOID  string       `json:"decided_by_oid,omitempty"`
 	DecidedAt     *time.Time   `json:"decided_at,omitempty"`
+	DecidedWith   string       `json:"-"`              // how it was approved (passkey or click), for the UI and the audit log only
 	Note          string       `json:"note,omitempty"` // rejection note
 	Results       []StepResult `json:"results,omitempty"`
 }
@@ -393,6 +394,7 @@ func (q *Queue) notify(id string) {
 type Person struct {
 	OID  string
 	Name string
+	With string // Approve: how they approved, in words (Request.DecidedWith)
 }
 
 // Targets returns every target the request touches (today one per request;
@@ -519,7 +521,7 @@ func (q *Queue) Approve(id, hash string, by Person) (*Request, error) {
 		return nil, ErrHash
 	}
 	now := q.now()
-	r.State, r.DecidedBy, r.DecidedByOID, r.DecidedAt = Running, by.Name, by.OID, &now
+	r.State, r.DecidedBy, r.DecidedByOID, r.DecidedAt, r.DecidedWith = Running, by.Name, by.OID, &now, by.With
 	q.notify(id)
 	q.changed(r)
 	return clone(r), nil

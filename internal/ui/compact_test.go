@@ -47,7 +47,7 @@ func cardOf(t *testing.T, page, id string) string {
 // quotedRegions are the only places agent-supplied text may appear: the
 // reason, the code blocks, the put_file summary line and quoted facts, the
 // diff, and the first line of a history row (shown in the quoted style).
-var quotedRegions = regexp.MustCompile(`(?s)<p class="reason">.*?</p>|<pre class="code">.*?</pre>|<p class="put-summary">.*?</p>|<dl class="facts quoted">.*?</dl>|<table class="diff">.*?</table>|<code class="hist-line">.*?</code>`)
+var quotedRegions = regexp.MustCompile(`(?s)<p class="reason">.*?</p>|<pre class="code">.*?</pre>|<p class="put-summary">.*?</p>|<dl class="facts quoted">.*?</dl>|<table class="diff">.*?</table>|<code class="hist-line">.*?</code>|<span class="hist-reason"><span class="vh">reason: </span>[^<]*</span>`)
 
 // Every quoted region sits in a labelled quoted block (or is the history
 // line, styled as quoted).
@@ -56,7 +56,7 @@ func checkQuotedLabelled(t *testing.T, name, page string) {
 	for _, loc := range quotedRegions.FindAllStringIndex(page, -1) {
 		before := page[max(0, loc[0]-1500):loc[0]]
 		region := page[loc[0]:loc[1]]
-		if strings.HasPrefix(region, `<code class="hist-line">`) {
+		if strings.HasPrefix(region, `<code class="hist-line">`) || strings.HasPrefix(region, `<span class="hist-reason">`) {
 			continue
 		}
 		if !(strings.Contains(before, `<div class="agent"`) || strings.Contains(before, `<div class="agent agent-reason"`)) || !strings.Contains(before, `<div class="agent-label">`) {

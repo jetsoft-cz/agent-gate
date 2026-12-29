@@ -2,8 +2,10 @@ package audit
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -25,8 +27,14 @@ import (
 //   - One record = one RFC 5424 message: facility authpriv (10), severity
 //     warning for denied and warning records, err for error records, info
 //     otherwise; APP-NAME "agent-gate", PROCID the process id, MSGID the record
-//     type, no structured data, MSG the JSON line of the local file (already
-//     masked and size-capped), without a BOM.
+//     type, no structured data, MSG the JSON record (already masked), without
+//     a BOM. By default the content stays in the local file: the steps of a
+//     write (headers, bodies, files) and every output are left out of the
+//     message, which then says content_omitted and has the SHA-256 of the
+//     local line (record_sha256), so that the local copy can be checked
+//     against it. The reason, the summary of the steps and the result codes
+//     are always sent. With ForwardOptions.Content the MSG is the local line,
+//     cut to MaxRecord and flagged truncated (with record_sha256) if longer.
 //   - TCP and TLS use octet-counting framing (RFC 6587 §3.4.1: "<length> <message>");
 //     the receiver must support it and accept messages up to MaxRecord plus the
 //     header (about 65 KiB). UDP sends one datagram per record, at most
@@ -119,6 +127,9 @@ func ParseForward(raw string) (scheme, addr string, err error) {
 type ForwardOptions struct {
 	URL    string // syslog+tls|tcp|udp://host:port
 	CAFile string // PEM CA bundle for syslog+tls (empty: system roots)
+	// Content also sends the steps of writes and outputs (default: only that
+	// they were left out, see above).
+	Content bool
 
 	// Report writes a local audit record about the forwarder itself
 	// (audit_forward_lost / _recovered); normally Log.Record. It is called
@@ -271,6 +282,20 @@ func severity(typ string) int {
 // Format returns the RFC 5424 message of a record (without framing): line is
 // the record's JSON line as written to the local file.
 func (f *Forwarder) Format(e Event, line []byte) []byte {
+	if !f.opt.Content {
+		if o := e.withoutContent(line); o.ContentOmitted {
+			if short, _, err := marshalWithin(o, MaxRecord); err == nil {
+				e, line = o, short
+			}
+		}
+	}
+	if len(line) > MaxRecord {
+		sum := sha256.Sum256(line)
+		e.RecordSHA256 = hex.EncodeToString(sum[:])
+		if short, _, err := marshalWithin(e, MaxRecord); err == nil {
+			line = short
+		}
+	}
 	hdr := fmt.Sprintf("<%d>1 %s %s agent-gate %s %s - ", facilityAuthpriv*8+severity(e.Type),
 		e.Time.UTC().Format("2006-01-02T15:04:05.000000Z"), f.host, f.pid, sanitizeHeader(e.Type, 32))
 	if f.scheme == SchemeUDP && len(hdr)+len(line) > MaxUDPMessage {

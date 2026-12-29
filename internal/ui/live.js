@@ -142,7 +142,7 @@
   }
 
   // the region as the page shows it: ?events=N (how many events are listed)
-  // is carried over, digits only, and History's search ?q= (encoded)
+  // is carried over, digits only, History's search ?q= (encoded) and ?raw=1
   var EVENTS_RE = /^[0-9]{1,4}$/;
   function fragURL(name) {
     var q = "?fragment=" + encodeURIComponent(name);
@@ -151,6 +151,7 @@
     if (n && EVENTS_RE.test(n)) { q += "&events=" + n; }
     var s = params.get("q");
     if (s) { q += "&q=" + encodeURIComponent(s); }
+    if (params.get("raw") === "1") { q += "&raw=1"; }
     return location.pathname + q;
   }
 

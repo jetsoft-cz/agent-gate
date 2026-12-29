@@ -446,7 +446,7 @@ func TestBrowserLive(t *testing.T) {
 		`var r=document.querySelector('[data-region="events"] tr.ev-row');r.querySelector('td.ev-clip').click();var open=r.classList.contains('ev-open')&&r.getAttribute('aria-expanded')==='true';`+
 		`r.querySelector('td.ev-clip').click();var closed=!r.classList.contains('ev-open');`+
 		`return {Times:q('time.lt').length,Unconverted:q('time.lt:not([data-local])').length,`+
-		`TallHist:q('.hist-sum').filter(function(e){return e.getBoundingClientRect().height>50;}).length,`+
+		`TallHist:q('.hist-sum').filter(function(e){return e.getBoundingClientRect().height>70;}).length,`+
 		`TallEv:q('tr.ev-row').filter(function(e){return e.getBoundingClientRect().height>50;}).length,Open:open,Closed:closed};})()`, &oneLine)
 	t.Logf("one-line rows: %+v", oneLine)
 	if oneLine.Times == 0 || oneLine.Unconverted != 0 || oneLine.TallHist != 0 || oneLine.TallEv != 0 || !oneLine.Open || !oneLine.Closed {
