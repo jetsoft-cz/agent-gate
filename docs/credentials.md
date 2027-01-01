@@ -106,7 +106,7 @@ that share both their own records with the address. An address does not say whic
 through different runners (`via`) at the same address accept the same record.
 
 Nothing else of the record is checked. Since 1.2.2 a trusted read (`ssh-trusted`, `http-trusted`), `http-get` with
-`extra_routes`, any `ro.prefix` and a target's `tls_fingerprint` need no mark in the record: they are part of the sealed
+`extra_routes`, `http-rules`, any `ro.prefix` and a target's `tls_fingerprint` need no mark in the record: they are part of the sealed
 policy, which only an administrator changes, with a passkey per change ([0006 §12.7](enhancements/0006-hosted-gate-and-runners.md#127-the-former-rules-of-ui-targets)).
 The certificate pin of `tls_fingerprint` still verifies the server; the record need not repeat it.
 

@@ -175,4 +175,7 @@ func TestKindExamplesParse(t *testing.T) {
 	if _, err := config.ParseItem(config.KindTarget, exampleSSH); err != nil {
 		t.Errorf("ssh example: %v", err)
 	}
+	if _, err := config.ParseItem(config.KindTarget, exampleRules); err != nil {
+		t.Errorf("rules example: %v", err)
+	}
 }

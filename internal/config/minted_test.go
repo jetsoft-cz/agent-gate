@@ -137,7 +137,7 @@ func TestMintedInvalid(t *testing.T) {
 			[]string{`targets.box.ro.auth must be "password" or absent (a private key) for ssh targets, got "github-app"`, "targets.box.ro: app_id / permissions are minted-credential settings of http targets"}},
 		{"unknown auth", `auth = "github-app", credential = "github-app-key", app_id = "123456", installation_id = "7890", permissions = { contents = "write"`,
 			`auth = "github-pat", credential = "github-app-key", app_id = "123456", installation_id = "7890", permissions = { contents = "write"`, []string{"rw.auth must be bearer, basic, digest, header:<Name>, entra-client-credentials or github-app"}},
-		{"rw with why", `rw = { auth = "entra-client-credentials"`, `rw = { why = "x", auth = "entra-client-credentials"`, []string{"rw takes no mode, extra_routes, deny_routes or why"}},
+		{"rw with why", `rw = { auth = "entra-client-credentials"`, `rw = { why = "x", auth = "entra-client-credentials"`, []string{"rw takes no mode, extra_routes, deny_routes, reads or why"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !strings.Contains(mintedBase, tc.from) {
@@ -219,7 +219,7 @@ func TestSSHPasswordAuth(t *testing.T) {
 		`user = "reader", credential = "box", auth = "Password" }`:                             "targets.box.ro.auth must be",
 		`user = "reader", auth = "password" }`:                                                 "targets.box.ro.credential",
 		`user = "", credential = "box", auth = "password" }`:                                   "targets.box.ro.user",
-		`user = "reader", credential = "box", auth = "password", extra_routes = ["POST /x"] }`: "extra_routes / deny_routes are for http targets",
+		`user = "reader", credential = "box", auth = "password", extra_routes = ["POST /x"] }`: "extra_routes / deny_routes / reads are for http targets",
 	} {
 		if _, err := loadText(t, strings.Replace(mintedBase, ro, to, 1)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v", to, err)

@@ -84,7 +84,7 @@ echo 'restrict,from="<the gate'"'"'s address>" ssh-ed25519 AAAA… agent-gate:ss
   dictionary oracle for human passwords ([design.md §12](design.md#12-threat-model)).
 - **A record names where it may be used.** Its URI is the target's address and its username the ssh user
   ([credentials.md](credentials.md)). Without that the target gets no credential. What the read may do (trusted,
-  `extra_routes`, `ro.prefix`) is the target's definition alone: give a trusted read an account that cannot write.
+  `extra_routes`, `reads`, `ro.prefix`) is the target's definition alone: give a trusted read an account that cannot write.
 - **Pin host keys.** `host_key` in the target comes from `ssh-keyscan` *checked against a fingerprint you obtained
   another way* (console, your own `known_hosts`).
 - Shorter `unlock_ttl` (e.g. `2h`) on targets with root-level writes. Since 0007 a credential is wiped when the last target
@@ -247,6 +247,39 @@ edited by hand: the policy seal notices and the gate refuses agents until an adm
 ([deploy.md §11](deploy.md#11-restarts-the-policy-seal-and-a-broken-state)).
 
 A target needs a right before anybody can use it: §5.
+
+### Reads that are `POST`: `http-get` with `extra_routes`, or `http-rules`
+
+- **A path that only reads:** `extra_routes = ["POST /api/search"]` on an `http-get` target. Every request on it is then a read.
+- **A path that reads and writes, told apart by the body** (JSON-RPC, an `action` field), or an API where not even every `GET` is
+  a read: `mode = "http-rules"`. Only what `reads` lists is a read, `GET` included:
+
+```toml
+[ro]
+mode       = "http-rules"
+credential = "inventory-ro"
+auth       = "bearer"
+why        = "vendor API reference 2026-12: these requests only return data"
+
+[[ro.reads]]                              # every request on the route
+route = "POST /api/search"
+
+[[ro.reads]]                              # only with one of these values in the JSON body
+route = "POST /api/jsonrpc/inventory"
+body  = { method = ["getDeviceList", "getDeviceDetails"] }
+```
+
+**A wrong entry is a write without approval**: the gate checks which request runs, not what it does. Before listing one:
+
+- read the vendor's documentation of that call, not only its name, and try it;
+- leave out calls that run other calls (a dispatcher, a multicall), start something (a scan, a report, an export), or write
+  depending on another field;
+- give `ro` a key of its own, limited to what these reads need where the service allows it: this key is loaded also at a read-only
+  unlock;
+- keep other routes narrow: no wide `*` around a path whose body decides;
+- review the list when the API changes.
+
+A source of `put_file` cannot use such a target. Design and limits: [enhancements/0009](enhancements/0009-read-rules.md).
 
 ## 5. Assignments (permission role → target) and rw filters
 

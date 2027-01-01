@@ -68,7 +68,7 @@ default_ttl = "1h"
 		Help:    "Runners approved on Settings → Runners: the keys of a [runners.<name>] table – public_key (as the runner reported it), disabled, description. Approve, disable and remove them on the Runners page.",
 		Example: "public_key  = \"ed25519:…\"\ndescription = \"Site A, rack 2\"\n# disabled  = true\n"},
 	{Kind: config.KindTarget, Title: "Targets", Icon: "server",
-		Help:    "The keys of a [targets.<name>] table. Every credential is used only where its record in the secret store allows it: the URI names the target's address, for ssh the username is the access's user (a trusted read, extra_routes, a prefix or a tls_fingerprint need nothing more in the record). via = \"<runner>\" reaches the target through an approved runner (Settings → Runners) instead of the gate's own network (default \"internal\"); an http target through a runner must use https.",
+		Help:    "The keys of a [targets.<name>] table. Every credential is used only where its record in the secret store allows it: the URI names the target's address, for ssh the username is the access's user (a trusted read, extra_routes, reads, a prefix or a tls_fingerprint need nothing more in the record). via = \"<runner>\" reaches the target through an approved runner (Settings → Runners) instead of the gate's own network (default \"internal\"); an http target through a runner must use https.",
 		Example: exampleHTTP},
 	{Kind: config.KindSource, Title: "Sources", Icon: "file-text",
 		Help:    "Files a put may take from a target: the keys of a [sources.<name>] table.",
@@ -109,6 +109,26 @@ rw = { credential = "name", auth = "bearer" }
 # approval_passkey = "required"   # approving each write needs your passkey; default: a click while the target is active
 `
 
+// exampleRules shows the reads of an http-rules target.
+const exampleRules = `kind        = "http"
+description = "What the target is, in one line"
+base_url    = "https://inventory.example.net"
+rw = { credential = "name-rw", auth = "bearer" }
+
+[ro]   # only the requests listed below are reads, not even another GET
+mode       = "http-rules"
+credential = "name-ro"
+auth       = "bearer"
+why        = "How you know that these requests only read (the gate cannot check it)"
+
+[[ro.reads]]   # every request on this route
+route = "POST /api/search"
+
+[[ro.reads]]   # the JSON body decides: a top-level field and its allowed values
+route = "POST /api/jsonrpc/inventory"
+body  = { method = ["getDeviceList", "getDeviceDetails"] }
+`
+
 // policySection is one kind's list on the settings page.
 type policySection struct {
 	kindInfo
@@ -145,7 +165,8 @@ var adminItemEditPage = parse("adminitemedit", `{{template "start" .}}
 </section>
 <details class="card examples"><summary class="disclosure">{{icon "file-text"}}Example</summary><pre class="code">
 {{.Info.Example}}</pre>{{if eq .Info.Kind "targets"}}<p class="sub">ssh</p><pre class="code">
-{{.ExampleSSH}}</pre>{{end}}</details>
+{{.ExampleSSH}}</pre><p class="sub">http, reads by rules</p><pre class="code">
+{{.ExampleRules}}</pre>{{end}}</details>
 {{template "end"}}`+diffTemplate)
 
 type itemEditData struct {
@@ -157,11 +178,13 @@ type itemEditData struct {
 	Expect     string
 	Error      string
 	ExampleSSH string
+	// ExampleRules: an http target with mode http-rules
+	ExampleRules string
 }
 
 func (s *Server) itemEditor(w http.ResponseWriter, ss *session, status int, d itemEditData) {
 	d.header = s.header(ss, "Settings – "+d.Info.Title, "settings")
-	d.ExampleSSH = exampleSSH
+	d.ExampleSSH, d.ExampleRules = exampleSSH, exampleRules
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	adminItemEditPage.Execute(w, d)

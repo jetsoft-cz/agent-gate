@@ -62,6 +62,7 @@ const (
 	ModeSSHAllowlist = "ssh-allowlist"
 	ModeHTTPGet      = "http-get"
 	ModeHTTPTrusted  = "http-trusted"
+	ModeHTTPRules    = "http-rules"
 )
 
 type Config struct {
@@ -408,11 +409,14 @@ type Access struct {
 	// ssh target: AuthPassword, or empty for a private key.
 	Auth        string   `toml:"auth,omitempty"`
 	ExtraRoutes []string `toml:"extra_routes,omitempty"`
-	// DenyRoutes (http-get ro only) are refused before GET/HEAD and
-	// extra_routes are allowed: "METHOD /path" like extra_routes, and the
+	// DenyRoutes (http-get and http-rules ro) are refused before GET/HEAD,
+	// extra_routes or reads are allowed: "METHOD /path" like extra_routes, and the
 	// method may be "*" (any method) – policy.RouteDenied.
 	DenyRoutes []string `toml:"deny_routes,omitempty"`
 	Why        string   `toml:"why,omitempty"`
+	// Reads (http-rules ro only) are the requests that are reads; nothing
+	// else is, GET included – policy.CheckRead.
+	Reads []policy.ReadRule `toml:"reads,omitempty"`
 
 	// auth = "entra-client-credentials": a service principal authenticating
 	// with a certificate (the vault resource is the PEM bundle of its private
@@ -1117,10 +1121,23 @@ func (c *Config) validateTarget(name string, t Target, maxTTL time.Duration) []e
 					add("ro.extra_routes is only for %s", ModeHTTPGet)
 				}
 				if len(t.RO.DenyRoutes) > 0 {
-					add("ro.deny_routes is only for %s", ModeHTTPGet)
+					add("ro.deny_routes is only for %s and %s", ModeHTTPGet, ModeHTTPRules)
+				}
+			case ModeHTTPRules:
+				if strings.TrimSpace(t.RO.Why) == "" {
+					add("ro.why is required for %s (how do you know that the listed requests only read? the gate cannot check it)", ModeHTTPRules)
+				}
+				if len(t.RO.ExtraRoutes) > 0 {
+					add("ro.extra_routes is only for %s (write them as ro.reads)", ModeHTTPGet)
+				}
+				for _, err := range policy.ValidateReadRules(t.RO.Reads) {
+					add("ro.reads: %v", err)
 				}
 			default:
-				add("ro.mode must be %s or %s, got %q", ModeHTTPGet, ModeHTTPTrusted, t.RO.Mode)
+				add("ro.mode must be %s, %s or %s, got %q", ModeHTTPGet, ModeHTTPRules, ModeHTTPTrusted, t.RO.Mode)
+			}
+			if t.RO.Mode != ModeHTTPRules && t.RO.Reads != nil {
+				add("ro.reads is only for %s", ModeHTTPRules)
 			}
 			for _, r := range t.RO.ExtraRoutes {
 				if !reRoute.MatchString(r) {
@@ -1135,8 +1152,8 @@ func (c *Config) validateTarget(name string, t Target, maxTTL time.Duration) []e
 			errs = append(errs, httpAccess(where+".ro", t.RO, true)...)
 		}
 		if t.RW != nil {
-			if t.RW.Mode != "" || len(t.RW.ExtraRoutes) > 0 || len(t.RW.DenyRoutes) > 0 || t.RW.Why != "" {
-				add("rw takes no mode, extra_routes, deny_routes or why (only the credential and its auth)")
+			if t.RW.Mode != "" || len(t.RW.ExtraRoutes) > 0 || len(t.RW.DenyRoutes) > 0 || t.RW.Reads != nil || t.RW.Why != "" {
+				add("rw takes no mode, extra_routes, deny_routes, reads or why (only the credential and its auth)")
 			}
 			errs = append(errs, httpAccess(where+".rw", t.RW, false)...)
 		}
@@ -1181,6 +1198,9 @@ func (c *Config) validateSource(name string, s Source) []error {
 		add("target: unknown target %q", s.Target)
 	case t.Kind != "http":
 		add("target %q must be an http target (the provider's API)", s.Target)
+	case t.RO != nil && t.RO.Mode == ModeHTTPRules:
+		// put_file fetches with GETs of its own, which the rules do not cover
+		add("target %q reads by rules (%s); a source needs a target with %s or %s", s.Target, ModeHTTPRules, ModeHTTPGet, ModeHTTPTrusted)
 	}
 	if !reRepo.MatchString(s.Repo) || strings.Contains(s.Repo, "..") {
 		add("repo must be \"owner/name\", got %q", s.Repo)
@@ -1316,8 +1336,8 @@ func sshAccess(where string, a *Access) []error {
 	if a.Auth != "" && a.Auth != AuthPassword {
 		errs = append(errs, fmt.Errorf("%s.auth must be %q or absent (a private key) for ssh targets, got %q", where, AuthPassword, a.Auth))
 	}
-	if len(a.ExtraRoutes) > 0 || len(a.DenyRoutes) > 0 {
-		errs = append(errs, fmt.Errorf("%s: extra_routes / deny_routes are for http targets", where))
+	if len(a.ExtraRoutes) > 0 || len(a.DenyRoutes) > 0 || a.Reads != nil {
+		errs = append(errs, fmt.Errorf("%s: extra_routes / deny_routes / reads are for http targets", where))
 	}
 	if f := append(a.entraFieldsSet(), a.gitHubFieldsSet()...); len(f) > 0 {
 		errs = append(errs, fmt.Errorf("%s: %s are minted-credential settings of http targets", where, strings.Join(f, " / ")))

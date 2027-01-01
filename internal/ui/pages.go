@@ -405,7 +405,7 @@ func matchAll(text string, terms []string) bool {
 // its time as shown, the exit code and HTTP status – lower-cased.
 func eventText(e audit.Event) string {
 	f := []string{ts(e.Time), e.Type, e.Principal, e.PrincipalName, e.Session, e.Source, e.Request, e.Target,
-		e.Command, e.Method, e.Path, e.Code, e.Message, e.Output}
+		e.Command, e.Method, e.Path, e.Rule, e.Match, e.Code, e.Message, e.Output}
 	if e.ExitCode != nil {
 		f = append(f, "exit "+strconv.Itoa(*e.ExitCode))
 	}
@@ -599,7 +599,7 @@ const eventsSection = `{{define "eventsec"}}<div class="live-region" id="events"
 <div class="table-wrap{{if not .OnHistory}} scroll{{end}}"><table class="ev-table"><thead><tr><th scope="col">Time</th><th scope="col">Type</th><th scope="col">Person</th><th scope="col">Session</th><th scope="col">Target</th><th scope="col">Request</th><th scope="col">Result</th></tr></thead><tbody>
 {{range .Events}}<tr data-key="{{evkey .}}" class="ev-row{{if or (eq .Type "denied") (eq .Type "error")}} row-danger{{else if eq .Type "warning"}} row-warning{{end}}" tabindex="0" aria-expanded="false"><td class="time ev-time">{{lt .Time}}</td><td>{{template "badge" (badge "event" .Type)}}</td><td>{{.PrincipalName}}</td>
 <td class="mono">{{printf "%.8s" .Session}}</td><td>{{if .Target}}<span class="tname">{{.Target}}</span>{{end}}</td>
-<td class="mono ev-clip">{{if .Command}}{{.Command}}{{else}}{{.Method}} {{.Path}}{{end}}</td>
+<td class="mono ev-clip">{{if .Command}}{{.Command}}{{else}}{{.Method}} {{.Path}}{{if .Match}} · {{.Match}}{{end}}{{end}}</td>
 <td class="ev-clip">{{if .ExitCode}}exit {{.ExitCode}} {{end}}{{if .Status}}HTTP {{.Status}} {{end}}{{if .Code}}<span class="mono">{{.Code}}</span> {{end}}<span class="muted">{{.Message}}</span>{{if .Output}}<span class="ev-out mono">{{.Output}}{{if .Truncated}} …{{end}}</span>{{end}}</td></tr>{{end}}
 </tbody></table></div>
 {{if or .EventsOlder .EventsExpanded}}<p class="events-more small">{{if .EventsOlder}}<a href="{{.EventsURL .EventsOlder}}">{{icon "arrow-down"}}Show older events</a>{{end}}{{if .EventsExpanded}}<a href="{{.EventsURL 0}}">Newest only</a>{{end}}</p>{{end}}

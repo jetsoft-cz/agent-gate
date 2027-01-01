@@ -153,6 +153,9 @@ var Modes = []ModeInfo{
 	{config.ModeHTTPGet, "http", "ro_http",
 		"GET and HEAD on any path, plus the read routes listed for the target (e.g. a POST that only queries); other methods are refused",
 		"the gate"},
+	{config.ModeHTTPRules, "http", "ro_http",
+		"only the requests listed for the target, GET included; for some routes a field of the JSON body decides (e.g. the method of a JSON-RPC call)",
+		"the gate, from the operator's list of reading requests (the credential itself may be able to write)"},
 	{config.ModeHTTPTrusted, "http", "ro_http",
 		"any method",
 		"the target: the credential cannot write (a read-only role or permission set), so a write attempt is refused there"},
@@ -197,15 +200,16 @@ type TargetSheet struct {
 // ReadSheet describes the reads of a target.
 type ReadSheet struct {
 	Mode       ModeInfo
-	Programs   []ProgramSheet // ssh-allowlist
-	DenyPaths  []string       // ssh-allowlist
-	Prefix     bool           // ssh-allowlist: the gate adds a fixed prefix
-	Routes     []string       // http-get: extra read routes
-	DenyRoutes []string       // http-get: routes refused before any read is allowed
-	Cloud      string         // "entra" | "github" | "" (how a minted token is obtained)
-	NoGraphQL  bool           // ro refuses GraphQL (GitHub App targets)
-	Example    *ReadExample   // a call the gate accepts; nil where none is given
-	ExampleWhy string         // why there is no example
+	Programs   []ProgramSheet    // ssh-allowlist
+	DenyPaths  []string          // ssh-allowlist
+	Prefix     bool              // ssh-allowlist: the gate adds a fixed prefix
+	Routes     []string          // http-get: extra read routes
+	DenyRoutes []string          // http-get, http-rules: routes refused before any read is allowed
+	Rules      []policy.ReadRule // http-rules: the requests that are reads
+	Cloud      string            // "entra" | "github" | "" (how a minted token is obtained)
+	NoGraphQL  bool              // ro refuses GraphQL (GitHub App targets)
+	Example    *ReadExample      // a call the gate accepts; nil where none is given
+	ExampleWhy string            // why there is no example
 }
 
 // ProgramSheet is one allowlisted program and its argument rules in words.
@@ -307,6 +311,13 @@ func (g *Gate) sheet(p access.Principal, name string, t config.Target, keys *key
 		}
 	case config.ModeSSHTrusted:
 		r.ExampleWhy = "any single-line read command of the target system is passed through; use that system's own read commands"
+	case config.ModeHTTPRules:
+		r.Rules, r.DenyRoutes = slices.Clone(t.RO.Reads), slices.Clone(t.RO.DenyRoutes)
+		if ex := g.readRuleExample(name, t); ex != nil {
+			r.Example = &ReadExample{Tool: "ro_http", HTTP: ex}
+		} else {
+			r.ExampleWhy = "no example could be generated from these rules; build a request from them"
+		}
 	case config.ModeHTTPGet, config.ModeHTTPTrusted:
 		r.Routes, r.DenyRoutes = slices.Clone(t.RO.ExtraRoutes), slices.Clone(t.RO.DenyRoutes)
 		r.Example = &ReadExample{Tool: "ro_http", HTTP: &httpexec.Request{Method: "GET", Path: "/"}}
@@ -462,6 +473,12 @@ func (s *TargetSheet) ReadSummary() string {
 			return fmt.Sprintf("ro_http: GET/HEAD and %d listed read route(s)%s (enforced by the gate)", len(r.Routes), deny)
 		}
 		return fmt.Sprintf("ro_http: GET/HEAD only%s (enforced by the gate)", deny)
+	case config.ModeHTTPRules:
+		deny := ""
+		if len(r.DenyRoutes) > 0 {
+			deny = fmt.Sprintf(", except %d refused route(s)", len(r.DenyRoutes))
+		}
+		return fmt.Sprintf("ro_http: only %d listed read(s)%s, no other GET (enforced by the gate)", len(readGrants(r.Rules)), deny)
 	case config.ModeHTTPTrusted:
 		return "ro_http: any method (the credential cannot write)"
 	}
@@ -533,9 +550,27 @@ func (s *TargetSheet) Markdown() string {
 		}
 	case config.ModeSSHTrusted:
 		pf("Send one line of printable characters. The target's account cannot write; a write attempt fails on the target, so use rw_request for changes.\n")
-	case config.ModeHTTPGet, config.ModeHTTPTrusted:
-		if r.Mode.Mode == config.ModeHTTPGet {
-			if len(r.Routes) > 0 {
+	case config.ModeHTTPGet, config.ModeHTTPRules, config.ModeHTTPTrusted:
+		if r.Mode.Mode == config.ModeHTTPRules {
+			pf("Reads of this target – nothing else is one, not even a GET (`*` matches any characters within one path segment; the query string is not matched):\n\n")
+			byBody := false
+			for _, rl := range r.Rules {
+				pf("- `%s`", rl.Route)
+				for i, f := range rl.Fields() {
+					byBody = true
+					pf("%s `%s` is one of %s", map[bool]string{true: " – only if the body field", false: " and"}[i == 0], f, MarkdownList(rl.Body[f]))
+				}
+				pf("\n")
+			}
+			pf("\n")
+			if byBody {
+				pf("Where a body field decides: the body is one JSON object of at most %s (no array or batch, no key twice) with that field as a string at the top level, written exactly as listed; no query string; no headers except `Accept` and `Content-Type: application/json`. Such a path is never read in another way. The gate sends the body without insignificant whitespace.\n\n", Bytes(policy.MaxReadBody))
+			}
+		}
+		if r.Mode.Mode != config.ModeHTTPTrusted {
+			if r.Mode.Mode == config.ModeHTTPRules {
+				// listed above
+			} else if len(r.Routes) > 0 {
 				pf("Read routes besides GET and HEAD (`*` matches any characters within one path segment, never `/` and never an empty, `.` or `..` segment; the method is compared case-insensitively; the query string is not matched):\n\n")
 				for _, rt := range r.Routes {
 					pf("- `%s`\n", rt)
@@ -545,7 +580,7 @@ func (s *TargetSheet) Markdown() string {
 				pf("No other read routes: only GET and HEAD.\n\n")
 			}
 			if len(r.DenyRoutes) > 0 {
-				pf("Refused routes – denied before GET, HEAD and the read routes above are allowed (same matching; a method `*` means any method; matched on the decoded path, with repeated and trailing `/` collapsed):\n\n")
+				pf("Refused routes – denied before the reads above are allowed (same matching; a method `*` means any method; matched on the decoded path, with repeated and trailing `/` collapsed):\n\n")
 				for _, rt := range r.DenyRoutes {
 					pf("- `%s`\n", rt)
 				}
@@ -553,7 +588,7 @@ func (s *TargetSheet) Markdown() string {
 			}
 		}
 		pf("Paths are relative to the target and start with one `/`; a query string is allowed. The gate adds the credential: never send %s or any `proxy-…` header.", MarkdownList(httpexec.DeniedRequestHeaders()))
-		if r.Mode.Mode == config.ModeHTTPGet {
+		if r.Mode.Mode != config.ModeHTTPTrusted {
 			pf(" Refused in reads because they can change the method or route: %s (`_` counts as `-`).", MarkdownList(policy.OverrideHeaders()))
 		}
 		pf("\n")
@@ -569,6 +604,9 @@ func (s *TargetSheet) Markdown() string {
 	}
 	if r.Example != nil {
 		pf("\nExample (accepted by the gate's checks for this target):\n\n    %s\n", r.Example.call(s.Name))
+		if r.Example.HTTP != nil && r.Example.HTTP.Body != "" {
+			pf("\nThe target may need more fields in the body (e.g. `jsonrpc`, `id` and `params` of a JSON-RPC call). A JSON-RPC error that comes with an HTTP success status is pointed out in `note`.\n")
+		}
 	} else if r.ExampleWhy != "" {
 		pf("\nNo worked example: %s. Call shape:\n\n    %s %s\n", r.ExampleWhy, r.Mode.Tool, mustJSON(struct {
 			Target  string `json:"target"`
@@ -702,7 +740,8 @@ func (e *ReadExample) call(target string) string {
 		Target string `json:"target"`
 		Method string `json:"method"`
 		Path   string `json:"path"`
-	}{target, e.HTTP.Method, e.HTTP.Path})
+		Body   string `json:"body,omitempty"`
+	}{target, e.HTTP.Method, e.HTTP.Path, e.HTTP.Body})
 }
 
 // rwExample is an rw_request call in the tool's input form (steps are flat:
