@@ -434,6 +434,7 @@ func clipEvent(e audit.Event) audit.Event {
 		msgMax = maxTargetAuditText
 	}
 	e.Command, e.Path, e.Message = clipText(e.Command, maxAuditText), clipText(e.Path, maxAuditText), clipText(e.Message, msgMax)
+	e.Rule, e.Match = clipText(e.Rule, maxAuditText), clipText(e.Match, maxAuditText)
 	return e
 }
 
@@ -1173,23 +1174,26 @@ func (g *Gate) roExec(ctx context.Context, p access.Principal, targetName, comma
 // ROHTTP performs a read-only HTTP request on an HTTP target.
 func (g *Gate) ROHTTP(ctx context.Context, p access.Principal, targetName string, req httpexec.Request) (*httpexec.Response, error) {
 	start := time.Now()
-	res, err := g.roHTTP(ctx, p, targetName, req)
-	e := audit.Event{Target: targetName, Method: strings.ToUpper(req.Method), Path: req.Path}
+	res, match, err := g.roHTTP(ctx, p, targetName, req)
+	e := audit.Event{Target: targetName, Method: strings.ToUpper(req.Method), Path: req.Path, Rule: match.Route, Match: match.Match}
 	if res != nil {
+		if match.Route != "" {
+			e.Message = res.Note // http-rules: an error answered with HTTP 200
+		}
 		e.Status, e.Output, e.Truncated = res.Status, res.Body, res.Truncated
 	}
 	g.auditResult(ctx, p, e, start, err)
 	return res, err
 }
 
-func (g *Gate) roHTTP(ctx context.Context, p access.Principal, targetName string, req httpexec.Request) (*httpexec.Response, error) {
+func (g *Gate) roHTTP(ctx context.Context, p access.Principal, targetName string, req httpexec.Request) (res *httpexec.Response, match policy.ReadMatch, err error) {
 	l, err := g.admit(p, targetName, access.RO)
 	if err != nil {
-		return nil, err
+		return nil, match, err
 	}
 	t := l.target
-	if err := g.roHTTPPolicy(targetName, t, req); err != nil {
-		return nil, err
+	if req, match, err = g.roHTTPPolicy(targetName, t, req); err != nil {
+		return nil, match, err
 	}
 
 	// The whole call – minting included – runs within the per-call timeout:
@@ -1198,12 +1202,12 @@ func (g *Gate) roHTTP(ctx context.Context, p access.Principal, targetName string
 	defer cancel()
 	secret, auth, mintKey, err := l.httpCredential(ctx, t.RO, sideRO)
 	if err != nil {
-		return nil, err
+		return nil, match, err
 	}
 	defer vault.Wipe(secret)
 
 	m := g.outMask(secret)
-	res, err := httpexec.Do(ctx, httpexec.Spec{
+	res, err = httpexec.Do(ctx, httpexec.Spec{
 		BaseURL: t.BaseURL, Auth: auth, Secret: secret, TLSFingerprint: t.TLSFingerprint, TLSServerName: t.TLSServerName, TLSLegacyRSA: t.TLSLegacyRSA,
 		Timeout: g.Timeout, MaxBody: g.MaxOutput, Dial: l.dialer(ctx),
 		// GET and HEAD may be sent again if the connection broke (a read
@@ -1211,7 +1215,7 @@ func (g *Gate) roHTTP(ctx context.Context, p access.Principal, targetName string
 		Idempotent: strings.EqualFold(req.Method, "GET") || strings.EqualFold(req.Method, "HEAD"),
 	}, req)
 	if err != nil {
-		return nil, targetError(err, m)
+		return nil, match, targetError(err, m)
 	}
 	res.Body = m.mask(res.Body)
 	for k, v := range res.Headers {
@@ -1220,7 +1224,10 @@ func (g *Gate) roHTTP(ctx context.Context, p access.Principal, targetName string
 	if g.dropRejected(ctx, l, mintKey, res.Status) {
 		res.Note = tokenRejectedNote
 	}
-	return res, nil
+	if byRules(t) && res.Note == "" { // a rejected token is an HTTP 401, never both
+		res.Note = rpcErrorNote(res)
+	}
+	return res, match, nil
 }
 
 // roExecPolicy is the ro policy of ro_exec on target t (named name): it
@@ -1260,51 +1267,64 @@ func (g *Gate) roExecPolicy(name string, t config.Target, command string) (strin
 }
 
 // roHTTPPolicy is the ro policy of ro_http on target t (named name): nil if
-// the request may be sent. Like roExecPolicy it needs no credential.
-func (g *Gate) roHTTPPolicy(name string, t config.Target, req httpexec.Request) error {
+// the request may be sent. Like roExecPolicy it needs no credential. It
+// returns the request to send (on an http-rules target its body may be
+// written by the gate) and there also what decided, for the audit.
+func (g *Gate) roHTTPPolicy(name string, t config.Target, req httpexec.Request) (httpexec.Request, policy.ReadMatch, error) {
+	var match policy.ReadMatch
 	if err := checkHTTPSizes(req.Method, req.Path, req.Body, req.Headers); err != nil {
-		return errf(CodeBadRequest, "%v", err).see("limits")
+		return req, match, errf(CodeBadRequest, "%v", err).see("limits")
 	}
 	if t.Kind != "http" {
-		return errf(CodeBadRequest, "target %q is an %s target – use ro_exec", name, t.Kind).seeTarget(name)
+		return req, match, errf(CodeBadRequest, "target %q is an %s target – use ro_exec", name, t.Kind).seeTarget(name)
 	}
 	if err := httpexec.CheckMethod(req.Method); err != nil {
-		return errf(CodeBadRequest, "%v (the gate sends %s)", err, strings.Join(httpexec.Methods(), ", ")).see("reading")
+		return req, match, errf(CodeBadRequest, "%v (the gate sends %s)", err, strings.Join(httpexec.Methods(), ", ")).see("reading")
 	}
 	switch t.RO.Mode {
-	case config.ModeHTTPGet:
+	case config.ModeHTTPGet, config.ModeHTTPRules:
 		if len(t.RO.DenyRoutes) > 0 {
 			// matched on the decoded path the target receives, so that
 			// percent-encoding cannot make a denied path look different
 			rel, err := httpexec.ResolvePath(filterBase, req.Path)
 			if err != nil {
-				return errf(CodeBadRequest, "%v (the path is relative to the target and starts with one '/')", err).see("reading")
+				return req, match, errf(CodeBadRequest, "%v (the path is relative to the target and starts with one '/')", err).see("reading")
 			}
 			if r, denied := policy.RouteDenied(t.RO.DenyRoutes, req.Method, rel.Path); denied {
-				return errf(CodeDenied, "%s %s is refused on this target (deny route `%s`); it is not offered as a read – submit it with rw_request if it is needed", strings.ToUpper(req.Method), req.Path, r).seeTarget(name)
+				return req, match, errf(CodeDenied, "%s %s is refused on this target (deny route `%s`); it is not offered as a read – submit it with rw_request if it is needed", strings.ToUpper(req.Method), req.Path, r).seeTarget(name)
 			}
 		}
+		if byRules(t) {
+			// below: after the checks of the headers as the agent sent them
+			break
+		}
 		if !policy.HTTPReadAllowed(req.Method, req.Path, t.RO.ExtraRoutes) {
-			return errf(CodeDenied, "%s %s is not a read on this target (it allows GET, HEAD and its listed read routes); use a listed read route, or submit the change with rw_request", strings.ToUpper(req.Method), req.Path).seeTarget(name)
+			return req, match, errf(CodeDenied, "%s %s is not a read on this target (it allows GET, HEAD and its listed read routes); use a listed read route, or submit the change with rw_request", strings.ToUpper(req.Method), req.Path).seeTarget(name)
 		}
 	case config.ModeHTTPTrusted:
 	default:
-		return errf(CodeDenied, "target %q has no http ro mode", name)
+		return req, match, errf(CodeDenied, "target %q has no http ro mode", name)
 	}
 	if h, ok := policy.OverrideHeader(req.Headers); ok {
-		return errf(CodeDenied, "header %q can change the method or route on the target, so it is not a read; leave it out, or use an rw request", h).see("reading")
+		return req, match, errf(CodeDenied, "header %q can change the method or route on the target, so it is not a read; leave it out, or use an rw request", h).see("reading")
 	}
 	if err := httpexec.CheckHeaders(req.Headers); err != nil {
-		return errf(CodeBadRequest, "%v – credentials are added by the gate; leave the header out", err).see("reading")
+		return req, match, errf(CodeBadRequest, "%v – credentials are added by the gate; leave the header out", err).see("reading")
+	}
+	if byRules(t) {
+		var err error
+		if req, match, err = checkReadRules(name, t, req); err != nil {
+			return req, match, err
+		}
 	}
 	u, err := httpexec.ResolvePath(t.BaseURL, req.Path)
 	if err != nil {
-		return errf(CodeBadRequest, "%v (the path is relative to the target and starts with one '/')", err).see("reading")
+		return req, match, errf(CodeBadRequest, "%v (the path is relative to the target and starts with one '/')", err).see("reading")
 	}
 	if t.RO.Auth == config.AuthGitHubApp && isGraphQL(u.Path) {
-		return errf(CodeDenied, "GitHub GraphQL is not offered for reads: a query and a mutation cannot be told apart by the method – use the REST API, or submit an rw request (the human sees the body)").see("cloud")
+		return req, match, errf(CodeDenied, "GitHub GraphQL is not offered for reads: a query and a mutation cannot be told apart by the method – use the REST API, or submit an rw request (the human sees the body)").see("cloud")
 	}
-	return nil
+	return req, match, nil
 }
 
 // isGraphQL reports whether path (already resolved against the base URL) is

@@ -161,7 +161,7 @@ Errors: locked (ask your human to activate), denied (not a read this target allo
 
 func describeROHTTP(d docData) string {
 	return fmt.Sprintf(`Performs ONE read-only HTTP request on an http target, immediately; the gate adds the credential.
-Parameters: target – an http target from list_targets; method – GET or HEAD, other methods only where the target allows them (http-get: its listed read routes; http-trusted: any); path – relative to the target, starts with one '/', may include a query, at most %d bytes; body – optional text, at most %s; headers – optional, at most %d, never Authorization, Cookie or other credential headers.
+Parameters: target – an http target from list_targets; method – GET or HEAD, other methods only where the target allows them (http-get: its listed read routes; http-rules: only listed requests, GET too; http-trusted: any); path – relative to the target, starts with one '/', may include a query, at most %d bytes; body – optional text, at most %s; headers – optional, at most %d, never Authorization, Cookie or other credential headers.
 Example: ro_http {"target": "<name>", "method": "GET", "path": "/"}
 Returns: status, headers (sensitive ones removed), body (cut at %s, then truncated is true), note (a remark of the gate). Known secrets appear as %s.
 Errors: locked, denied (not a read on this target), bad_request, not_found, target_error, outcome_unknown (the connection was lost after the request was sent – read again), unavailable, credential_rejected. Cloud APIs: gate_help("cloud").`,
@@ -317,13 +317,14 @@ func topicReading(d docData) string {
 	pf("- Result: `stdout`, `stderr`, `exit_code`, `truncated`. A non-zero exit code is the program's answer, not a gate error.\n")
 
 	pf("\n## ro_http (http targets)\n\n")
-	pf("- `method`: GET or HEAD; other methods only as read routes listed for an `http-get` target, or any on an `http-trusted` target. The gate can send %s.\n", gate.MarkdownList(httpexec.Methods()))
+	pf("- `method`: GET or HEAD; other methods only as read routes listed for an `http-get` target, or any on an `http-trusted` target. An `http-rules` target reads only what its sheet lists, GET included. The gate can send %s.\n", gate.MarkdownList(httpexec.Methods()))
 	pf("- `path`: relative to the target, starting with exactly one `/`, at most %s including the query string. Refused: absolute URLs, `//` at the start, `.` or `..` segments (also percent-encoded), encoded `/` or `\\`, backslashes, spaces and control characters.\n", gate.Bytes(d.lim.MaxPath))
 	pf("- Read routes are written `METHOD /path`: `*` matches any characters within one path segment (never `/`, never an empty, `.` or `..` segment), the method is compared case-insensitively, the query string is not matched.\n")
+	pf("- On an `http-rules` target a field of the JSON body may decide whether a request is a read – the `method` of a JSON-RPC call, an `action`. Send exactly one JSON object with that field as the sheet lists it (no batch, no key twice, no query string, no headers except `Accept` and `Content-Type: application/json`); everything else on that path is a write for rw_request.\n")
 	pf("- `body`: optional text of at most %s, for read routes such as a POST query.\n", gate.Bytes(d.lim.MaxBody))
 	pf("- `headers`: at most %d (name at most %s, value at most %s). Never send %s or any `proxy-…` header – the gate adds the credential itself. In reads these are refused because they can make a server treat the request as another method or route: %s (`_` counts as `-`).\n",
 		d.lim.MaxHeaders, gate.Bytes(d.lim.MaxHeaderName), gate.Bytes(d.lim.MaxHeaderValue), gate.MarkdownList(httpexec.DeniedRequestHeaders()), gate.MarkdownList(policy.OverrideHeaders()))
-	pf("- Result: `status`, `headers` (without %s), `body`, `truncated`, `note` (a remark of the gate, e.g. that a rejected cloud token was dropped). Redirects are not followed: a 3xx answer is returned as is. An HTTP error status is the target's answer, not a gate error.\n", gate.MarkdownList(httpexec.DroppedResponseHeaders()))
+	pf("- Result: `status`, `headers` (without %s), `body`, `truncated`, `note` (a remark of the gate, e.g. that a rejected cloud token was dropped, or that an `http-rules` target answered with a JSON-RPC error and HTTP 200). Redirects are not followed: a 3xx answer is returned as is. An HTTP error status is the target's answer, not a gate error.\n", gate.MarkdownList(httpexec.DroppedResponseHeaders()))
 
 	pf("\n## Output limits and truncation\n\n")
 	pf("Each stream (stdout, stderr) or HTTP body is cut at %s; `truncated` is then true. Narrow the read instead of repeating it – e.g. `tail -n 200`, a time range, a query parameter, a more specific path. Each call has a timeout of %s, including obtaining a cloud token.\n", gate.Bytes(d.lim.MaxOutput), gate.Duration(d.lim.CallTimeout))

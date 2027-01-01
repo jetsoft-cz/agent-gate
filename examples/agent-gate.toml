@@ -160,6 +160,27 @@ allow_plain_http = true
 # (or the password alone holding "user:password"); basic works the same way.
 ro = { mode = "http-trusted", credential = "cam", auth = "digest", why = "viewer role cannot change settings" }
 
+# An API that reads with POST, or where the JSON body tells a read from a write (JSON-RPC). Only the listed requests are
+# reads, GET included; a wrong entry is a write without approval (docs/policy.md §4).
+[targets.inventory]
+kind        = "http"
+description = "Device inventory (JSON-RPC)"
+base_url    = "https://inventory.example.net"
+rw = { credential = "inventory-rw", auth = "bearer" }
+
+[targets.inventory.ro]
+mode       = "http-rules"
+credential = "inventory-ro"
+auth       = "bearer"
+why        = "vendor API reference: these requests only return data"
+
+[[targets.inventory.ro.reads]]
+route = "POST /api/search"
+
+[[targets.inventory.ro.reads]]
+route = "POST /api/jsonrpc/inventory"
+body  = { method = ["getDeviceList", "getDeviceDetails"] }
+
 # ── cloud APIs with minted credentials (design §5.4, docs/policy.md §6) ────────────
 # Azure: a service principal authenticating with a certificate; GitHub: a GitHub App. The long-lived private key is
 # record "key:<credential>" of the gate's secret store; the gate mints a short-lived bearer token in memory. ro and rw use separate

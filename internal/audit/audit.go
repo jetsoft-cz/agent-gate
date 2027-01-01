@@ -61,10 +61,14 @@ type Event struct {
 	Target        string `json:"target,omitempty"`
 	// Via is the runner a call went through (0006 §7.3); empty for the
 	// gate's own dial.
-	Via        string `json:"via,omitempty"`
-	Command    string `json:"command,omitempty"` // ro_exec / rw exec: as requested by the agent
-	Method     string `json:"method,omitempty"`  // ro_http / rw http
-	Path       string `json:"path,omitempty"`
+	Via     string `json:"via,omitempty"`
+	Command string `json:"command,omitempty"` // ro_exec / rw exec: as requested by the agent
+	Method  string `json:"method,omitempty"`  // ro_http / rw http
+	Path    string `json:"path,omitempty"`
+	// Rule and Match: on an http-rules target, the read rule that decided and
+	// what the body named in its fields ("method=getX"), also of a refusal.
+	Rule       string `json:"rule,omitempty"`
+	Match      string `json:"match,omitempty"`
 	ExitCode   *int   `json:"exit_code,omitempty"`
 	Status     int    `json:"status,omitempty"`
 	Code       string `json:"code,omitempty"`    // gate error code
@@ -97,7 +101,7 @@ func marshalWithin(e Event, max int) ([]byte, Event, error) {
 	e.Truncated = true
 	for limit := max / 16; ; limit /= 2 {
 		for _, f := range []*string{&e.Principal, &e.PrincipalName, &e.Session, &e.Source, &e.Request, &e.Target,
-			&e.Command, &e.Method, &e.Path, &e.Code, &e.Message, &e.Output} {
+			&e.Command, &e.Method, &e.Path, &e.Rule, &e.Match, &e.Code, &e.Message, &e.Output} {
 			*f = cut(*f, limit)
 		}
 		if line, err = json.Marshal(e); err != nil || len(line) <= max || limit == 0 {

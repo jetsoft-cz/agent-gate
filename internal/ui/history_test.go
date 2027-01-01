@@ -39,6 +39,8 @@ func TestHistoryEventsFromDiskAndSearch(t *testing.T) {
 	}
 	l.Record(audit.Event{Time: old.Add(-24 * time.Hour), Type: audit.TypeRWRequest, Principal: alice.OID, PrincipalName: "Alice", Target: "box",
 		Command: "systemctl restart Kafka", Message: "the broker hangs"})
+	l.Record(audit.Event{Time: old.Add(-25 * time.Hour), Type: audit.TypeDenied, Principal: alice.OID, PrincipalName: "Alice", Target: "inv",
+		Method: "POST", Path: "/rpc", Rule: "POST /rpc", Match: "method=<b>dropDevice"})
 	l.Record(audit.Event{Time: old.Add(-24 * time.Hour), Type: audit.TypeRO, Principal: bob.OID, PrincipalName: "Bob", Target: "box", Command: "cat bobs-only-file"})
 	e.ui.events = withFiles{e.events, l}
 
@@ -55,7 +57,7 @@ func TestHistoryEventsFromDiskAndSearch(t *testing.T) {
 		t.Error("no Show older events link")
 	}
 	_, page = a.get(t, "/history?events=200")
-	if strings.Count(page, `class="ev-row`) != 121 || !strings.Contains(page, "Kafka") || strings.Contains(page, "bobs-only-file") {
+	if strings.Count(page, `class="ev-row`) != 122 || !strings.Contains(page, "POST /rpc · method=&lt;b&gt;dropDevice") || !strings.Contains(page, "Kafka") || strings.Contains(page, "bobs-only-file") {
 		t.Errorf("all of Alice's records: %d rows", strings.Count(page, `class="ev-row`))
 	}
 	if strings.Contains(page, "Show older events") {
@@ -63,7 +65,7 @@ func TestHistoryEventsFromDiskAndSearch(t *testing.T) {
 	}
 
 	// the search: every word, any case, any field (command and reason)
-	for q, want := range map[string]int{"kafka": 1, "RESTART broker": 1, "kafka nothing": 0, "uptime-05": 10} {
+	for q, want := range map[string]int{"kafka": 1, "RESTART broker": 1, "kafka nothing": 0, "method= dropdevice": 1, "uptime-05": 10} {
 		_, page := a.get(t, "/history?q="+url.QueryEscape(q))
 		if n := strings.Count(page, `class="ev-row`); n != want {
 			t.Errorf("search %q: %d rows, want %d", q, n, want)

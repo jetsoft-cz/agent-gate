@@ -1089,9 +1089,11 @@ func (g *Gate) preparePolicyItem(p access.Principal, src netip.Addr, kind, name,
 			}
 		}
 	}
-	if _, err := g.checkNextLocked(next, src); err != nil {
+	nextCfg, err := g.checkNextLocked(next, src)
+	if err != nil {
 		return nil, err
 	}
+	c.Notes = append(c.Notes, readRuleNotes(g.conf(), nextCfg)...)
 	c.doc, c.changed = next, []string{label}
 	return g.keepLocked(p, c), nil
 }
@@ -1240,6 +1242,7 @@ func (g *Gate) prepareImport(p access.Principal, src netip.Addr, data []byte) (*
 	if len(summary) == 0 {
 		summary = []string{"nothing changes"}
 	}
+	notes = append(notes, readRuleNotes(g.conf(), nextCfg)...)
 	c := &PolicyChange{Op: PolicyImport, Notes: notes, Summary: summary, doc: next, assign: assign, changed: summary}
 	c.Old, _ = config.ExportTOML(g.conf(), g.access.Store().Assignments().Map())
 	c.New, _ = config.ExportTOML(nextCfg, assign.Map())
@@ -1283,6 +1286,7 @@ func (g *Gate) prepareReseal(p access.Principal, src netip.Addr) (*PolicyChange,
 	}
 	c := &PolicyChange{Op: PolicyReseal, doc: doc, assign: a, disk: disk, changed: []string{"the policy found on disk, adopted as it is"},
 		Notes: []string{"re-sealing adopts the policy found on disk exactly as it is, including whatever was changed outside the gate; it is audited as such"}}
+	c.Notes = append(c.Notes, readRuleNotes(g.conf(), cfg)...)
 	if s.verified {
 		c.Old, _ = config.ExportTOML(g.conf(), g.access.Store().Assignments().Map())
 	}

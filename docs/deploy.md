@@ -692,7 +692,8 @@ If the recovery key is lost while somebody can still unlock: nothing is lost yet
 
 **Upgrading.** Take the new release's image by digest ([releasing.md](releasing.md)), update the app, restart. The restart ends every activation (§11):
 tell the people who are unlocked first. The stored files are read by the new version; a policy that no longer validates under a
-stricter rule is not put into effect and Settings says so. Runners are upgraded separately, by the site's people.
+stricter rule is not put into effect and Settings says so. **Going back to a version before 1.4** with a target in mode `http-rules`
+makes the whole stored policy invalid for it (the gate then runs with an empty one): change those targets to `http-get` first. Runners are upgraded separately, by the site's people.
 
 **Coming from the VM variant** (before 0006): nothing migrates by itself. The old `agent-gate.toml` imports as policy (§6; the removed
 keys `[approval]`, `ui_targets`, `[vault]` are dropped with notes or refused with a message saying what replaced them; a target's `approval_passkey` takes only `"required"`);

@@ -138,12 +138,12 @@ func TestLimitsItems(t *testing.T) {
 }
 
 func TestModesCoverConfig(t *testing.T) {
-	for _, m := range []string{config.ModeSSHTrusted, config.ModeSSHAllowlist, config.ModeHTTPGet, config.ModeHTTPTrusted} {
+	for _, m := range []string{config.ModeSSHTrusted, config.ModeSSHAllowlist, config.ModeHTTPGet, config.ModeHTTPRules, config.ModeHTTPTrusted} {
 		if mi, ok := ModeOf(m); !ok || mi.Tool == "" || mi.Allowed == "" || mi.Guarantee == "" {
 			t.Errorf("mode %s undocumented", m)
 		}
 	}
-	if len(Modes) != 4 {
+	if len(Modes) != 5 {
 		t.Errorf("Modes documents %d modes", len(Modes))
 	}
 }
@@ -318,7 +318,7 @@ func TestSheetExamplesAccepted(t *testing.T) {
 						t.Errorf("%s %s: read example %q refused: %v", p.Name, ti.Name, ex.Command, err)
 					}
 				case "ro_http":
-					if err := g.roHTTPPolicy(ti.Name, tc, *ex.HTTP); err != nil {
+					if _, _, err := g.roHTTPPolicy(ti.Name, tc, *ex.HTTP); err != nil {
 						t.Errorf("%s %s: read example refused: %v", p.Name, ti.Name, err)
 					}
 				default:

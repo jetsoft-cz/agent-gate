@@ -1005,6 +1005,8 @@ func (g *Gate) rwHTTP(ctx context.Context, l *lease, req httpexec.Request) appro
 	out := approval.StepResult{Status: res.Status, Output: m.mask(res.Body), Truncated: res.Truncated, OK: res.Status < 400}
 	if !out.OK {
 		out.Error = fmt.Sprintf("HTTP %d", res.Status)
+	} else if note := rpcErrorNote(res); note != "" && byRules(t) {
+		out.OK, out.Error = false, note // the following steps do not run
 	}
 	if g.dropRejected(ctx, l, mintKey, res.Status) {
 		out.Error += " – " + tokenRejectedNote
