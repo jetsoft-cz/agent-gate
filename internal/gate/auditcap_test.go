@@ -89,6 +89,12 @@ func TestHugeInputsGiveSmallRecords(t *testing.T) {
 		}
 	}
 	for _, ev := range mem.all() {
+		if ev.Type == audit.TypeRWRequest { // holds the whole write, everything else in it is bounded
+			if len(ev.Steps) != MaxSteps || len(ev.Steps[MaxSteps-1].HTTP.Body) != MaxBodyLen {
+				t.Errorf("rw_request does not hold the whole write: %d steps", len(ev.Steps))
+			}
+			ev.Steps = nil
+		}
 		b, _ := json.Marshal(ev)
 		if len(b) > 16<<10 {
 			t.Errorf("record of %d bytes: %.200s", len(b), b)

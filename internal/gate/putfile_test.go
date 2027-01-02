@@ -1026,13 +1026,19 @@ func TestPutMaskingAndSecrets(t *testing.T) {
 	if e.fs.count("write") != 0 {
 		t.Error("written")
 	}
-	// audit: hashes and names, never content
+	// audit: hashes and names; the content only in the steps of the rw_request
 	rec := &memAudit{}
 	e.g.Audit = rec
 	if _, err := e.submit(t, deployer, "ha", putStep("infra", commitA, "ha/site/new.yaml", "/config/automations/n.yaml")); err != nil {
 		t.Fatal(err)
 	}
 	for _, ev := range rec.all() {
+		if ev.Type == audit.TypeRWRequest {
+			if len(ev.Steps) != 1 || ev.Steps[0].Put == nil || ev.Steps[0].Put.Content != "new: file\n" {
+				t.Errorf("rw_request record lacks the file: %+v", ev.Steps)
+			}
+			ev.Steps = nil
+		}
 		b, _ := json.Marshal(ev)
 		if strings.Contains(string(b), "new: file") || strings.Contains(string(b), ghToken) {
 			t.Errorf("audit record carries content: %s", b)

@@ -6,6 +6,8 @@ package audit
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -26,9 +28,13 @@ const (
 	TypeError    = "error"
 	TypeLogin    = "ui_login"
 
-	TypeRWRequest  = "rw_request"  // an agent submitted a write
+	// The records of one write carry its id in Request and together are the
+	// whole of it: what was asked for and why, who decided it, when and how,
+	// and what every executed step answered.
+	TypeRWRequest  = "rw_request"  // an agent submitted a write: the reason (Message) and the whole content (Steps)
 	TypeRWDecision = "rw_decision" // a human approved / rejected it (code approved | rejected)
-	TypeRWResult   = "rw_result"   // one executed step
+	TypeRWExpired  = "rw_expired"  // nobody decided it in time
+	TypeRWResult   = "rw_result"   // one executed step, with its whole output (up to the gate's output limit)
 
 	TypeAssignment = "assignment" // a role → target assignment changed (actor, target, old and new right)
 	TypeTarget     = "target"     // a target defined in the UI was created, changed or removed (actor, operation, new definition)
@@ -51,7 +57,8 @@ type Event struct {
 	Type string    `json:"type"`
 	// Principal is the Entra oid of the person who acted: the agent's user for
 	// ro and rw_request, the decider for rw_decision, the requester (who is
-	// also the approver) for rw_result, the signed-in person for UI events.
+	// also the approver) for rw_result and rw_expired, the signed-in person
+	// for UI events.
 	Principal     string `json:"principal,omitempty"`
 	PrincipalName string `json:"principal_name,omitempty"` // display label
 	Session       string `json:"session,omitempty"`        // MCP session
@@ -76,9 +83,90 @@ type Event struct {
 	Output     string `json:"output,omitempty"`  // beginning of the output
 	Truncated  bool   `json:"truncated,omitempty"`
 	DurationMS int64  `json:"duration_ms,omitempty"`
+
+	// rw records.
+	Kind      string `json:"kind,omitempty"`      // rw_request: ssh | http
+	Hash      string `json:"hash,omitempty"`      // rw_request, rw_decision: the SHA-256 the approval is bound to (approval.Hash)
+	Approval  string `json:"approval,omitempty"`  // rw_decision approved: ApprovalPasskey | ApprovalClick (Message has the details)
+	Requester string `json:"requester,omitempty"` // rw_decision: oid of the person whose request it is (an administrator may reject others')
+	Steps     []Step `json:"steps,omitempty"`     // rw_request: the whole content, masked
+
+	// Set only in the copy sent to a remote sink without the content
+	// (ForwardOptions.Content): the record had steps or output that were
+	// left out, and the SHA-256 of its line in the local file.
+	ContentOmitted bool   `json:"content_omitted,omitempty"`
+	RecordSHA256   string `json:"record_sha256,omitempty"`
 }
 
-// MaxOutput is how much output an audit record keeps.
+// How a write was approved (Event.Approval).
+const (
+	ApprovalPasskey = "passkey"
+	ApprovalClick   = "click"
+)
+
+// Step is one step of an rw_request as submitted (masked): an ssh command
+// (Exec, after the Prefix fixed by the rw filter PrefixFilter), an HTTP
+// request, or a file to write.
+type Step struct {
+	Exec         string   `json:"exec,omitempty"`
+	Prefix       string   `json:"prefix,omitempty"`
+	PrefixFilter string   `json:"prefix_filter,omitempty"`
+	HTTP         *HTTP    `json:"http,omitempty"`
+	Put          *PutFile `json:"put_file,omitempty"`
+}
+
+type HTTP struct {
+	Method  string            `json:"method"`
+	Path    string            `json:"path"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    string            `json:"body,omitempty"`
+}
+
+// PutFile is a put_file step: where the content came from, where it goes,
+// what it replaces, and the new content itself.
+type PutFile struct {
+	Inline    bool   `json:"inline,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Repo      string `json:"repo,omitempty"`
+	Commit    string `json:"commit,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Dest      string `json:"dest"`
+	NewSHA256 string `json:"new_sha256"`
+	NewSize   int    `json:"new_size"`
+	Mode      string `json:"mode,omitempty"`
+	OldExists bool   `json:"old_exists,omitempty"`
+	OldSHA256 string `json:"old_sha256,omitempty"`
+	OldSize   int    `json:"old_size,omitempty"`
+	OldMode   string `json:"old_mode,omitempty"`
+	OldOwner  string `json:"old_owner,omitempty"`
+	Content   string `json:"content"`
+}
+
+// Brief is e as a list shows it: without the steps, with the beginning of
+// the output only.
+func (e Event) Brief() Event {
+	e.Steps = nil
+	if len(e.Output) > MaxOutput {
+		e.Output, e.Truncated = cut(e.Output, MaxOutput), true
+	}
+	return e
+}
+
+// withoutContent is e without what a write sent and what a target answered:
+// the copy for a remote sink that should not hold it. line is e's line in
+// the local file.
+func (e Event) withoutContent(line []byte) Event {
+	if len(e.Steps) == 0 && e.Output == "" {
+		return e
+	}
+	sum := sha256.Sum256(line)
+	e.Steps, e.Output = nil, ""
+	e.ContentOmitted, e.RecordSHA256 = true, hex.EncodeToString(sum[:])
+	return e
+}
+
+// MaxOutput is how much output an audit record keeps, except an rw_result:
+// that one keeps what the gate kept.
 const MaxOutput = 4 << 10
 
 // MaxRecord is the hard limit of one serialized record. The gate bounds the
@@ -87,27 +175,82 @@ const MaxOutput = 4 << 10
 // flagged Truncated.
 const MaxRecord = 64 << 10
 
-// marshal serializes e within MaxRecord and returns the event as written.
-func marshal(e Event) ([]byte, Event, error) { return marshalWithin(e, MaxRecord) }
+// MaxContentRecord is MaxRecord for the records that hold the whole of a
+// write (rw_request, rw_result). The gate's own limits – 16 MiB for a call,
+// 1 MiB of files – keep every such record below it, JSON escaping included,
+// so none is cut in practice.
+const MaxContentRecord = 64 << 20
+
+// maxRecord is the hard limit of a record of type typ.
+func maxRecord(typ string) int {
+	if typ == TypeRWRequest || typ == TypeRWResult {
+		return MaxContentRecord
+	}
+	return MaxRecord
+}
+
+// marshal serializes e within its limit and returns the event as written.
+func marshal(e Event) ([]byte, Event, error) { return marshalWithin(e, maxRecord(e.Type)) }
+
+// encode is json.Marshal without the HTML escaping, which would make a body
+// of markup up to six times as long.
+func encode(e Event) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(e); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte{'\n'}), nil
+}
 
 // marshalWithin serializes e in at most max bytes: if it is longer, its text
 // fields are cut (shorter and shorter) and it is flagged Truncated. It
 // returns the event as serialized.
 func marshalWithin(e Event, max int) ([]byte, Event, error) {
-	line, err := json.Marshal(e)
+	line, err := encode(e)
 	if err != nil || len(line) <= max {
 		return line, e, err
 	}
 	e.Truncated = true
 	for limit := max / 16; ; limit /= 2 {
 		for _, f := range []*string{&e.Principal, &e.PrincipalName, &e.Session, &e.Source, &e.Request, &e.Target,
-			&e.Command, &e.Method, &e.Path, &e.Rule, &e.Match, &e.Code, &e.Message, &e.Output} {
+			&e.Command, &e.Method, &e.Path, &e.Rule, &e.Match, &e.Code, &e.Message, &e.Output, &e.Kind, &e.Hash, &e.Requester} {
 			*f = cut(*f, limit)
 		}
-		if line, err = json.Marshal(e); err != nil || len(line) <= max || limit == 0 {
+		e.Steps = cutSteps(e.Steps, limit)
+		if line, err = encode(e); err != nil || len(line) <= max || limit == 0 {
 			return line, e, err
 		}
 	}
+}
+
+// cutSteps returns copies of steps with every text cut to n bytes (no steps
+// at all for 0).
+func cutSteps(steps []Step, n int) []Step {
+	if n == 0 {
+		return nil
+	}
+	steps = slices.Clone(steps)
+	for i := range steps {
+		s := &steps[i]
+		s.Exec, s.Prefix = cut(s.Exec, n), cut(s.Prefix, n)
+		if s.HTTP != nil {
+			h := *s.HTTP
+			h.Path, h.Body = cut(h.Path, n), cut(h.Body, n)
+			h.Headers = make(map[string]string, len(s.HTTP.Headers))
+			for k, v := range s.HTTP.Headers {
+				h.Headers[cut(k, n)] = cut(v, n)
+			}
+			s.HTTP = &h
+		}
+		if s.Put != nil {
+			p := *s.Put
+			p.Content, p.Path, p.Dest = cut(p.Content, n), cut(p.Path, n), cut(p.Dest, n)
+			s.Put = &p
+		}
+	}
+	return steps
 }
 
 // cut shortens s to at most n bytes at a rune boundary.
@@ -198,7 +341,7 @@ func (l *Log) Write(e Event) error {
 	if e.Time.IsZero() {
 		e.Time = l.now()
 	}
-	if len(e.Output) > MaxOutput {
+	if e.Type != TypeRWResult && len(e.Output) > MaxOutput {
 		e.Output, e.Truncated = e.Output[:MaxOutput], true
 	}
 	line, e, err := marshal(e) // e as written: possibly cut
@@ -206,6 +349,7 @@ func (l *Log) Write(e Event) error {
 		return err
 	}
 
+	brief := e.Brief() // in memory and for watchers: never the whole content
 	l.mu.Lock()
 	var observers []func(Event)
 	for _, f := range l.observers {
@@ -215,7 +359,7 @@ func (l *Log) Write(e Event) error {
 		l.mu.Unlock()
 		// after the lock: an observer never delays another writer's record
 		for _, f := range observers {
-			f(e)
+			f(brief)
 		}
 	}()
 	werr := l.rotate(e.Time)
@@ -227,13 +371,13 @@ func (l *Log) Write(e Event) error {
 	if l.fwd != nil {
 		l.fwd.Enqueue(e, line)
 	}
-	l.recent = append(l.recent, e)
+	l.recent = append(l.recent, brief)
 	if len(l.recent) > l.keep {
 		l.recent = l.recent[len(l.recent)-l.keep:]
 	}
 	for ch := range l.subs {
 		select {
-		case ch <- e:
+		case ch <- brief:
 		default: // slow subscriber loses events, the file has them all
 		}
 	}
@@ -257,7 +401,8 @@ func (l *Log) rotate(t time.Time) error {
 	return nil
 }
 
-// Recent returns up to n most recent events, newest first.
+// Recent returns up to n most recent events, newest first (Brief: the whole
+// content of a write is only in the files – History).
 func (l *Log) Recent(n int) []Event {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -277,7 +422,12 @@ func (l *Log) Recent(n int) []Event {
 // disk (what survives a restart); a line that does not decode (the end of a
 // record being written right now) is skipped. Within a day the records of
 // all writers are merged by time.
-func (l *Log) History(f func(Event) bool) error {
+func (l *Log) History(f func(Event) bool) error { return l.HistoryOf("", f) }
+
+// HistoryOf is History for the records whose line contains the text sub (as
+// serialized; "": all). It saves decoding every other record; f still has to
+// check the field it means.
+func (l *Log) HistoryOf(sub string, f func(Event) bool) error {
 	names, err := filepath.Glob(filepath.Join(l.dir, "*.jsonl"))
 	if err != nil {
 		return err
@@ -308,7 +458,7 @@ func (l *Log) History(f func(Event) bool) error {
 			}
 			for _, line := range bytes.Split(b, []byte{'\n'}) {
 				var e Event
-				if len(line) == 0 || json.Unmarshal(line, &e) != nil {
+				if len(line) == 0 || !bytes.Contains(line, []byte(sub)) || json.Unmarshal(line, &e) != nil {
 					continue
 				}
 				evs = append(evs, e)
@@ -339,7 +489,7 @@ func (l *Log) Subscribe() (<-chan Event, func()) {
 }
 
 // Observe calls f with every event written from now on (as written: masked,
-// possibly cut), after the write and outside the log's lock, possibly from
+// Brief), after the write and outside the log's lock, possibly from
 // several goroutines at once. Unlike Subscribe it loses nothing; f must not
 // block (the UI's live updates only mark what changed). The returned func
 // stops the calls.

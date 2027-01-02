@@ -640,7 +640,7 @@ func (g *Gate) rejectPendingOn(ctx context.Context, p access.Principal, target s
 			continue
 		}
 		if _, err := g.Queue.Reject(r.ID, approval.Person{OID: p.OID, Name: p.Name}, true, "the target's definition was changed – submit the write again"); err == nil {
-			g.record(ctx, p, audit.Event{Type: audit.TypeRWDecision, Code: "rejected", Target: target, Request: r.ID,
+			g.record(ctx, p, audit.Event{Type: audit.TypeRWDecision, Code: "rejected", Target: target, Request: r.ID, Hash: r.Hash, Requester: r.Requester,
 				Message: "rejected automatically: the target's definition was changed"})
 		}
 	}

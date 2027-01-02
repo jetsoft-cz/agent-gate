@@ -31,6 +31,7 @@ type putView struct {
 	Hunks                                               []hunkView
 	Full                                                string // the whole new content
 	FullOpen                                            bool   // the full content is shown expanded (no diff to read)
+	FromLog                                             bool   // from the audit log, which has no current file to compare with
 }
 
 type hunkView struct {

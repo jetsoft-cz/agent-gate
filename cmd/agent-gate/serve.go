@@ -148,10 +148,10 @@ func serveRun(ctx context.Context, args []string) error {
 			mcpWarn.policy(c)
 		}
 		if st == gate.SealMismatch {
-			fw.set("", "")
+			fw.set("", "", false)
 			return
 		}
-		fw.set(c.Audit.Forward, c.Audit.ForwardCA)
+		fw.set(c.Audit.Forward, c.Audit.ForwardCA, c.Audit.ForwardContent)
 	})
 	// The policy (policy.json, assignments.json, policy.seal in state_dir).
 	if err := g.LoadPolicy(cfg.Server.StateDir); err != nil {

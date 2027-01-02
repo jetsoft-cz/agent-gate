@@ -113,6 +113,7 @@ func (g *Gate) RWRequest(ctx context.Context, p access.Principal, targetName str
 	if r != nil {
 		e.Request = r.ID
 		e.Command = g.mask(summary(r.Steps)) // as stored (canonical under an rw filter)
+		e.Kind, e.Hash, e.Steps = r.Kind, r.Hash, g.auditSteps(r.Steps)
 	}
 	if err != nil {
 		var ge *Error
@@ -384,6 +385,46 @@ func summary(steps []approval.Step) string {
 	return b.String()
 }
 
+// auditSteps is the whole content of a write for its rw_request record,
+// masked. (The current file a put_file step replaces is not part of the
+// request; the record has its hash.)
+func (g *Gate) auditSteps(steps []approval.Step) []audit.Step {
+	out := make([]audit.Step, len(steps))
+	for i, s := range steps {
+		a := audit.Step{Exec: g.mask(s.Exec), Prefix: g.mask(s.Prefix), PrefixFilter: s.PrefixFilter}
+		if h := s.HTTP; h != nil {
+			a.HTTP = &audit.HTTP{Method: h.Method, Path: g.mask(h.Path), Body: g.mask(h.Body)}
+			for k, v := range h.Headers {
+				if a.HTTP.Headers == nil {
+					a.HTTP.Headers = map[string]string{}
+				}
+				a.HTTP.Headers[g.mask(k)] = g.mask(v)
+			}
+		}
+		if pf := s.Put; pf != nil {
+			a.Put = &audit.PutFile{Inline: pf.Inline, Source: pf.Source, Repo: pf.Repo, Commit: pf.Commit, Path: g.mask(pf.Path), Dest: g.mask(pf.Dest),
+				NewSHA256: pf.NewSHA256, NewSize: pf.NewSize, Mode: pf.Mode, Content: g.mask(string(pf.Content)),
+				OldExists: pf.Old.Exists, OldSHA256: pf.Old.SHA256, OldSize: pf.Old.Size, OldMode: pf.Old.Mode, OldOwner: pf.Old.Owner}
+		}
+		out[i] = a
+	}
+	return out
+}
+
+// requestExpired records that nobody decided a request in time, under the
+// person whose request it was (a Queue watcher: no lock of the queue is held).
+func (g *Gate) requestExpired(c approval.Change) {
+	if c.State != approval.Expired {
+		return
+	}
+	r, err := g.Queue.GetAny(c.ID)
+	if err != nil {
+		return
+	}
+	g.record(WithCaller(context.Background(), Caller{Session: r.Session, Source: r.Source}), access.Principal{OID: r.Requester, Name: r.RequesterName},
+		audit.Event{Type: audit.TypeRWExpired, Target: r.Target, Request: r.ID, Message: "nobody decided it before " + r.Expires.Format(time.RFC3339)})
+}
+
 // RWStatus returns a request of p, waiting up to wait (max MaxWait) while it
 // is pending or running. Anybody else's request answers not_found.
 func (g *Gate) RWStatus(ctx context.Context, p access.Principal, id string, wait time.Duration) (*approval.Request, error) {
@@ -625,7 +666,14 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 			}
 		}
 	}
-	r, err = g.Queue.Approve(id, hash, approval.Person{OID: p.OID, Name: p.Name})
+	how, with := audit.ApprovalClick, "with a click, without a passkey (not required by the target)"
+	if withPasskey {
+		how, with = audit.ApprovalPasskey, fmt.Sprintf("with passkey %q (credential %s)", use.Label, shortID(use.CredentialID))
+	}
+	if from != "" {
+		with += "; the write key was loaded for this request only, " + from
+	}
+	r, err = g.Queue.Approve(id, hash, approval.Person{OID: p.OID, Name: p.Name, With: with})
 	switch {
 	case errors.Is(err, approval.ErrHash):
 		return nil, "", errHashMismatch
@@ -641,16 +689,8 @@ func (g *Gate) approve(ctx context.Context, p access.Principal, id, hash string,
 		g.armHolder(h, p)
 	}
 	unlock()
-	e := audit.Event{Type: audit.TypeRWDecision, Target: r.Target, Request: r.ID, Code: "approved"}
-	if withPasskey {
-		e.Message = fmt.Sprintf("with passkey %q (credential %s)", use.Label, shortID(use.CredentialID))
-	} else {
-		e.Message = "with a click, without a passkey (not required by the target)"
-	}
-	if from != "" {
-		e.Message += "; the write key was loaded for this request only, " + from
-	}
-	g.record(ctx, p, e)
+	g.record(ctx, p, audit.Event{Type: audit.TypeRWDecision, Target: r.Target, Request: r.ID, Code: "approved",
+		Hash: r.Hash, Requester: r.Requester, Approval: how, Message: with})
 
 	ch := make(chan struct{})
 	go func() {
@@ -862,7 +902,8 @@ func (g *Gate) Reject(ctx context.Context, p access.Principal, id, note string) 
 		g.denied(ctx, p, "reject", "", id, CodeNotFound)
 		return errNoRequest(id)
 	}
-	g.record(ctx, p, audit.Event{Type: audit.TypeRWDecision, Target: r.Target, Request: r.ID, Code: "rejected", Message: r.Note})
+	g.record(ctx, p, audit.Event{Type: audit.TypeRWDecision, Target: r.Target, Request: r.ID, Code: "rejected",
+		Hash: r.Hash, Requester: r.Requester, Message: g.mask(r.Note)})
 	return nil
 }
 

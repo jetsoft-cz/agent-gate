@@ -264,6 +264,9 @@ type Audit struct {
 	// ForwardCA is an optional PEM CA bundle to verify the receiver's
 	// certificate (syslog+tls only; default: the system roots).
 	ForwardCA string `toml:"forward_ca,omitempty"`
+	// ForwardContent also sends the content of writes (headers, bodies,
+	// files) and outputs. Default false: they stay in the local files only.
+	ForwardContent bool `toml:"forward_content,omitempty"`
 }
 
 type Target struct {
@@ -930,8 +933,13 @@ func (c *Config) policyErrors() []error {
 		case c.Audit.ForwardCA != "" && scheme != audit.SchemeTLS:
 			add("audit.forward_ca is only for %s", audit.SchemeTLS)
 		}
-	} else if c.Audit.ForwardCA != "" {
-		add("audit.forward_ca is set but audit.forward is not")
+	} else {
+		if c.Audit.ForwardCA != "" {
+			add("audit.forward_ca is set but audit.forward is not")
+		}
+		if c.Audit.ForwardContent {
+			add("audit.forward_content is set but audit.forward is not")
+		}
 	}
 	if p := c.Audit.ForwardCA; p != "" && !isAbs(p) {
 		add("audit.forward_ca must be an absolute path")

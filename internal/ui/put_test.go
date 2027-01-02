@@ -162,7 +162,7 @@ func TestPutNewFileAndSpecialCases(t *testing.T) {
 	r.State = approval.Done
 	f.gate.add(r)
 	_, page = c.get(t, path("/rw/0c0000000000000000000006"))
-	if len(preBlocks(t, page)) != 0 || !strings.Contains(page, "no longer held by the gate") {
+	if len(preBlocks(t, page)) != 0 || !strings.Contains(page, "no longer held in memory") {
 		t.Fatal("released content")
 	}
 

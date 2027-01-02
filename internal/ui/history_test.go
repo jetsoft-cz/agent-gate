@@ -19,6 +19,9 @@ type withFiles struct {
 }
 
 func (w withFiles) History(f func(audit.Event) bool) error { return w.files.History(f) }
+func (w withFiles) HistoryOf(sub string, f func(audit.Event) bool) error {
+	return w.files.HistoryOf(sub, f)
+}
 
 // History lists the audit records from the files on disk – also those from
 // before a restart, which the in-memory buffer no longer has – 100 at a time

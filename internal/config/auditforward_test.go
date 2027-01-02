@@ -12,6 +12,7 @@ func TestAuditForwardConfig(t *testing.T) {
 		"[audit]\nforward = \"syslog+tls://logs.example.com:6514\"\n",
 		"[audit]\nforward = \"syslog+tls://logs.example.com:6514\"\nforward_ca = \"/etc/agent-gate/log-ca.pem\"\n",
 		"[audit]\nforward = \"syslog+tcp://192.0.2.10:514\"\n",
+		"[audit]\nforward = \"syslog+tcp://192.0.2.10:514\"\nforward_content = true\n",
 		"[audit]\nforward = \"syslog+udp://[2001:db8::10]:514\"\n",
 	} {
 		c, err := loadText(t, mintedBase+ok)
@@ -30,6 +31,7 @@ func TestAuditForwardConfig(t *testing.T) {
 		{"[audit]\nforward = \"syslog+tcp://h:514\"\nforward_ca = \"/etc/ca.pem\"\n", "forward_ca is only for syslog+tls"},
 		{"[audit]\nforward = \"syslog+udp://h:514\"\nforward_ca = \"/etc/ca.pem\"\n", "forward_ca is only for syslog+tls"},
 		{"[audit]\nforward_ca = \"/etc/ca.pem\"\n", "audit.forward is not"},
+		{"[audit]\nforward_content = true\n", "audit.forward_content is set but audit.forward is not"},
 		{"[audit]\nforward = \"syslog+tls://h:6514\"\nforward_ca = \"ca.pem\"\n", "absolute path"},
 		{"[audit]\nforward = \"syslog+tls://h:6514\"\ninsecure_skip_verify = true\n", "unknown keys"},
 	} {

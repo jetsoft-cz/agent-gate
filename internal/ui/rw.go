@@ -26,6 +26,7 @@ type resultView struct {
 	Output    string
 	Error     string
 	Truncated bool
+	Whole     string // the page with the whole output, when Output is only its beginning (lists)
 }
 
 type stepView struct {
@@ -38,7 +39,8 @@ type stepView struct {
 	Long         bool     // more than longLines: a scroll box with a note above it
 	Put          *putView // a put_file step (Text is then its full new content)
 	Result       *resultView
-	Open         bool // the card is shown expanded (its own page): disclosures open
+	Open         bool   // the card is shown expanded (its own page): disclosures open
+	Whole        string // the page with the whole content, when Text is only its beginning (lists)
 }
 
 // longLines is the long-content rule of the approval card: a block of up to
@@ -62,6 +64,10 @@ type rwView struct {
 	When, WhenLabel                                           string // history: when it was decided / expired, and which
 	FirstLine                                                 string // history: the first line of the first step (clipped)
 	MoreLines, MoreSteps                                      int    // history: what the first line leaves out
+	ReasonLine                                                string // history: the reason on one line (clipped)
+	WhenBy                                                    string // history: who decided it, when not the requester
+	DecidedWith                                               string // how it was approved
+	Partial                                                   bool   // from an older audit record: headers, bodies and files are missing
 	Pending, Running                                          bool
 	CanApprove, CanReject                                     bool   // for the viewing person
 	Blocked                                                   string // why the requester cannot approve now
@@ -100,7 +106,7 @@ func stepText(s approval.Step) string {
 func (s *Server) view(ss *session, r *approval.Request) rwView {
 	v := rwView{
 		ID: r.ID, Requester: r.RequesterName, Target: r.Target, Kind: r.Kind, Session: r.Session, Source: r.Source, CSRF: ss.csrf,
-		Reason: r.Reason, Hash: r.Hash, State: r.State, Note: r.Note, DecidedBy: r.DecidedBy,
+		Reason: r.Reason, Hash: r.Hash, State: r.State, Note: r.Note, DecidedBy: r.DecidedBy, DecidedWith: r.DecidedWith,
 		Created: ts(r.Created), Expires: ts(r.Expires),
 		Pending: r.State == approval.Pending, Running: r.State == approval.Running,
 	}
@@ -175,6 +181,10 @@ func (v *rwView) history(r *approval.Request) {
 	default:
 		v.When, v.WhenLabel = ts(r.Created), "created"
 	}
+	if r.DecidedAt != nil && r.DecidedByOID != r.Requester && r.DecidedByOID != "" {
+		v.WhenBy = r.DecidedBy
+	}
+	v.ReasonLine = clip(historyClip, strings.Join(strings.Fields(r.Reason), " "))
 	if len(r.Steps) == 0 {
 		return
 	}
@@ -199,14 +209,14 @@ func (s *Server) rwDetail(w http.ResponseWriter, r *http.Request, ss *session) {
 		return
 	}
 	since := s.live.cursor(ss.p) // before the data (live.go)
-	// the gate returns only the person's own requests (any for an admin);
-	// anything else is "not found"
-	req, err := s.gate.RWGet(ss.p, id)
+	// only the person's own requests (any for an admin), also from the audit
+	// log; anything else is "not found"
+	req, err := s.findRequest(ss, id)
 	if err != nil {
-		errorPage(w, http.StatusNotFound, "no such request (it may have been dropped after a restart)")
+		errorPage(w, http.StatusNotFound, "no such request")
 		return
 	}
-	v := s.view(ss, req)
+	v := s.histView(ss, req)
 	v.Detail, v.Open = true, true
 	for i := range v.Steps {
 		v.Steps[i].Open = true
@@ -267,9 +277,8 @@ func (s *Server) rwReject(w http.ResponseWriter, r *http.Request, ss *session) {
 }
 
 // rwLists splits requests for a page: every pending one in full, the most
-// recent others (at most max) as a history; more reports that there are
-// older finished ones than those listed.
-func (s *Server) rwLists(ss *session, reqs []*approval.Request, max int) (pending, history []rwView, more bool) {
+// recent others (at most max) as a history.
+func (s *Server) rwLists(ss *session, reqs []*approval.Request, max int) (pending, history []rwView) {
 	for _, r := range reqs {
 		switch {
 		case r.State == approval.Pending:
@@ -277,9 +286,8 @@ func (s *Server) rwLists(ss *session, reqs []*approval.Request, max int) (pendin
 		case len(history) < max:
 			v := s.view(ss, r)
 			v.Open = true // inside the row's own disclosure: the whole card at once
+			v.clipLong()
 			history = append(history, v)
-		default:
-			more = true
 		}
 	}
 	return

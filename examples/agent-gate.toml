@@ -79,13 +79,14 @@ folder_id  = "00000000-0000-0000-0000-000000000001"
 default_ttl = "8h"                                     # how long an activation opens a target without unlock_ttl
 max_ttl     = "12h"                                    # longest activation / unlock_ttl (hard cap 24h)
 
-# Forward every audit record to a remote syslog receiver as it is written (RFC 5424,
+# Forward every audit record (without the content of writes and outputs) to a remote syslog receiver as it is written (RFC 5424,
 # octet-counting framing over TCP/TLS – the receiver must support it and accept
 # ~65 KiB messages; see docs/deploy.md §12). The local files stay the primary record;
 # forwarding never blocks the gate. Strongly recommended before multi-user use.
 # [audit]
 # forward    = "syslog+tls://logs.example.net:6514"   # or syslog+tcp://host:port, syslog+udp://host:port
 # forward_ca = "/etc/agent-gate/log-ca.pem"           # optional CA bundle (syslog+tls only); default: system roots
+# forward_content = true                              # default false: headers, bodies, files and outputs stay in the local files
 
 # ── targets ─────────────────────────────────────────────────────────────────
 # description: one line shown to people (admin UI) and agents (list_targets).

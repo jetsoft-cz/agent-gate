@@ -95,6 +95,8 @@ type pageData struct {
 	OnHistory   bool                // the History page (full lists) rather than the dashboard
 	Query       string              // History: the search (?q=), "" for none
 	FromLog     bool                // History: the events come from the audit files on disk
+	ReqFromLog  bool                // History: the requests come from the audit files on disk
+	Raw         bool                // History: the events include the records of the requests above (?raw=1)
 }
 
 // EventsExpanded reports whether older events than the first step are shown.
@@ -125,6 +127,17 @@ func (d pageData) RequestsURL(n int) string {
 	return d.pageURL(events, n) + "#requests"
 }
 
+// RawURL is History's own URL with the raw records of requests among the
+// events switched on or off, the rest kept, anchored at the events.
+func (d pageData) RawURL() string {
+	d.Raw = !d.Raw
+	n := 0
+	if d.EventsExpanded() {
+		n = d.EventsCap
+	}
+	return d.EventsURL(n)
+}
+
 func (d pageData) pageURL(events, requests int) string {
 	v := url.Values{}
 	if events > 0 {
@@ -135,6 +148,9 @@ func (d pageData) pageURL(events, requests int) string {
 	}
 	if d.Query != "" {
 		v.Set("q", d.Query)
+	}
+	if d.Raw {
+		v.Set("raw", "1")
 	}
 	u := path(d.Page)
 	if q := v.Encode(); q != "" {
@@ -202,10 +218,11 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request, ss *session) {
 	render(w, r, dashboard, d, dashboardRegions)
 }
 
-// History is the page with the whole record: every request the gate keeps in
-// memory (since it started; up to fullHistory) that is no longer pending,
-// and the audit records from the daily files on disk – also those from
-// before the last restart. Both lists are one long page without scroll
+// History is the page with the whole record, read from the audit log's daily
+// files on disk – also from before the last restart: every request that is no
+// longer pending, put together from its records (history.go), and all the
+// other records as events; ?raw=1 lists the requests' own records there too.
+// Both lists are one long page without scroll
 // boxes, historyStep rows at first and historyStep more with each "Show
 // older …" link (?requests=N, ?events=N); finding something old is the
 // full-text search (?q=), which narrows both lists. The same "View all"
@@ -213,7 +230,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request, ss *session) {
 func (s *Server) historyPage(w http.ResponseWriter, r *http.Request, ss *session) {
 	d := pageData{header: s.liveHeader(r, ss, "History", "history", "history")}
 	d.HistoryCap, d.Page, d.OnHistory = stepLimit(r, "requests", historyStep, fullHistory), "/history", true
-	d.Query = searchQuery(r)
+	d.Query, d.Raw = searchQuery(r), r.URL.Query().Get("raw") == "1"
 	s.lists(r, ss, &d)
 	d.Pending = nil // the History page lists only finished requests
 	render(w, r, historyTmpl, d, historyRegions)
@@ -232,27 +249,25 @@ func (s *Server) lists(r *http.Request, ss *session, d *pageData) {
 			reqs, d.ViewAll = all, true
 		}
 	}
-	terms := searchTerms(d.Query)
-	if len(terms) > 0 {
-		var hit []*approval.Request
-		for _, rq := range reqs {
-			if matchAll(requestText(rq), terms) {
-				hit = append(hit, rq)
-			}
-		}
-		reqs = hit
-	}
-	var more bool
-	d.Pending, d.History, more = s.rwLists(ss, reqs, d.HistoryCap)
 	if d.OnHistory {
+		terms := searchTerms(d.Query)
+		hist, more, fromLog := s.historyRequests(ss, d.ViewAll, reqs, d.HistoryCap, terms)
+		d.ReqFromLog = fromLog
+		for _, h := range hist {
+			v := s.histView(ss, h)
+			v.Open = true
+			v.clipLong()
+			d.History = append(d.History, v)
+		}
 		if more && d.HistoryCap < fullHistory {
 			d.ReqOlder = min(d.HistoryCap+historyStep, fullHistory)
 		}
 		d.EventsStep = historyStep
 		d.EventsCap = stepLimit(r, "events", historyStep, historyEventsMax)
-		d.Events, d.EventsOlder, d.FromLog = s.loggedEvents(ss, d.ViewAll, d.EventsCap, terms)
+		d.Events, d.EventsOlder, d.FromLog = s.loggedEvents(ss, d.ViewAll, d.Raw, d.EventsCap, terms)
 		return
 	}
+	d.Pending, d.History = s.rwLists(ss, reqs, d.HistoryCap)
 	d.EventsStep = eventsStep
 	d.EventsCap = eventsLimit(r, eventsMax)
 	d.Events, d.EventsOlder = s.recentEvents(ss, d.ViewAll, d.EventsCap)
@@ -296,12 +311,13 @@ func stepLimit(r *http.Request, param string, step, max int) int {
 
 // recentEvents returns the newest limit records of the recent audit log the
 // person may see – their own; everybody's only for all (an administrator
-// with "View all" on) – and the ?events= value that shows older ones (0 when
+// with "View all" on), without those the request list shows as requests
+// (groupedEvent) – and the ?events= value that shows older ones (0 when
 // there are none).
 func (s *Server) recentEvents(ss *session, all bool, limit int) ([]audit.Event, int) {
 	var out []audit.Event
 	for _, e := range s.events.Recent(eventsMax) {
-		if !all && e.Principal != ss.p.OID {
+		if (!all && e.Principal != ss.p.OID) || groupedEvent(e, all) {
 			continue
 		}
 		if len(out) == limit {
@@ -317,16 +333,17 @@ func (s *Server) recentEvents(ss *session, all bool, limit int) ([]audit.Event, 
 // the gate's last restart.
 type eventFiles interface {
 	History(f func(audit.Event) bool) error
+	HistoryOf(sub string, f func(audit.Event) bool) error
 }
 
 // loggedEvents is recentEvents for History: the records the person may see
-// (the same rule) that match every search term, newest first, read from the
+// (the same rule; with raw also the records of the listed requests) that match every search term, newest first, read from the
 // audit files on disk; it stops reading at the first record past limit. An
 // audit log without files – or one that cannot be read – gives the records
 // kept in memory instead (fromLog false).
-func (s *Server) loggedEvents(ss *session, all bool, limit int, terms []string) (out []audit.Event, older int, fromLog bool) {
+func (s *Server) loggedEvents(ss *session, all, raw bool, limit int, terms []string) (out []audit.Event, older int, fromLog bool) {
 	keep := func(e audit.Event) bool {
-		return (all || e.Principal == ss.p.OID) && matchAll(eventText(e), terms)
+		return (all || e.Principal == ss.p.OID) && (raw || !groupedEvent(e, all)) && matchAll(eventText(e), terms)
 	}
 	more := false
 	if lf, ok := s.events.(eventFiles); ok {
@@ -338,7 +355,7 @@ func (s *Server) loggedEvents(ss *session, all bool, limit int, terms []string) 
 				more = true
 				return false
 			}
-			out = append(out, e)
+			out = append(out, e.Brief())
 			return true
 		})
 		if err == nil {
@@ -416,14 +433,19 @@ func eventText(e audit.Event) string {
 }
 
 // requestText is what the search looks in for a request: id, state, target,
-// kind, requester, reason, the decision and every step as shown – lower-cased.
+// kind, requester, reason, the decision, every step as shown and what it
+// answered – lower-cased.
 func requestText(r *approval.Request) string {
-	f := []string{r.ID, r.State, r.Target, r.Kind, r.RequesterName, r.Reason, r.DecidedBy, r.Note, ts(r.Created)}
+	f := []string{r.ID, r.State, r.Target, r.Kind, r.Requester, r.RequesterName, r.Session, r.Source, r.Hash, r.Reason,
+		r.DecidedBy, r.DecidedWith, r.Note, ts(r.Created), ts(r.DecidedAt)}
 	for _, st := range r.Steps {
 		f = append(f, st.Prefix, stepText(st))
 		if st.Put != nil {
-			f = append(f, st.Put.Path, st.Put.Dest)
+			f = append(f, st.Put.Source, st.Put.Commit, st.Put.Path, st.Put.Dest)
 		}
+	}
+	for _, res := range r.Results {
+		f = append(f, resultText(res))
 	}
 	return strings.ToLower(strings.Join(f, "\n"))
 }
@@ -472,17 +494,17 @@ var refusedMessage = messageData{Title: "Not allowed", Icon: "ban", Tone: toneWa
 	Hint:    "Ask an administrator to assign you the agent-gate-member role.", Back: "/", BackLabel: "Back to the sign-in page"}
 
 // historyTable lists the requests that are no longer pending, one row each:
-// state, target, requester (when somebody else), the first line of the
-// content – shortened with an explicit marker: this is a history list, not
+// state, target, requester (when somebody else), the agent's reason and the
+// first line of the content – shortened with an explicit marker: this is a history list, not
 // an approval surface – and when it was decided; the row's disclosure holds
 // the full card (content, results, facts).
 const historyTable = `{{define "history"}}<div class="live-region" id="requests" data-region="history" data-cap="{{.HistoryCap}}">{{if .History}}<section class="card" aria-labelledby="hist-h">
-<div class="card-head"><h2 id="hist-h">{{icon "list"}}{{if .OnHistory}}{{if .ViewAll}}Request history – all people{{else}}Your request history{{end}}{{else}}{{if .ViewAll}}Recent requests – all people{{else}}Your recent requests{{end}}{{end}}</h2><span class="muted small">{{if .Query}}matching the search; {{end}}newest first; open a row for the whole request{{if .OnHistory}} · since the gate last started – older requests are in the events below{{else}} · <a href="{{path "/history"}}">all in History</a>{{end}}</span></div>
+<div class="card-head"><h2 id="hist-h">{{icon "list"}}{{if .OnHistory}}{{if .ViewAll}}Request history – all people{{else}}Your request history{{end}}{{else}}{{if .ViewAll}}Recent requests – all people{{else}}Your recent requests{{end}}{{end}}</h2><span class="muted small">{{if .Query}}matching the search; {{end}}newest first; open a row for the whole request{{if .OnHistory}}{{if .ReqFromLog}} · from the audit log on disk{{else}} · since the gate last started{{end}}{{else}} · <a href="{{path "/history"}}">all in History</a>{{end}}</span></div>
 <ul class="hist">
 {{range .History}}<li class="hist-row" data-rid="{{.ID}}" data-state="{{.State}}"><details class="hist-item"><summary class="hist-sum">
 <span class="hist-state">{{template "badge" (badge "state" .State)}}</span><span class="tname">{{.Target}}</span>{{if not .Own}}<span class="requester">{{icon "user"}}<span class="vh">requested by </span>{{.Requester}}</span>{{end}}
-<span class="hist-cmd"><code class="hist-line">{{.FirstLine}}</code>{{if .MoreLines}}<span class="hist-more">…(+{{.MoreLines}} lines)</span>{{end}}{{if .MoreSteps}}<span class="hist-more">(+{{.MoreSteps}} {{if eq .MoreSteps 1}}step{{else}}steps{{end}})</span>{{end}}</span>
-<span class="hist-when">{{.WhenLabel}} <span class="time">{{lt .When}}</span></span></summary>
+<span class="hist-what">{{if .ReasonLine}}<span class="hist-reason"><span class="vh">reason: </span>{{.ReasonLine}}</span>{{end}}<span class="hist-cmd"><code class="hist-line">{{.FirstLine}}</code>{{if .MoreLines}}<span class="hist-more">…(+{{.MoreLines}} lines)</span>{{end}}{{if .MoreSteps}}<span class="hist-more">(+{{.MoreSteps}} {{if eq .MoreSteps 1}}step{{else}}steps{{end}})</span>{{end}}</span></span>
+<span class="hist-when">{{.WhenLabel}}{{if .WhenBy}} by {{.WhenBy}}{{end}} <span class="time">{{lt .When}}</span></span></summary>
 {{template "rwcard" .}}</details><a class="hist-link" href="{{path "/rw/"}}{{.ID}}">{{icon "arrow-right"}}<span class="vh">Request {{.ID}} on its own page</span></a></li>
 {{end}}</ul>
 {{if or .ReqOlder .RequestsExpanded}}<p class="events-more small">{{if .ReqOlder}}<a href="{{.RequestsURL .ReqOlder}}">{{icon "arrow-down"}}Show older requests</a>{{end}}{{if .RequestsExpanded}}<a href="{{.RequestsURL 0}}">Newest only</a>{{end}}</p>{{end}}
@@ -595,12 +617,12 @@ const forwardCard = `{{define "forward"}}<div class="live-region" data-region="f
 // a plain link (?events=N, no JavaScript needed); denials and errors stand
 // out (badge and a tinted row), routine events stay quiet.
 const eventsSection = `{{define "eventsec"}}<div class="live-region" id="events" data-region="events" data-cap="{{.EventsCap}}">{{if .Events}}<section class="card" aria-labelledby="events-h">
-<div class="card-head"><h2 id="events-h">{{icon "file-text"}}{{if .ViewAll}}{{if .OnHistory}}Events{{else}}Recent events{{end}} – all people{{else}}Your {{if .OnHistory}}events{{else}}recent events{{end}}{{end}}</h2><span class="muted small">{{if .Query}}matching the search; {{end}}newest first; click a row to see all of it{{if .FromLog}} · from the audit log on disk{{end}}{{if not .OnHistory}} · <a href="{{path "/history"}}#events">all in History</a>{{end}}</span></div>
+<div class="card-head"><h2 id="events-h">{{icon "file-text"}}{{if .ViewAll}}{{if .OnHistory}}Events{{else}}Recent events{{end}} – all people{{else}}Your {{if .OnHistory}}events{{else}}recent events{{end}}{{end}}</h2><span class="muted small">{{if .Query}}matching the search; {{end}}newest first; click a row to see all of it{{if .FromLog}} · from the audit log on disk{{end}}{{if .OnHistory}} · {{if .Raw}}with the raw records of the requests above – <a href="{{.RawURL}}">hide them</a>{{else}}requests are listed above – <a href="{{.RawURL}}">show their raw records too</a>{{end}}{{else}} · <a href="{{path "/history"}}#events">all in History</a>{{end}}</span></div>
 <div class="table-wrap{{if not .OnHistory}} scroll{{end}}"><table class="ev-table"><thead><tr><th scope="col">Time</th><th scope="col">Type</th><th scope="col">Person</th><th scope="col">Session</th><th scope="col">Target</th><th scope="col">Request</th><th scope="col">Result</th></tr></thead><tbody>
 {{range .Events}}<tr data-key="{{evkey .}}" class="ev-row{{if or (eq .Type "denied") (eq .Type "error")}} row-danger{{else if eq .Type "warning"}} row-warning{{end}}" tabindex="0" aria-expanded="false"><td class="time ev-time">{{lt .Time}}</td><td>{{template "badge" (badge "event" .Type)}}</td><td>{{.PrincipalName}}</td>
 <td class="mono">{{printf "%.8s" .Session}}</td><td>{{if .Target}}<span class="tname">{{.Target}}</span>{{end}}</td>
-<td class="mono ev-clip">{{if .Command}}{{.Command}}{{else}}{{.Method}} {{.Path}}{{if .Match}} · {{.Match}}{{end}}{{end}}</td>
+<td class="mono ev-clip">{{if .Command}}{{.Command}}{{else}}{{.Method}} {{.Path}}{{if .Match}} · {{.Match}}{{end}}{{end}}{{if and (reqid .Request) (ne .Type "denied")}} <a class="ev-req" href="{{path "/rw/"}}{{.Request}}">request</a>{{end}}</td>
 <td class="ev-clip">{{if .ExitCode}}exit {{.ExitCode}} {{end}}{{if .Status}}HTTP {{.Status}} {{end}}{{if .Code}}<span class="mono">{{.Code}}</span> {{end}}<span class="muted">{{.Message}}</span>{{if .Output}}<span class="ev-out mono">{{.Output}}{{if .Truncated}} …{{end}}</span>{{end}}</td></tr>{{end}}
 </tbody></table></div>
 {{if or .EventsOlder .EventsExpanded}}<p class="events-more small">{{if .EventsOlder}}<a href="{{.EventsURL .EventsOlder}}">{{icon "arrow-down"}}Show older events</a>{{end}}{{if .EventsExpanded}}<a href="{{.EventsURL 0}}">Newest only</a>{{end}}</p>{{end}}
-</section>{{else}}<p class="empty">{{icon "info"}}{{if .Query}}No event matches the search.{{else if .ViewAll}}No events yet.{{else}}No events of yours yet.{{end}}</p>{{end}}</div>{{end}}`
+</section>{{else}}<p class="empty">{{icon "info"}}{{if .Query}}No event matches the search.{{if and .OnHistory (not .Raw)}} (<a href="{{.RawURL}}">Search the raw records of requests too</a>){{end}}{{else if .ViewAll}}No events yet.{{else}}No events of yours yet.{{end}}</p>{{end}}</div>{{end}}`
